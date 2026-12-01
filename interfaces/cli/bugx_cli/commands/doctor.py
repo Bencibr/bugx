@@ -1167,10 +1167,14 @@ def _repair_active_host_mcp_config(
             from .plugin_minimax import _ensure_minimax_plugin
 
             _ensure_minimax_plugin(root, source)
+            # 插件包不再内嵌 MCP：项目级三通道写 <root>/.mcp.json。
+            write_host_mcp_config(root, host_name)
         elif host_name == "kimi":
             from .plugin_kimi import _ensure_kimi_plugin
 
             _ensure_kimi_plugin(root, source)
+            # 插件包不再内嵌 MCP：项目级三通道写 <root>/.kimi-code/mcp.json。
+            write_host_mcp_config(root, host_name)
         elif host_name in {"zcode", "catpaw"}:
             write_host_mcp_config(root, host_name)
         elif not is_home_scope and host_name == "opencode":

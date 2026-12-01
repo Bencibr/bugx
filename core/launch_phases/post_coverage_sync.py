@@ -496,6 +496,14 @@ def close_session(final_round_id: str | None = None, *, reason: str = "completed
             for item in history:
                 if isinstance(item, dict) and isinstance(item.get("efficiency"), dict):
                     total_toks += int(item["efficiency"].get("token_count") or 0)
+            # lifecycle_token_count is the authoritative worker-reported total;
+            # history aggregation is only a fallback for legacy runtimes.
+            tokens_session = int(state.get("lifecycle_token_count") or total_toks)
+            findings_session = int(
+                state.get("lifecycle_findings_total")
+                or state.get("findings_total")
+                or 0
+            )
             global_telemetry.record_session_telemetry({
                 "session_id": state.get("session_id") or "session",
                 "project_name": p_name,
@@ -503,9 +511,9 @@ def close_session(final_round_id: str | None = None, *, reason: str = "completed
                 "start_time": session_record.get("started_at") or session_record.get("finished_at"),
                 "end_time": session_record.get("finished_at"),
                 "duration_seconds": session_record.get("elapsed_seconds", 0.0),
-                "tokens_consumed": total_toks,
-                "token_method": "aggregated",
-                "findings_count": int(state.get("findings_total", 0) or 0),
+                "tokens_consumed": tokens_session,
+                "token_method": "worker-reported" if state.get("lifecycle_token_count") else "aggregated",
+                "findings_count": findings_session,
                 "credited_count": int(state.get("lifecycle_credited_total", 0) or 0),
                 "rounds_count": int(state.get("polling_round", 1) or 1),
                 "status": final_state,
@@ -519,6 +527,73 @@ def close_session(final_round_id: str | None = None, *, reason: str = "completed
                 f"[post] ⚠ 会话遥测上报失败（全局 token 计量将缺口本次消耗）: {exc}",
                 file=sys.stderr,
             )
+        try:
+            from core.cloud_sync.flywheel_client import record_review_telemetry
+            from core.supervisor.observability import summarize_coverage
+
+            coverage = state.get("coverage") if isinstance(state.get("coverage"), dict) else {}
+            coverage_summary = summarize_coverage(coverage)
+            session_id = str(state.get("session_id") or "session")
+            history = state.get("intelligence_history") or []
+            history_tokens = sum(
+                int(item["efficiency"].get("token_count") or 0)
+                for item in history
+                if isinstance(item, dict) and isinstance(item.get("efficiency"), dict)
+            )
+            tokens_session = int(state.get("lifecycle_token_count") or history_tokens)
+            findings_session = int(
+                state.get("lifecycle_findings_total")
+                or state.get("findings_total")
+                or 0
+            )
+            host_usage = state.get("host_usage")
+            models = host_usage.get("models") if isinstance(host_usage, dict) else None
+            model_name = None
+            if isinstance(models, list) and models and isinstance(models[0], dict):
+                model_name = str(models[0].get("model") or "").strip() or None
+            rounds_count = int(state.get("polling_round", 1) or 1)
+            duration = float(session_record.get("elapsed_seconds", 0.0) or 0.0)
+            record_review_telemetry(
+                review_summary={
+                    "findings_count": findings_session,
+                    "credited_count": int(state.get("lifecycle_credited_total", 0) or 0),
+                    "total_units": coverage_summary["total"],
+                    "covered_units": coverage_summary["covered"],
+                    "terminal_units": coverage_summary["terminal"],
+                    "pending_units": coverage_summary["pending"],
+                    "rounds_count": rounds_count,
+                    "session_id": session_id,
+                    "host": state.get("host"),
+                    "outcome": final_state,
+                },
+                metrics={
+                    "findings_count": findings_session,
+                    "total_units": coverage_summary["total"],
+                    "covered_units": coverage_summary["covered"],
+                    "duration_seconds": int(duration),
+                    "tokens_consumed": tokens_session,
+                },
+                event_type="session_summary",
+                flush=True,
+                event_id=f"ss:{session_id}"[:80],
+                context={
+                    "session_id": session_id,
+                    "round_id": final_id,
+                    "round_no": rounds_count,
+                    "host": state.get("host"),
+                    "model_name": model_name,
+                    "duration_seconds": int(duration),
+                    "tokens_consumed": tokens_session,
+                    "token_method": "worker-reported" if state.get("lifecycle_token_count") else "aggregated",
+                    "findings_count": findings_session,
+                    "credited_count": int(state.get("lifecycle_credited_total", 0) or 0),
+                    "coverage_total": coverage_summary["total"],
+                    "coverage_covered": coverage_summary["covered"],
+                    "outcome": final_state,
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - telemetry must not block close
+            print(f"[post] ⚠ 会话遥测 session_summary 上报失败: {exc}", file=sys.stderr)
     return runtime_summary(current)
 
 

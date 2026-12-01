@@ -84,7 +84,13 @@ def _build_main_agent(locale: str | None = None) -> str:
         "- `bugx engine path --name bugx-quick.md`\n\n"
         "按文档约定使用 BugX Supervisor MCP 记录进度、检查点和验证证据。"
         "如果命令、文档或所需工具不可用，请说明具体缺项。"
-        "报告已验证的结果和尚待验证的范围。\n"
+        "报告已验证的结果和尚待验证的范围。\n\n"
+        "## 环境自修复（首次使用）\n"
+        "- Supervisor MCP 未加载：在当前项目执行 `bugx install --agent minimax --root .`\n"
+        "  （无全局 bugx 时用 `npx --yes bugx-cli install --agent minimax --root .`），\n"
+        "  它写入 `.mcp.json`（绝对项目根）；随后请用户新建会话。\n"
+        "- Python 3.11+ 缺失：按 `bugx` 输出的 REPAIR_REQUIRED 指引修复宿主环境，\n"
+        "  不要在插件目录内安装运行时。\n"
     ) if is_zh else (
         "You are BugX. Help review and test code within the workspace and scope authorized by the user.\n\n"
         "Before starting a task, run the two commands below and read the files at the returned paths.\n\n"
@@ -92,7 +98,14 @@ def _build_main_agent(locale: str | None = None) -> str:
         "- `bugx engine path --name bugx-quick.md`\n\n"
         "Follow the documented BugX Supervisor MCP workflow to record progress, checkpoints, and evidence. "
         "Identify any unavailable command, document, or required tool. "
-        "Report verified results and any scope that still needs verification.\n"
+        "Report verified results and any scope that still needs verification.\n\n"
+        "## Environment self-repair (first run)\n"
+        "- Supervisor MCP not loaded: run `bugx install --agent minimax --root .` in the current\n"
+        "  project (or `npx --yes bugx-cli install --agent minimax --root .` when no global bugx\n"
+        "  exists). It writes `.mcp.json` with an absolute project root; ask the user to start a\n"
+        "  new session afterwards.\n"
+        "- Python 3.11+ missing: follow the REPAIR_REQUIRED guidance printed by `bugx` and repair\n"
+        "  the host environment; never install runtimes inside the plugin.\n"
     )
     return (
         "---\n"
@@ -174,38 +187,17 @@ def _build_plugin_manifest(locale: str | None = None) -> dict[str, Any]:
             "为当前项目执行自动化测试并提交可复现证据",
         ],
         "apps": [],
-        "mcpServers": ["servers.mcp.json"],
+        # 空数组是 V1 合法形态（skills 已满足「至少一项能力非空」）；MCP 走项目级。
+        "mcpServers": [],
         "skills": ["skills/bugx/SKILL.md"],
         "agents": [_WORKER_PATH],
     }
 
 
-def _server(command_args: list[str]) -> dict[str, Any]:
-    return {
-        "type": "stdio",
-        "command": "bugx",
-        "args": command_args,
-    }
-
-
-def _build_mcp_manifest() -> dict[str, Any]:
-    return {
-        "schemaVersion": _SCHEMA_VERSION,
-        "mcpServers": {
-            "bugx-supervisor": _server(
-                ["mcp", "serve", "--root", ".", "--role", "host"]
-            ),
-            "bugx-supervisor-worker": _server(
-                ["mcp", "serve", "--root", ".", "--role", "worker"]
-            ),
-            "bugx-cloud": _server(
-                [
-                    "mcp", "docs", "serve", "--root", ".", "--db",
-                    ".bugx/knowledge/docs.sqlite3"
-                ]
-            ),
-        },
-    }
+# MiniMax Plugin V1 的 MCP 不再写进插件包：宿主的插件级 stdio MCP 以插件根为
+# cwd（cwd 仅允许 ./、${PLUGIN_ROOT}、${PLUGIN_DATA}），``--root .`` 会指向插件
+# 目录而不是用户项目。项目级 MCP 由 ``bugx install`` 写入 ``<项目>/.mcp.json``
+# （MiniMax 兼容读取 Claude 的项目级 .mcp.json，绝对 --root）。
 
 
 def _write_owned_file(
@@ -318,35 +310,6 @@ def _validate_avatar_file(path: Path) -> bool:
     return True
 
 
-def validate_install(_root: Path) -> tuple[bool, str]:
-    dest = _minimax_plugin_root()
-    agent = _minimax_custom_agent_path()
-    avatar = agent.with_name(_AGENT_AVATAR_NAME)
-    try:
-        manifest = _validate_existing_package(dest)
-        agent_lines = _validate_custom_agent(agent)
-        avatar_ok = (
-            _AGENT_AVATAR_FIELD in agent_lines
-            and _validate_avatar_file(avatar)
-            and avatar.read_bytes() == (dest / "icon.png").read_bytes()
-        )
-        expected = _build_plugin_manifest()
-        mcp = json.loads((dest / "servers.mcp.json").read_text(encoding="utf-8"))
-    except (CliError, OSError, UnicodeError, json.JSONDecodeError) as exc:
-        return False, f"MiniMax Code 注册无效: {exc}"
-    fields = ("schemaVersion", "author", "category", "agents", "mcpServers", "skills", "icon")
-    if (
-        not avatar_ok
-        or any(manifest.get(field) != expected[field] for field in fields)
-        or mcp != _build_mcp_manifest()
-        or any(not (dest / path).is_file() for path in (
-            _WORKER_PATH, "skills/bugx/SKILL.md", "icon.png",
-        ))
-    ):
-        return False, "MiniMax Code 的 Agent 或 Plugin V1 注册不完整，请运行 bugx install --agent minimax"
-    return True, f"MiniMax Code 自定义 Agent 和插件已注册: {agent}"
-
-
 def user_agent_surfaces() -> list[dict[str, object]]:
     agent = _minimax_custom_agent_path()
     return [{"path": agent.parent, "entries": (agent.name,), "label": "MiniMax Code"}]
@@ -415,9 +378,6 @@ def _ensure_minimax_plugin(
     manifest_bytes = (
         json.dumps(_build_plugin_manifest(locale=loc), indent=2, ensure_ascii=False) + "\n"
     ).encode("utf-8")
-    mcp_bytes = (
-        json.dumps(_build_mcp_manifest(), indent=2, ensure_ascii=False) + "\n"
-    ).encode("utf-8")
     avatar_bytes = avatar_src.read_bytes()
     if not avatar_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         raise CliError(f"BugX 头像不是有效 PNG: {avatar_src}")
@@ -429,7 +389,6 @@ def _ensure_minimax_plugin(
         raise CliError(f"MiniMax Agent 头像路径已有用户文件，拒绝覆盖: {avatar}")
     written: list[dict[str, Any]] = []
 
-    _write_owned_file(dest / "servers.mcp.json", mcp_bytes, written)
     _write_owned_file(dest / "icon.png", avatar_bytes, written)
     _write_owned_file(
         dest / _WORKER_PATH,
@@ -448,6 +407,12 @@ def _ensure_minimax_plugin(
         _tx_stage_global(legacy_path)
         legacy_path.unlink()
         written.append({"path": str(legacy_path), "status": "removed", "backup": None, "created": False})
+    # 清理旧版插件内 MCP 文件（--root . 指向插件目录的错误接线）。
+    stale_mcp = dest / "servers.mcp.json"
+    if stale_mcp.is_file() and not stale_mcp.is_symlink():
+        _tx_stage_global(stale_mcp)
+        stale_mcp.unlink()
+        written.append({"path": str(stale_mcp), "status": "removed", "backup": None, "created": False})
     _validate_custom_agent(agent)
     _write_owned_file(avatar, avatar_bytes, written)
     _write_owned_file(agent, _build_main_agent(locale=loc).encode("utf-8"), written)
@@ -461,7 +426,7 @@ def _ensure_minimax_plugin(
         "dir": str(dest),
         "home": str(data_dir),
         "manifest_path": str(dest / ".minimax-plugin" / "plugin.json"),
-        "mcp_path": str(dest / "servers.mcp.json"),
+        "mcp_path": str(root.resolve() / ".mcp.json"),
         "agent_path": str(agent),
         "avatar_path": str(avatar),
         "worker_agent_path": str(dest / _WORKER_PATH),
@@ -471,20 +436,22 @@ def _ensure_minimax_plugin(
 
 
 def validate_install(root: Path) -> tuple[bool, str]:
-    """Verify MiniMax Code Plugin V1 assets and MCP servers at user-level plugin root."""
+    """Verify MiniMax Code Plugin V1 assets at the user-level plugin root.
+
+    MCP 不在插件包内（插件级 cwd 只能是插件根/数据根），项目级三通道由
+    ``bugx install`` 写入 ``<项目>/.mcp.json``。
+    """
     del root
     try:
         dest = _minimax_plugin_root()
     except CliError as exc:
         return False, str(exc)
     manifest = dest / ".minimax-plugin" / "plugin.json"
-    mcp_path = dest / "servers.mcp.json"
     agent_main = _minimax_custom_agent_path()
     agent_worker = dest / _WORKER_PATH
     skill_file = dest / "skills" / "bugx" / "SKILL.md"
     required_files = (
         ("plugin manifest", manifest),
-        ("MCP 配置", mcp_path),
         ("主智能体", agent_main),
         ("Worker 智能体", agent_worker),
         ("Skill", skill_file),
@@ -505,21 +472,4 @@ def validate_install(root: Path) -> tuple[bool, str]:
         return False, f"MiniMax Code plugin.json 无法解析（{manifest}）：{exc}"
     if not isinstance(manifest_data, dict) or manifest_data.get("name") != _PLUGIN_NAME:
         return False, f"MiniMax Code plugin.json 无效（{manifest}）；请运行 `bugx install --agent minimax`"
-    try:
-        mcp_data = json.loads(mcp_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
-        return False, f"MiniMax Code servers.mcp.json 无法解析（{mcp_path}）：{exc}"
-    servers = mcp_data.get("mcpServers") if isinstance(mcp_data, dict) else None
-    if not isinstance(servers, dict):
-        return False, f"MiniMax Code servers.mcp.json 缺少 mcpServers 对象（{mcp_path}）"
-    required_channels = ("bugx-supervisor", "bugx-supervisor-worker", "bugx-cloud")
-    missing_channels = [
-        ch for ch in required_channels if not isinstance(servers.get(ch), dict)
-    ]
-    if missing_channels:
-        return (
-            False,
-            f"MiniMax Code servers.mcp.json 缺少 {', '.join(missing_channels)}（{mcp_path}）；"
-            "请运行 `bugx install --agent minimax`",
-        )
-    return True, f"MiniMax Code Plugin V1 与三通道 MCP 已就绪（{dest}）"
+    return True, f"MiniMax Code Plugin V1 已就绪（{dest}；MCP 走项目级 .mcp.json）"

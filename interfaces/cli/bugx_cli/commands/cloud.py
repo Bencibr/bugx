@@ -168,6 +168,23 @@ def command_telemetry(args: argparse.Namespace) -> int:
                 for entry in result:
                     print(json.dumps(entry, ensure_ascii=False))
             return 0
+        if action == "status":
+            status = uploader.outbox.status()
+            status["data_sharing"] = bool(uploader.data_sharing)
+            status["endpoint"] = getattr(uploader, "base_url", "")
+            if getattr(args, "json", False):
+                print(json.dumps(status, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"[telemetry] 队列 {status['count']} 条 / {status['bytes']} bytes；"
+                    f"最早 {status.get('oldest_created_at') or '—'}；"
+                    f"data_sharing={status['data_sharing']}"
+                )
+                if status.get("last_error"):
+                    print(f"[telemetry] 最近失败：{status['last_error']}")
+                if status.get("event_types"):
+                    print("[telemetry] 事件类型：" + json.dumps(status["event_types"], ensure_ascii=False))
+            return 0
         if action in {"flush", "upload"}:
             if not uploader.data_sharing:
                 print("[telemetry] 遥测已关闭，未执行网络上传。")
@@ -177,6 +194,9 @@ def command_telemetry(args: argparse.Namespace) -> int:
             sent = flushed.get("sent", flushed) if isinstance(flushed, dict) else flushed
             remaining = flushed.get("remaining", "unknown") if isinstance(flushed, dict) else "unknown"
             print(f"[telemetry] 本次推送：{sent} 条事件；本地 Outbox 剩余：{remaining}")
+            last_error = flushed.get("last_error") if isinstance(flushed, dict) else None
+            if last_error:
+                print(f"[telemetry] ⚠ 最近失败：{last_error}", file=sys.stderr)
             return 0
         output = uploader.export_bundle(
             getattr(args, "out"),

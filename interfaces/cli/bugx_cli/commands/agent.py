@@ -25,6 +25,7 @@ from ..hosts.registry import (
     QODER_PROJECT_MCP_PATHS,
     engine_host_cli_hook,
     engine_host_label,
+    engine_host_mcp_write,
     engine_host_plugins,
     engine_mirror_root,
     engine_worker_entry_dir,
@@ -1476,8 +1477,8 @@ def _command_agent_impl(
                 }
             host_mcp_configs[adapter.name] = host_info
         # User-level registrations are independent of project MCP writing.
-        # MiniMax Plugin V1 has no project MCP container: its package owns both
-        # the Agent manifests and servers.mcp.json under the user data root.
+        # MiniMax Plugin V1 包内不再写 MCP（插件级 cwd 固定为插件根）；项目级
+        # 三通道由上面的 native MCP 写入落到 <项目>/.mcp.json（绝对 --root）。
         for adapter in selected:
             if not adapter.supports(CAP_USER_AGENT_REGISTRATION):
                 continue
@@ -4272,6 +4273,24 @@ def _check_host_mcp_config(root: Path, host_name: str, *, repair: bool = False) 
             + "；缺少用户级子智能体 " + "、".join(missing)
             + f"（{user_agents_dir}，重跑 bugx install --agent zcode 补齐）"
         )
+
+    # 插件级 MCP 不可用的宿主（Kimi/MiniMax）：插件包只注册 Agent/Skill，三通道
+    # 写在项目级容器（无项目时 home install 只装插件，MCP 由项目内 install 补齐）。
+    if host_name in {"kimi", "minimax"} and root.resolve() != Path.home().resolve():
+        facet = engine_host_mcp_write(host_name)
+        if facet is None or not facet.project_relpath:
+            return False, f"{host_name} 未声明项目级 MCP 路径，无法校验"
+        mcp_ok, mcp_detail = _validate_host_supervisor_mcp(
+            ((root / facet.project_relpath, "flat"),), root,
+        )
+        plugin_validate = engine_host_cli_hook(host_name, "validate_install")
+        plugin_ok, plugin_detail = plugin_validate(root) if plugin_validate is not None else (True, "")
+        if mcp_ok and plugin_ok:
+            return True, f"{mcp_detail}；{plugin_detail}"
+        detail = plugin_detail if not plugin_ok else mcp_detail
+        if not mcp_ok:
+            detail += f"；请运行 bugx install --agent {host_name}"
+        return False, detail
 
     # 宿主专属安装诊断：按约定模块名调用 ``plugin_<host>.validate_install`` 钩子。
     # 通用层不再持有「某宿主的入口在哪、MCP 写在哪个作用域」这类事实。

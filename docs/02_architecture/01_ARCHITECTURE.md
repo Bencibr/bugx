@@ -1,6 +1,6 @@
 # BugX 架构总览
 
-> **版本**: 0.1.8 | **更新日期**: 2026-12-01 | **定位**: Diátaxis - Explanation (系统高层架构与设计白皮书)
+> **版本**: 0.1.9 | **更新日期**: 2026-12-01 | **定位**: Diátaxis - Explanation (系统高层架构与设计白皮书)
 > 本文是 BugX 生产源仓的设计入口：一张图看懂分层、框架与数据流。面向使用、集成与二次开发的工程师。
 
 > [!IMPORTANT]
@@ -332,6 +332,7 @@ sequenceDiagram
     participant R as plugins/installed.json
     participant H as Kimi Code
     I->>K: 写 managed/bugx/kimi.plugin.json、agents、skills、icon
+    I->>I: 写项目级 .kimi-code/mcp.json（绝对 --root；插件清单不含 mcpServers）
     I->>R: upsert id=bugx、root=managed/bugx、enabled=true
     I->>I: 校验 manifest、root 与 registry，空回执/坏 JSON 失败关闭
     H->>R: 读取启用记录
@@ -340,6 +341,8 @@ sequenceDiagram
 
 旧 `daimon-share`、`plugin-meta.json` 和个人市场文件不属于当前 Kimi Code 读取面，不能作为
 跨平台回退路径；Kimi 的 managed 注册也不复用 ZCode 专用的 `distribution-plugin` 分支。
+Kimi 插件级 MCP 恒定以插件目录为 cwd（宿主 `cwd: config.cwd ?? pluginRoot`），插件清单不声明
+`mcpServers`；项目级三通道由 `bugx install` 写入 `<项目>/.kimi-code/mcp.json`（绝对根）。
 宿主真机验收仍需按 Windows、macOS、Linux 分别提供实际加载证据；本轮已完成
 Windows 真实安装事实与非系统盘识别，macOS/Linux 仍只有路径契约证据。
 
@@ -352,16 +355,18 @@ MiniMax Code 3.1.17 的注册时序如下。
         participant P as plugins/bugx
         participant M as MiniMax Code
         I->>D: resolve bounded user data root
-        I->>P: publish Worker, Skill, MCP and icon, then manifest
+        I->>P: publish Worker, Skill and icon, then manifest (mcpServers: [])
         I->>D: publish official avatar, then agents/bugx/agent.md
         I-->>I: validate registration and return structured receipt
         M->>P: discover .minimax-plugin/plugin.json
-        M->>P: load bugx:bugx-worker, Skill, MCP and icon
+        I->>D: merge project-level <root>/.mcp.json (absolute --root)
+        M->>P: load bugx:bugx-worker, Skill and icon
         M->>D: enumerate canonical Custom Agents for Agents UI
         M-->>I: run-time MCP calls require separate host evidence
 
-MiniMax 的包路径、Agent frontmatter 和 MCP schema 以已安装 Electron 包的解析器和
-自定义 Agent 文件存储为依据。标准 ACP 和 headless 能力保持 `UNVERIFIED`。
+MiniMax 的包路径、Agent frontmatter 以已安装 Electron 包的解析器和自定义 Agent 文件存储为依据；
+MCP 由项目级 `<root>/.mcp.json` 承载（插件级 stdio cwd 受限于插件根/数据根）。
+标准 ACP 和 headless 能力保持 `UNVERIFIED`。
 
 Google Antigravity 通过 `core/hosts/antigravity.py` 声明宿主身份，主 Agent 的原生标识为 `BugX`。CLI 将主 Agent、
 Worker Agent、Skill、官方 `assets/bugx-avatar.svg` 和 `plugin.json` 发布到用户级插件目录，将三条项目绑定的 MCP
@@ -1140,7 +1145,7 @@ flowchart TD
     subgraph ComputeTiers["4. 工种专精亲和与模型梯队分级 (Worker Affinity)"]
         WRecon["Recon-Worker ➔ 绑定 FAST 模型 (Agnes 3.0 Flash)"]
         WAuth["Auth-Worker ➔ 绑定 BALANCED 模型 (Haiku / DeepSeek V3)"]
-        WLogic["Logic-Worker ➔ 绑定 PRO 模型 (Claude Sonnet 5.5 / Gemini 4 Carbon / GPT-4o)"]
+        WLogic["Logic-Worker ➔ 绑定 PRO 模型 (Claude Fable 5.2 / Gemini 4 Carbon / GPT-4o)"]
         WExploit["Exploit-Worker ➔ 绑定 PRO 模型 (DeepSeek R1 / Sonnet)"]
     end
 
@@ -3281,9 +3286,20 @@ flowchart TD
 仅带安装/设备匿名 ID、客户端版本/marker、release channel、client/artifact kind 和平台；
 不包含用户、主机名、项目路径、token 或安装密钥。`installation-state.json` 只用于本地节流。
 
+schema v3 起审查遥测由引擎自动产生：CLI `post` 与 MCP `bugx_supervisor_finish` 共用
+`code_review`（`event_id=cr:<session>:<round>`），Session 收尾产生 `session_summary`，
+small cycle 产生 `round_summary`；事件顶层携带 session/round、host/model、耗时、token、
+finding、coverage 和终态字段。Outbox 按 `event_id`/payload hash 去重并持久化 `last_error`，
+`bugx telemetry status` 可直接查看队列与最近失败。遥测客户端收到 401 时用 refresh token
+续期并重试一次；服务端 ingest 使用宽松 `OptionalSessionLenient`，过期/吊销 bearer 降级为
+匿名事件而不是丢包，并返回 `auth_fallback=true` 触发客户端刷新重试；服务端按同一
+`event_id` 把匿名事件行升级为已认证账号。
+
 服务端接收端点仍为 `/api/v1/agent/telemetry/flywheel`；服务端在同一事务写入遥测事件并
-upsert 去重的 `agent_installations`，管理员统计通过 `/api/v1/admin/telemetry/stats`，
-安装列表通过 `/api/v1/admin/telemetry/installations`。客户端、服务端 `00053` migration、
+upsert 去重的 `agent_installations`，事件表以 `event_id` 做重试幂等，并将结构化审查指标
+提升为可查询列（migration `00063_agent_telemetry_structured_fields`）。管理员统计通过
+`/api/v1/admin/telemetry/stats`（event/host/model 分布、token/耗时/finding/覆盖聚合、30 天日趋势），
+安装列表通过 `/api/v1/admin/telemetry/installations`。客户端、服务端 `00053/00063` migration、
 权限和管理端必须一起发布；只有客户端或只有“配置写入成功”均不构成安装统计可用。
 
 ### `bugx-docs` 双作用域章节检索、云端热同步与不可变缓存架构（DOC-006）

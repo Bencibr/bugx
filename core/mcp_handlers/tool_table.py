@@ -684,6 +684,10 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
                         "description": "遥测事件类型，如 code_review、recon_probe（默认 code_review）",
                         "default": "code_review",
                     },
+                    "event_id": {
+                        "type": "string",
+                        "description": "可选幂等 ID；重试必须复用同一个值，禁止与引擎自动事件重复",
+                    },
                     "summary": {
                         "type": "object",
                         "description": "脱敏审查/探测统计指标（禁止传递任何源码明文、路径凭据）",

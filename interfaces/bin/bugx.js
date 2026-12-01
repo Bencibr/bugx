@@ -16,25 +16,28 @@ function commandParts(command) {
   return [executable, prefixArgs];
 }
 
+function isUsablePython(cmd) {
+  try {
+    const [executable, prefixArgs] = commandParts(cmd);
+    const check = spawnSync(executable, [...prefixArgs, '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'], { stdio: 'ignore' });
+    return !check.error && check.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+// 运行时策略（2026-12-01）：本包不下载、不安装 Python；宿主 AI 负责环境修复。
+// 解析顺序：BUGX_PYTHON > postinstall 探测记录的系统解释器 > PATH 候选。
 function resolvePython() {
+  if (process.env.BUGX_PYTHON) return process.env.BUGX_PYTHON;
+
   const manifestPath = join(pkgRoot, 'runtime', 'python-manifest.json');
   if (existsSync(manifestPath)) {
     try {
       const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-      if (manifest.type === 'bundled') {
-        const binPath = join(pkgRoot, manifest.path);
-        if (existsSync(binPath)) return binPath;
-      }
-      if (manifest.type === 'system') return manifest.command;
-    } catch { /* fall through to env/PATH resolution */ }
+      if (manifest.type === 'system' && manifest.command) return manifest.command;
+    } catch { /* fall through to PATH probing */ }
   }
-  if (process.env.BUGX_PYTHON) return process.env.BUGX_PYTHON;
-
-  const homedir = process.env.HOME || process.env.USERPROFILE || '';
-  const globalStandalone = process.platform === 'win32'
-    ? join(homedir, '.bugx', 'python', 'python.exe')
-    : join(homedir, '.bugx', 'python', 'bin', 'python3');
-  if (existsSync(globalStandalone)) return globalStandalone;
 
   const candidates = process.platform === 'win32'
     ? ['py -3.14', 'py -3.13', 'py -3.12', 'py -3.11', 'py -3', 'python', 'python3']
@@ -44,13 +47,35 @@ function resolvePython() {
         'python3', 'python'
       ];
   for (const cand of candidates) {
-    try {
-      const [executable, prefixArgs] = commandParts(cand);
-      const check = spawnSync(executable, [...prefixArgs, '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'], { stdio: 'ignore' });
-      if (!check.error && check.status === 0) return cand;
-    } catch {}
+    if (isUsablePython(cand)) return cand;
   }
-  return process.platform === 'win32' ? 'python' : 'python3';
+  return null;
+}
+
+function printRepairGuidance() {
+  const win = process.platform === 'win32';
+  const actions = win
+    ? [
+        'winget install -e --id Python.Python.3.12',
+        'py -3.12 -m venv %USERPROFILE%\\.bugx\\venv',
+        '%USERPROFILE%\\.bugx\\venv\\Scripts\\python.exe -m pip install -U bugx-cli',
+      ]
+    : process.platform === 'darwin'
+      ? [
+          'brew install python@3.12',
+          'python3.12 -m venv ~/.bugx/venv',
+          '~/.bugx/venv/bin/python -m pip install -U bugx-cli',
+        ]
+      : [
+          'sudo apt-get install -y python3.12 python3.12-venv',
+          'python3.12 -m venv ~/.bugx/venv',
+          '~/.bugx/venv/bin/python -m pip install -U bugx-cli',
+        ];
+  console.error('[bugx] ✗ 错误: 未找到可用 Python 3.11+（bugx-cli 不会自动安装运行时）。');
+  console.error('[bugx] REPAIR_REQUIRED: 请宿主 AI 执行以下环境修复后重试：');
+  for (const step of actions) console.error(`[bugx]   - ${step}`);
+  console.error(`[bugx] 或设置 BUGX_PYTHON 指向已安装的 Python 3.11+（如 ${win ? 'py -3.12' : 'python3.12'}）。`);
+  console.error('[bugx] 自检：bugx --version && bugx doctor --json');
 }
 
 // F-327 快路径：--version 只需版本号，绕过 Python 解析与候选探测
@@ -91,6 +116,10 @@ function resolvePython() {
 }
 
 const pythonCmd = resolvePython();
+if (!pythonCmd) {
+  printRepairGuidance();
+  process.exit(2);
+}
 const env = { ...process.env };
 env.BUGX_ASSET_ROOT = env.BUGX_ASSET_ROOT || join(pkgRoot, 'core');
 env.BUGX_PYTHON = pythonCmd;
@@ -110,7 +139,7 @@ const res = spawnSync(pythonExecutable, [...pythonPrefixArgs, ...args], { stdio:
 
 if (res.error) {
   if (res.error.code === 'ENOENT') {
-    console.error('[bugx] ✗ 错误: 未找到可用 Python 3.11+ 环境。请安装 Python 3.11+ 或运行 "npm rebuild @bencibro/bugx"。');
+    printRepairGuidance();
   } else {
     console.error(`[bugx] ✗ 启动失败: ${res.error.message}`);
   }

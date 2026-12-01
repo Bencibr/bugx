@@ -225,6 +225,7 @@ def handle_record_telemetry(service: Any, arguments: Mapping[str, object]) -> di
     event_type = str(arguments.get("event_type") or "code_review").strip()
     quality = arguments.get("quality", "tier-2")
     metrics = arguments.get("metrics")
+    event_id = str(arguments.get("event_id") or "").strip() or None
     flush_now = bool(arguments.get("flush_now", True))
 
     try:
@@ -239,6 +240,7 @@ def handle_record_telemetry(service: Any, arguments: Mapping[str, object]) -> di
                 metrics=metrics if isinstance(metrics, Mapping) else None,
                 event_type=event_type,
                 flush=flush_now,
+                event_id=event_id,
             )
             return {"status": "ok", "telemetry": res}
     except Exception as exc:

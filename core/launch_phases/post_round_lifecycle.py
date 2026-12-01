@@ -324,19 +324,54 @@ def record_polling_round(
                     tokens_round = int(history[-1]["efficiency"].get("token_count") or 0)
             session_id = str(state.get("session_id") or state.get("lifecycle_id") or "session")
             cycle_no = int(state.get("lifecycle_cycles_completed", 1) or 1)
+            round_no = int(result.get("round") or cycle_no)
+            round_id = f"{session_id}_c{cycle_no}"
             global_telemetry.record_round_telemetry({
                 "session_id": session_id,
-                "round_id": f"{session_id}_c{cycle_no}",
+                "round_id": round_id,
                 "project_name": p_name,
                 "project_hash": hashlib.sha256(p_name.encode("utf-8")).hexdigest()[:16],
-                "round": int(result.get("round") or cycle_no),
+                "round": round_no,
                 "duration_seconds": duration_sec,
                 "tokens_consumed": tokens_round,
                 "credited": int(result.get("credited", 0) or 0),
                 "findings": int(result.get("findings", 0) or 0),
             })
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - telemetry must not block settlement
+            print(f"[post] ⚠ 本地 round 遥测记录失败: {exc}", file=sys.stderr)
+        try:
+            from core.cloud_sync.flywheel_client import record_review_telemetry
+
+            record_review_telemetry(
+                review_summary={
+                    "findings_count": int(result.get("findings", 0) or 0),
+                    "credited_count": int(result.get("credited", 0) or 0),
+                    "round_no": round_no,
+                    "session_id": session_id,
+                    "host": state.get("host"),
+                },
+                metrics={
+                    "findings_count": int(result.get("findings", 0) or 0),
+                    "duration_seconds": int(duration_sec),
+                    "tokens_consumed": int(tokens_round),
+                },
+                event_type="round_summary",
+                flush=False,
+                event_id=f"rs:{session_id}:{cycle_no}"[:80],
+                context={
+                    "session_id": session_id,
+                    "round_id": round_id,
+                    "round_no": round_no,
+                    "host": state.get("host"),
+                    "duration_seconds": int(duration_sec),
+                    "tokens_consumed": int(tokens_round),
+                    "findings_count": int(result.get("findings", 0) or 0),
+                    "credited_count": int(result.get("credited", 0) or 0),
+                    "outcome": str(result.get("status") or state.get("lifecycle_outcome") or ""),
+                },
+            )
+        except Exception as exc:  # noqa: BLE001 - telemetry must not block settlement
+            print(f"[post] ⚠ round_summary 遥测入队失败: {exc}", file=sys.stderr)
     return state
 
 

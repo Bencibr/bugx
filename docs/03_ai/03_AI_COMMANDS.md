@@ -1,6 +1,6 @@
 # BugX AI 命令选路与使用手册
 
-> **版本**：0.1.6 ｜ **更新日期**：2026-11-26
+> **版本**：0.1.9 ｜ **更新日期**：2026-11-26
 > 本手册按当前仓库 CLI 解析器整理，覆盖 45 个顶层命令及分组 leaf。宿主和全局引擎可能独立升级；当前安装版的安全帮助入口、命令分发源码与本手册共同确定语法。完整参数表见 [02_COMMANDS.md](../../docs/01_guides/02_COMMANDS.md)，生命周期与协议细节见 [01_AI_REFERENCE.md](01_AI_REFERENCE.md)。
 
 ## AI 选命令的固定步骤
@@ -94,7 +94,7 @@ CLI 布尔选项是开关：直接写 `--force`、`--json`、`--execute` 等即�
 - `skill`: `list`, `status`, `validate`, `rollback`, `import`, `pull`
 - `cloud`: `config`, `status`, `log-report`, `feedback`, `sync`, `export`, `upload`, `conflicts`, `dead-letter`, `projects`, `devices`, `onboard`
 - `auth`: `login`, `status`, `verify`, `set-key`, `logout`
-- `telemetry`: `inspect`, `export`, `flush`, `upload`
+- `telemetry`: `status`, `inspect`, `export`, `flush`, `upload`
 - `config`: `set`
 - `daemon`: `start`, `stop`, `status`, `attach`
 - `interaction`: `list`, `show`, `answer`, `cancel`
@@ -155,8 +155,8 @@ CLI 布尔选项是开关：直接写 `--force`、`--json`、`--execute` 等即�
 | `cloud feedback` / `log-report` | 批量上报错题卡质量反馈或诊断日志；均会出网，仅在用户明确要求且数据范围清楚时用。 |
 | `auth status` / `verify` | 查看本地登录态；`auth verify` 或加 `--verify` 才发网络请求验证。 |
 | `auth login` / `set-key` / `logout` | 登录（非交互可加 `--non-blocking` 与 `--device-code`）、写入密钥或清除凭据；绝不在 shell 输出/报告中回显 secret。 |
-| `telemetry inspect` / `export` | 本地检查或导出独立的脱敏飞轮 outbox；`inspect` 读本地审计，`export` 创建加密离线包，不等于 cloud knowledge bundle。 |
-| `telemetry flush` / `upload` | 发送独立遥测队列，默认 batch size=20；成功项从 outbox 清除、失败项保留并递增尝试。门禁未关闭时会联网；关闭时不联网并返回 0 只表示跳过。未配置时遥测默认开启，普通 CLI 命令每日最多自动记录一次安装/心跳；如用户要求不上传，先设置 `telemetry.data_sharing=false` 或 `BUGX_TELEMETRY_ENABLED=0`。 |
+| `telemetry status` / `inspect` / `export` | `status` 查看 outbox 条数/事件类型/最近失败；`inspect` 读本地出网审计；`export` 创建加密离线包，不等于 cloud knowledge bundle。 |
+| `telemetry flush` / `upload` | 发送独立遥测队列，默认 batch size=20；成功项从 outbox 清除、失败项保留并记录 `last_error`。门禁未关闭时会联网；关闭时不联网并返回 0 只表示跳过。引擎自动产生 `code_review`/`session_summary`/`round_summary`/`attack_graph`；如用户要求不上传，先设置 `telemetry.data_sharing=false` 或 `BUGX_TELEMETRY_ENABLED=0`。 |
 | `knowledge status` / `export` | 查看/导出知识库；export 创建本地包。 |
 | `knowledge approve` / `import` / `rollback` | 批准候选、导入知识或回退记录；修改知识库，先核实 bundle/版本/审查人。 |
 | `project analyze` / `refresh` | 分析或刷新项目画像，写入画像资产。 |

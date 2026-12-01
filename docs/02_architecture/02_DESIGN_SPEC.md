@@ -1,6 +1,6 @@
-# BugX 0.1.8 System Architecture & Design Specification
+# BugX 0.1.9 System Architecture & Design Specification
 
-> **版本**: 0.1.8 | **更新日期**: 2026-12-01 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
+> **版本**: 0.1.9 | **更新日期**: 2026-12-01 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
 > 🔒 **内部管理资产**：本文档为 BugX 系统内部底层实现契约、历史缺陷审定修复记录与自动化验证门禁总卷，仅供核心研发团队与系统维护者查阅。  
 > 最终用户请参阅面向用户的公开文档：[用户指南 (01_USER_GUIDE.md)](../../docs/01_guides/01_USER_GUIDE.md)、[命令手册 (02_COMMANDS.md)](../../docs/01_guides/02_COMMANDS.md)、[架构总览 (01_ARCHITECTURE.md)](01_ARCHITECTURE.md) 与 [核心流程 (03_BUGX_AUDIT_FLOW.md)](03_BUGX_AUDIT_FLOW.md)。  
 > 历史提案与测试执行记录只作审计留痕，不代表当前仓库仍保留对应文件；当前资产边界以本节和 `AGENTS.md` 为准。
@@ -89,11 +89,15 @@ managed/installed 注册和 E: 盘应用识别），macOS/Linux 真机
 
 MiniMax Code 3.1.17 的 Custom Agent 列表读取 `<DATA_DIR>/agents/bugx/agent.md`。
 `<DATA_DIR>/plugins/bugx` 是宿主独立加载的 Plugin V1 包，提供 `bugx:bugx-worker`、
-Skill、MCP 和图标。默认数据根为用户目录下的 `.minimax`，`MINIMAX_DATA_DIR` 用于受控隔离。
+Skill 和图标；**MCP 不在插件包内**（宿主 `readStdio`/`resolveCwdTarget` 把插件级 stdio cwd
+限制为 `./`、`${PLUGIN_ROOT}`、`${PLUGIN_DATA}`，`--root .` 会指向插件目录）。三通道由
+`bugx install --agent minimax` 写入项目根 `.mcp.json`（MiniMax 兼容读取 Claude 形态，绝对根）。
+默认数据根为用户目录下的 `.minimax`，`MINIMAX_DATA_DIR` 用于受控隔离。
 
 | 设计 | 证据与原因 | 边界与失败处置 | 验证判定 | 结论 |
 | --- | --- | --- | --- | --- |
-| 发布 Plugin V1 Worker 包 | `app.asar` 的 `minimax-reader` 拒绝对象 `author`，`readOfficialMcpFile` 拒绝缺少 `schemaVersion` 的 MCP 清单 | `author` 为字符串，两个清单均声明 V1。依赖资源先于插件清单原子写入。安装事务保存旧文件和已删除的旧插件主 Agent，可回滚 | 真实包解析器加载一个 Worker、三个 MCP 声明和一个 Skill，旧清单返回 schema 错误 | `AUDITED_OK` |
+| 发布 Plugin V1 Worker 包 | `app.asar` 的 `minimax-reader` 拒绝对象 `author`；V1 清单要求 `mcpServers` 字段（可为空数组，skills 满足「至少一项能力非空」） | `author` 为字符串，`plugin.json` 声明 `schemaVersion: 1` 与 `mcpServers: []`。依赖资源先于插件清单原子写入。安装事务保存旧文件和已删除的旧插件主 Agent，可回滚 | 真实包解析器加载一个 Worker 和一个 Skill，旧版 `servers.mcp.json` 被清理 | `AUDITED_OK` |
+| 项目级 MCP 注册（2026-12-01 修订） | 证据：`app.asar` 的 `readStdio`/`resolveAgentCwd` 仅接受 `./`、`${PLUGIN_ROOT}`、`${PLUGIN_DATA}`；项目级 `<workspace>/.mcp.json` 由 `readProjectMcpConfig` 读取 | 插件包不写 MCP；`core/hosts/minimax.py::mcp_write` 声明 `project_relpath=".mcp.json"` + `requires_absolutize=True`，`bugx install` 写绝对 `--root`；插件级 cwd 不再参与项目定位 | 仓库外临时断言：三通道键齐全、`--root` 为绝对项目根、`_check_host_mcp_config` 通过；导出包 `validate.mjs` PASS；真实宿主调用仍待验收 | `AUDITED_OK` |
 | 将主 Agent 注册到 Agents 列表 | `app.asar` 的 `AgentFiles` 只枚举直接子目录中的有效 `agent.md`，旧安装只写插件子 Agent | 主 Agent 使用原有 `bugx` 标识和工具声明。安装前拒绝未标记的同名入口与重解析点。重复安装保持幂等，卸载仅删除带归属标记的入口 | 真实文件存储列出 `bugx`，语言切换可解析。同名用户文件保持原字节，失败时插件尚未写入 | `AUDITED_OK` |
 | 发布主 Agent 头像和提示词 | `AgentFiles.readCanonicalAvatar` 读取 `x-mavis.avatar` 所指的 Agent 目录内图片；此前只给插件设置图标。宿主把 frontmatter 之后的内容作为系统提示词，旧版安装标记也进入了正文 | 先原子发布官方 PNG，再提交引用。拒绝不安全路径和未归属的同名文件。卸载删除仍由受管 Agent 引用的受管头像。安装标记放在 YAML 注释中 | 宿主读取到同一 SHA-256 的 PNG；缺失或冲突时诊断失败；中英文系统提示词正文无安装标记，两条文档路径命令可执行 | `AUDITED_OK` |
 
@@ -106,11 +110,12 @@ Skill、MCP 和图标。默认数据根为用户目录下的 `.minimax`，`MINIM
         participant M as MiniMax Code
         I->>D: resolve default ~/.minimax or controlled override
         I->>D: verify Custom Agent ownership
-        I->>P: publish Worker, Skill, MCP, icon and .minimax-plugin/plugin.json
+        I->>P: publish Worker, Skill, icon and .minimax-plugin/plugin.json (mcpServers: [])
         I->>D: publish local official avatar, then agents/bugx/agent.md
         I-->>I: verify both registrations and return receipt
         M->>D: discover plugins/bugx
-        M->>P: load scoped Worker, Skill, MCP and logo
+        I->>D: merge project-level .mcp.json (absolute --root)
+        M->>P: load scoped Worker, Skill and logo
         M->>D: list BugX in the canonical Custom Agent roster
 
 ### 验证判定
@@ -1337,6 +1342,16 @@ DOC-139 打通飞轮自动消费闭环：在每轮收尾 `_maybe_enqueue_flywhee
 进程 `auto_sync.py` 中自动触发 `flush()` 消费 Outbox，直连云端
 `/api/v1/agent/telemetry/flywheel`，支持匿名及已绑定凭据上报。
 
+schema v3 起引擎自动产生结构化审查事件，不再只依赖宿主手工调用 `bugx_record_telemetry`：
+CLI `post` 与 MCP `bugx_supervisor_finish` 都产生 `code_review`
+（`event_id=cr:<session>:<round>`），Session 收尾产生 `session_summary`
+（`ss:<session>`），每个 small cycle 产生 `round_summary`（`rs:<session>:<cycle>`）。
+事件顶层携带 `session_id/round_id/round_no/host/model_*/duration_seconds/tokens_consumed/
+findings_count/credited_count/coverage_total/coverage_covered/workers_count/outcome/stop_reason`；
+`review_summary` 保留 findings/覆盖率/宿主用量明细。`event_id` 用于服务端幂等，
+outbox 同时按 `event_id`/payload hash 去重，失败项持久化 `last_error` 供
+`bugx telemetry status` 诊断。
+
 当前遥测总闸门由 `core/cloud_sync/consent.py:telemetry_enabled()` 单一裁决：
 `telemetry.data_sharing` 缺失时默认开启，显式 `false` 关闭，
 持久化 `false` 是硬撤销，`BUGX_TELEMETRY_ENABLED` 只在未撤销时覆盖当前进程且非法值按关闭处理。该门禁同时保护
@@ -1352,12 +1367,18 @@ marker、release channel、client/artifact kind 和 platform；不发送用户�
 节流状态，不是服务端收据。
 
 BugX Server 在 `/api/v1/agent/telemetry/flywheel` 接收事件时，在同一事务写入
-`agent_telemetry_events` 并按 `installation_id` upsert `agent_installations`；因此事件
-审计和去重安装统计不会出现单边成功。管理员只读统计通过
-`/api/v1/admin/telemetry/stats`，安装实例分页通过
+`agent_telemetry_events` 并按 `installation_id` upsert `agent_installations`；事件表
+另以 `event_id` 做重试幂等，并把 schema v3 的 session/round/host/model/耗时/token/
+finding/coverage/outcome 提升为可查询列（migration `00063_agent_telemetry_structured_fields`）。
+因此事件审计、去重安装统计和审查 ROI 聚合不会出现单边成功。管理员只读统计通过
+`/api/v1/admin/telemetry/stats`（含 event/host/model 分布、token/耗时/finding/覆盖聚合与
+30 天日趋势），安装实例分页通过
 `/api/v1/admin/telemetry/installations`，后者受独立的
-`cloud:sync:admin-telemetry-installations` 权限保护。客户端、服务端 migration、管理页
-和权限必须同时部署；仅修改 CLI 不会产生服务端安装统计。
+`cloud:sync:admin-telemetry-installations` 权限保护。遥测 ingest 使用宽松
+`OptionalSessionLenient`：过期/吊销 bearer 降级为匿名事件，响应带 `auth_fallback=true`；
+客户端据此 refresh token 并用同一 `event_id` 重试，服务端把该匿名事件行的 `account_id=0`
+升级为已认证账号，避免重复事件或永久丢失归属。
+客户端、服务端 migration、管理页和权限必须同时部署；仅修改 CLI 不会产生服务端统计。
 
 ```mermaid
 flowchart LR
@@ -5018,7 +5039,7 @@ graph TD
 1. **维度一：核心行为角色与模型等级（Core Role & Model Tier）**：
    - `Recon-Worker` (FAST, Gemini Flash / 轻量模型): 负责快速拓扑发现、暴露面与未授权路由扫描；
    - `Auth-Worker` (BALANCED, Claude Haiku / DeepSeek V3): 负责鉴权绕过、横向越权 (BOLA/IDOR) 与租户隔离边界审计；
-   - `Logic-Worker` (PRO, Claude Sonnet 5.5 / Gemini 4 Carbon / GPT-4o): 负责并发竞争、状态机失序、金融余额超扣与业务穿透；
+   - `Logic-Worker` (PRO, Claude Fable 5.2 / Gemini 4 Carbon / GPT-4o): 负责并发竞争、状态机失序、金融余额超扣与业务穿透；
    - `Exploit-Worker` (PRO, DeepSeek R1 / Sonnet): 负责深层注入、反序列化利用链追踪与 0/1 退出码差分复现；
    - `Patch-Worker` (BALANCED, Claude Haiku / Sonnet): 负责外科手术式修复、CWE 规范化防御与 `verify.py` 自动化回归守卫。
 2. **维度二：形态特征与动态探针（Target Form & Dynamic Probes）**：

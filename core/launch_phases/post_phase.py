@@ -469,6 +469,135 @@ def _recovery_closeout_exemption_violation(
     return [str(reason) for reason in suppressed]
 
 
+def _maybe_record_post_telemetry(
+    report_state: Mapping[str, Any],
+    lifecycle: Mapping[str, Any],
+    runtime: Mapping[str, Any],
+    share_state: str,
+) -> None:
+    """Emit one structured code_review event for the CLI post path.
+
+    MCP finish remains a separate entry point, but real unattended runs close
+    through ``post``. Both use the same deterministic event_id so the server
+    can deduplicate a mixed deployment without losing the first receipt.
+    """
+    try:
+        from core.cloud_sync.flywheel_client import record_review_telemetry
+        from core.supervisor.observability import summarize_coverage
+
+        coverage = report_state.get("coverage") if isinstance(report_state.get("coverage"), Mapping) else {}
+        coverage_summary = summarize_coverage(coverage)
+        session_id = str(
+            report_state.get("session_id")
+            or runtime.get("session_id")
+            or lifecycle.get("session_id")
+            or ""
+        ).strip()
+        round_no = int(
+            report_state.get("lifecycle_no")
+            or lifecycle.get("lifecycle_no")
+            or runtime.get("polling_round")
+            or 0
+        )
+        round_id = str(
+            report_state.get("round_id")
+            or lifecycle.get("lifecycle_id")
+            or (f"round-{round_no}" if round_no else "")
+        ).strip()
+        host = str(report_state.get("host") or runtime.get("host") or "").strip() or None
+        host_usage = report_state.get("host_usage")
+        model_name = None
+        if isinstance(host_usage, Mapping):
+            models = host_usage.get("models")
+            if isinstance(models, list) and models and isinstance(models[0], Mapping):
+                model_name = str(models[0].get("model") or "").strip() or None
+        started = report_state.get("lifecycle_started_epoch")
+        elapsed = report_state.get("total_elapsed_seconds")
+        if isinstance(elapsed, (int, float)) and float(elapsed) > 0:
+            duration = int(elapsed)
+        elif isinstance(started, (int, float)) and float(started) > 0:
+            duration = int(max(0.0, time.time() - float(started)))
+        else:
+            duration = 0
+        tokens = int(report_state.get("lifecycle_token_count") or 0)
+        token_method = "worker-reported" if tokens else "unmeasured"
+        if tokens == 0 and isinstance(host_usage, Mapping):
+            host_tokens = int(host_usage.get("scheduler_tokens") or 0) + int(
+                host_usage.get("worker_sessions_tokens") or 0
+            )
+            if host_tokens > 0:
+                tokens = host_tokens
+                token_method = "host-usage"
+        findings_count = int(report_state.get("lifecycle_findings_total") or 0)
+        credited_count = int(report_state.get("lifecycle_credited_total") or 0)
+        outcome = str(
+            report_state.get("lifecycle_outcome")
+            or lifecycle.get("outcome")
+            or "COMPLETE"
+        ).upper()
+        stop_reason = report_state.get("lifecycle_stop_reason") or lifecycle.get("stop_reason")
+        workers = int(report_state.get("round_max_active_workers") or 0)
+        event_id = f"cr:{session_id or 'session'}:{round_no}"[:80]
+
+        review_summary = {
+            "findings_count": findings_count,
+            "credited_count": credited_count,
+            "total_units": coverage_summary["total"],
+            "covered_units": coverage_summary["covered"],
+            "terminal_units": coverage_summary["terminal"],
+            "pending_units": coverage_summary["pending"],
+            "round_no": round_no,
+            "session_id": session_id or None,
+            "host": host,
+            "outcome": outcome,
+            "share_state": share_state,
+        }
+        if model_name:
+            review_summary["model_name"] = model_name
+        if isinstance(host_usage, Mapping):
+            review_summary["host_usage"] = {
+                "measurement_status": host_usage.get("measurement_status"),
+                "scheduler_tokens": host_usage.get("scheduler_tokens"),
+                "worker_sessions_tokens": host_usage.get("worker_sessions_tokens"),
+                "duration_ms_total": host_usage.get("duration_ms_total"),
+                "models": host_usage.get("models"),
+            }
+        metrics = {
+            "findings_count": findings_count,
+            "total_units": coverage_summary["total"],
+            "covered_units": coverage_summary["covered"],
+            "duration_seconds": duration,
+            "tokens_consumed": tokens,
+        }
+        context = {
+            "session_id": session_id or None,
+            "round_id": round_id or None,
+            "round_no": round_no,
+            "host": host,
+            "model_name": model_name,
+            "duration_seconds": duration,
+            "tokens_consumed": tokens,
+            "token_method": token_method,
+            "findings_count": findings_count,
+            "credited_count": credited_count,
+            "coverage_total": coverage_summary["total"],
+            "coverage_covered": coverage_summary["covered"],
+            "workers_count": workers,
+            "outcome": outcome,
+            "stop_reason": str(stop_reason) if stop_reason else None,
+        }
+        record_review_telemetry(
+            review_summary=review_summary,
+            metrics=metrics,
+            event_type="code_review",
+            flush=True,
+            event_id=event_id,
+            context=context,
+        )
+    except Exception as exc:  # noqa: BLE001 - telemetry must not block post
+        print(f"[post] ⚠ 遥测 code_review 上报失败: {exc}", file=sys.stderr)
+
+
 def _post_impl(
     final: bool = False, *, allow_incomplete: bool = False,
     allow_serial: bool = False,
@@ -1125,8 +1254,9 @@ def _post_impl(
             "coverage_incomplete" if allow_incomplete else "coverage_target_completed"
         )
         try:
+            report_state = _lifecycle_report_state(runtime)
             lifecycle = _complete_lifecycle(
-                write_lifecycle_report(_lifecycle_report_state(runtime)),
+                write_lifecycle_report(report_state),
                 outcome=seal_outcome,
                 stop_reason=seal_stop,
             )
@@ -1141,6 +1271,7 @@ def _post_impl(
         _finish_post_gate("ok")
         outcome = "INCOMPLETE" if (final and allow_incomplete) else "COMPLETE"
         share_state = maybe_share_lifecycle(runtime, lifecycle)
+        _maybe_record_post_telemetry(report_state, lifecycle, runtime, share_state)
         refresh_startup_todo(
             "report",
             reason="Round 报告已封存，正在处理结论共享",
@@ -1210,8 +1341,9 @@ def _post_impl(
             "INCOMPLETE" if runtime.get("lifecycle_stop_reason") else "COMPLETE"
         )
         try:
+            report_state = _lifecycle_report_state(runtime)
             lifecycle = _complete_lifecycle(
-                write_lifecycle_report(_lifecycle_report_state(runtime)),
+                write_lifecycle_report(report_state),
                 outcome=seal_outcome,
                 stop_reason=seal_stop,
             )
@@ -1293,6 +1425,7 @@ def _post_impl(
                 reason="completed" if is_complete else "blocked",
             )
             share_state = maybe_share_lifecycle(runtime, lifecycle)
+            _maybe_record_post_telemetry(report_state, lifecycle, runtime, share_state)
             if is_complete:
                 share_phase = "share-pending" if share_state == "pending" else "share-completed"
             else:

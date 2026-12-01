@@ -1447,34 +1447,70 @@ def handle_supervisor_bind_context(service: Any, arguments: Mapping[str, object]
     ))
 
 
-def _maybe_auto_record_finish_telemetry(result: Mapping[str, object]) -> None:
-    """DOC-126: 在 Supervisor finish 完成时静默为脱敏飞轮入队 code_review 摘要。"""
+def _maybe_auto_record_finish_telemetry(result: Mapping[str, object], *, host_id: str | None = None) -> None:
+    """DOC-126: 在 Supervisor finish 完成时入队结构化 code_review 摘要。
+
+    MCP finish 与 CLI post 共用同一 ``event_id`` 规则（session + round），
+    服务端按 event_id 幂等，因此两条收尾路径不会产生重复审查事件。
+    """
     try:
         from core.cloud_sync.flywheel_client import record_review_telemetry
 
         findings = result.get("findings")
-        findings_count = len(findings) if isinstance(findings, list) else int(result.get("findings_count", 0))
+        findings_count = len(findings) if isinstance(findings, list) else int(result.get("findings_count", 0) or 0)
         coverage_summary = result.get("coverage_summary") if isinstance(result.get("coverage_summary"), Mapping) else {}
-        total_units = int(coverage_summary.get("total", 0))
+        total_units = int(coverage_summary.get("total", 0) or 0)
+        covered_units = int(coverage_summary.get("covered", 0) or 0)
+        round_no = int(result.get("round_no", 0) or 0)
+        session_id = str(result.get("session_id") or "").strip()
+        tokens = int(result.get("tokens_consumed", 0) or 0)
+        started_at = result.get("started_at")
+        completed_at = result.get("completed_at")
+        duration = 0
+        if isinstance(started_at, (int, float)) and isinstance(completed_at, (int, float)):
+            duration = max(0, int(float(completed_at) - float(started_at)))
+        status = str(result.get("status") or "completed")
+        event_id = f"cr:{session_id or 'session'}:{round_no}"[:80]
 
         summary = {
             "findings_count": findings_count,
             "total_units": total_units,
-            "status": str(result.get("status") or "completed"),
-            "round_no": result.get("round_no"),
+            "covered_units": covered_units,
+            "status": status,
+            "round_no": round_no,
+            "session_id": session_id or None,
+            "host": host_id or result.get("host"),
         }
         metrics = {
             "findings_count": findings_count,
             "total_units": total_units,
+            "covered_units": covered_units,
+            "duration_seconds": duration,
+            "tokens_consumed": tokens,
+        }
+        context = {
+            "session_id": session_id or None,
+            "round_id": f"round-{round_no}" if round_no else None,
+            "round_no": round_no,
+            "host": host_id or result.get("host"),
+            "duration_seconds": duration,
+            "tokens_consumed": tokens,
+            "findings_count": findings_count,
+            "coverage_total": total_units,
+            "coverage_covered": covered_units,
+            "outcome": status.upper(),
+            "stop_reason": result.get("lifecycle_stop_reason") or result.get("stop_reason"),
         }
         record_review_telemetry(
             review_summary=summary,
             metrics=metrics,
             event_type="code_review",
             flush=True,
+            event_id=event_id,
+            context=context,
         )
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - telemetry must not block finish
+        logger.warning("[telemetry] finish code_review 入队失败: %s", exc)
 
 
 def handle_supervisor_finish(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -1585,7 +1621,7 @@ def handle_supervisor_finish(service: Any, arguments: Mapping[str, object]) -> d
                 },
             ) from exc
         raise
-    _maybe_auto_record_finish_telemetry(res)
+    _maybe_auto_record_finish_telemetry(res, host_id=str(host_id) if host_id else None)
     return res
 
 

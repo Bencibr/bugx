@@ -1466,3 +1466,22 @@ def current_version_str() -> str:
     """返回当前引擎/CLI 版本号，用于 User-Agent（自包含零反向导入）。"""
     return client_version()
 
+
+def refresh_stored_access_token(base_url: str | None = None) -> str | None:
+    """Refresh the persisted agent access token and return it.
+
+    Telemetry uses its own lightweight HTTP client and therefore does not pass
+    through CloudClient's proactive 401 retry. This helper gives it the same
+    credential rotation semantics without duplicating the CAS-safe refresh
+    implementation. It is best-effort: failures leave the caller on its normal
+    retry/outbox path.
+    """
+    try:
+        client = CloudClient(base_url=base_url)
+        if not client._refresh():
+            return None
+        token = client.cred.token
+        return token if isinstance(token, str) and token.strip() else None
+    except Exception:  # noqa: BLE001 - telemetry must remain best-effort
+        return None
+

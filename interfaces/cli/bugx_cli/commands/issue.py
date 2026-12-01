@@ -199,6 +199,8 @@ def command_issue(args: argparse.Namespace) -> int:
     session_info = payload.get("session_id") or "未关联会话 (纯日志与环境)"
     error_summary = payload.get("error_message") or payload.get("title") or "无"
     log_lines = len(payload.get("logs_slice") or [])
+    snapshot = payload.get("diagnostic_snapshot") or {}
+    completeness = snapshot.get("completeness") or {}
 
     # 打印脱敏审计摘要
     print("\n" + "=" * 60)
@@ -211,6 +213,10 @@ def command_issue(args: argparse.Namespace) -> int:
     print(f" • 异常摘要: {error_summary[:80]}")
     print(f" • 宿主环境: {payload.get('host')} (OS: {payload.get('environment', {}).get('os')})")
     print(f" • 日志附带: {log_lines} 行")
+    print(
+        f" • 诊断完整度: {completeness.get('score', 0):.0%}"
+        f"（缺失: {', '.join(completeness.get('missing') or []) or '无'}）"
+    )
     print(f" • 数据包大小: {raw_size_kb:.1f} KB (Gzip 压缩后: {comp_size_kb:.1f} KB)")
     print(f" • 隐私脱敏项: {', '.join(redacted_categories) if redacted_categories else '未检出敏感凭据 (安全)'}")
     print("=" * 60)

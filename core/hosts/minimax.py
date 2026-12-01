@@ -6,7 +6,9 @@ embedded local-plugin-v1 contract:
 
 * user plugins are discovered below ~/.minimax/plugins/<plugin>/;
 * the package manifest is .minimax-plugin/plugin.json;
-* MCP servers are declared in servers.mcp.json;
+* MCP servers are NOT declared in the plugin package (plugin-scoped stdio cwd is
+  confined to the plugin/data roots); project-level channels live in
+  ``<workspace>/.mcp.json`` (Claude-compatible);
 * plugin subagents are Markdown files under agents/ and Skills under skills/;
 * the Agents roster uses ~/.minimax/agents/<name>/agent.md for Custom Agents.
 
@@ -121,8 +123,10 @@ def _unsupported_autonomous(_ctx: RunContext) -> list[str]:
     )
 
 
-def _mcp_config_paths(_root: Path) -> tuple[Path, ...]:
-    return (_minimax_plugin_root() / "servers.mcp.json",)
+def _mcp_config_paths(root: Path) -> tuple[Path, ...]:
+    # 项目级 MCP：MiniMax Code 兼容读取工作区根目录的 .mcp.json（Claude 形态）。
+    # 插件级 stdio MCP 的 cwd 只能是插件根/数据根，无法指向用户项目。
+    return (Path(root).resolve() / ".mcp.json",)
 
 
 def _agent_config_path(_root: Path) -> Path:
@@ -155,6 +159,9 @@ PLUGIN = HostPlugin(
         capabilities=frozenset({
             "user-agent-registration",
             "user-level-plugin",
+            # 项目级 MCP（<项目>/.mcp.json，绝对 --root）：插件级 stdio MCP 的
+            # cwd 只能是插件根/数据根，无法指向用户工作区。
+            "native-mcp-config",
         }),
         interaction={
             "tool": "MiniMax Code Agent UI",
@@ -189,12 +196,11 @@ PLUGIN = HostPlugin(
     mcp_write=McpWriteFacet(
         container_key="mcpServers",
         writer_key=_NAME,
-        project_relpath=None,
-        global_scope="~/.minimax/plugins/bugx/servers.mcp.json",
+        project_relpath=".mcp.json",
+        global_scope=None,
         mirror_relpaths=(),
-        requires_absolutize=False,
+        requires_absolutize=True,
         entry_extra={},
-        custom_writer=True,
     ),
     acp=AcpFacet(plugin=_NAME),
 )
@@ -234,7 +240,7 @@ def run_static_degraded(root: Path | None = None) -> dict:
         "agent_entry": str(_agent_config_path(root or Path.cwd())),
         "worker_entry": str(plugin_root / "agents" / "bugx-worker.md"),
         "plugin_manifest": str(manifest),
-        "mcp_config": str(plugin_root / "servers.mcp.json"),
+        "mcp_config": str(Path(root or Path.cwd()).resolve() / ".mcp.json"),
         "findings": [],
         "evidence": {
             "availability_detail": availability_detail,

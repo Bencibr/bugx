@@ -607,6 +607,7 @@ auth status 只显示 presence 和状态；--verify 可能访问网络。provide
 #### 证据与判定
 
 ```sh
+bugx telemetry status --json
 bugx telemetry inspect --latest --json
 bugx telemetry flush --batch-size 20
 bugx config set telemetry.data_sharing false
@@ -615,7 +616,8 @@ BUGX_TELEMETRY_ENABLED=0 bugx telemetry flush --batch-size 20
 
 - 未配置 `telemetry.data_sharing` 且未设置 `BUGX_TELEMETRY_ENABLED` 时，源码默认门禁为开启；普通 CLI 命令每天最多生成一次 `installed`（首次）或 `heartbeat`（后续）事件。
 - 关闭时应看到 `遥测已关闭，未执行网络上传。`，退出码 0 只表示安全跳过；`BUGX_TELEMETRY_ENABLED=0` 或非法值会关闭当前进程，持久化 `telemetry.data_sharing=false` 是硬关闭，不能用 `BUGX_TELEMETRY_ENABLED=1` 绕过。
-- 启用时，`flush` 输出中的 `sent`/`remaining`、`~/.bugx/telemetry/egress_audit.log` 的 HTTP 状态必须与服务端事件接收/安装统计一起判断。没有服务端 2xx 或管理端统计证据只能是 `UNVERIFIED`。
+- 启用时，`status` 中的 `count`/`event_types`/`last_error`、`flush` 输出中的 `sent`/`remaining`、`~/.bugx/telemetry/egress_audit.log` 的 HTTP 状态必须与服务端事件接收/安装统计一起判断。没有服务端 2xx 或管理端统计证据只能是 `UNVERIFIED`。
+- 出现 `401` 时客户端会尝试用 refresh token 续期并重试一次；服务端 telemetry ingest 对过期/吊销 bearer 降级为匿名事件而不是丢弃。若 `status` 仍持续显示 401，检查服务端凭据/会话缓存并重新登录，而不是反复 `flush`。
 - `~/.bugx/telemetry/installation-state.json` 是本地每日节流状态，不是服务端 receipt；旧 audit 行不会因关闭而消失。
 
 #### 恢复

@@ -16,6 +16,7 @@ import os
 import platform
 import re
 import subprocess
+import sys
 import time
 import traceback
 import urllib.error
@@ -210,23 +211,350 @@ def _safe_project_directory(project_root: Path, candidate: Path) -> Path | None:
     return _safe_project_path(project_root, candidate, directory=True)
 
 
-def collect_recent_logs(project_root: Path, max_lines: int = 500) -> list[str]:
-    """读取最近的运行态核心日志切片。"""
-    log_candidates = [
+def _tail_text_lines(path: Path, *, max_lines: int, max_bytes: int = 262144) -> list[str]:
+    """Read the bounded tail of a text/JSONL file without loading it whole."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return []
+        size = path.stat().st_size
+        with path.open("rb") as handle:
+            if size > max_bytes:
+                handle.seek(size - max_bytes)
+            raw = handle.read()
+    except OSError:
+        return []
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    if size > max_bytes and lines:
+        # First line may be a partial cut; drop it.
+        lines = lines[1:]
+    return lines[-max_lines:]
+
+
+def _fallback_log_paths(project_root: Path) -> list[Path]:
+    """Project-scoped / global / host diagnostic log candidates."""
+    candidates: list[Path] = []
+    try:
+        from core.runtime import bugx_logging
+
+        candidates.append(bugx_logging.log_path(project_root))
+        candidates.append(bugx_logging.global_log_path(project_root))
+        host_dir = bugx_logging.global_log_root() / "projects" / bugx_logging.project_log_id(project_root) / "hosts"
+        try:
+            candidates.extend(sorted(host_dir.glob("*.jsonl")))
+        except OSError:
+            pass
+    except Exception:
+        pass
+    return candidates
+
+
+def collect_log_bundle(
+    project_root: Path, max_lines: int = 500,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Collect bounded recent logs plus per-source provenance.
+
+    Covers project ``.bugx/logs``, global fallback
+    (``~/.bugx/logs/projects/<project_id>/bugx.jsonl``) and host logs. The
+    provenance lets the backend distinguish "no logs exist" from "collection
+    failed/truncated".
+    """
+    project_candidates = [
         project_root / ".bugx" / "logs" / "bugx.jsonl",
         project_root / ".bugx" / "logs" / "audit.log",
     ]
+    candidates: list[Path] = []
+    for candidate in [*project_candidates, *_fallback_log_paths(project_root)]:
+        if candidate not in candidates:
+            candidates.append(candidate)
 
-    for log_path in log_candidates:
-        safe_log = _safe_project_file(project_root, log_path)
-        if safe_log is not None:
-            try:
-                lines = safe_log.read_text(encoding="utf-8", errors="replace").splitlines()
-                return lines[-max_lines:]
-            except Exception:
+    merged: list[str] = []
+    seen: set[str] = set()
+    sources: list[dict[str, Any]] = []
+    for path in candidates:
+        safe_log = _safe_project_file(project_root, path)
+        if safe_log is None:
+            # Global fallback paths live outside the project root; still reject
+            # symlinks but allow a regular file.
+            if path.is_symlink() or not path.is_file():
                 continue
+            safe_log = path
+        try:
+            lines = _tail_text_lines(safe_log, max_lines=max_lines)
+        except Exception as exc:
+            sources.append({"path": str(path), "lines": 0, "error": type(exc).__name__})
+            continue
+        if not lines:
+            continue
+        sources.append({"path": str(path), "lines": len(lines)})
+        for line in lines:
+            if line not in seen:
+                seen.add(line)
+                merged.append(line)
+            if len(merged) >= max_lines:
+                return merged[-max_lines:], sources
+    return merged[-max_lines:], sources
 
-    return []
+
+def collect_recent_logs(project_root: Path, max_lines: int = 500) -> list[str]:
+    """读取最近的运行态核心日志切片（兼容封装）。"""
+    lines, _ = collect_log_bundle(project_root, max_lines=max_lines)
+    return lines
+
+
+def collect_session_timeline(project_root: Path) -> dict[str, Any]:
+    """Collect a bounded lifecycle timeline for crash/issue diagnostics.
+
+    The CLI crash path often has no ``.bugx/sessions/*.json`` (especially
+    ``doctor`` on an uninitialized/broken installation), which previously left
+    ``session_data`` empty. Read the active lifecycle runtime/events and
+    supervisor history instead so the backend can reconstruct what happened.
+    """
+    timeline: dict[str, Any] = {
+        "polling_id": None,
+        "lifecycle_id": None,
+        "runtime": None,
+        "events": [],
+        "supervisor_history": [],
+        "source": "none",
+    }
+    root = Path(project_root)
+    pollings = root / ".bugx" / "pollings"
+    if pollings.is_symlink() or not pollings.is_dir():
+        return timeline
+    try:
+        lifecycle_dirs = sorted(
+            (
+                path for path in pollings.glob("*/lifecycles/*")
+                if path.is_dir() and not path.is_symlink()
+            ),
+            key=lambda path: path.stat().st_mtime if path.exists() else 0,
+            reverse=True,
+        )
+    except OSError:
+        return timeline
+    if not lifecycle_dirs:
+        return timeline
+    lifecycle = lifecycle_dirs[0]
+    state_dir = lifecycle / "state"
+    timeline["lifecycle_id"] = lifecycle.name
+    timeline["polling_id"] = lifecycle.parent.parent.name
+
+    runtime_path = state_dir / "runtime.json"
+    try:
+        if runtime_path.is_file() and not runtime_path.is_symlink() and runtime_path.stat().st_size <= 2 * 1024 * 1024:
+            runtime = json.loads(runtime_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(runtime, dict):
+                timeline["runtime"] = {
+                    key: runtime.get(key)
+                    for key in (
+                        "state", "active", "host", "session_id", "lifecycle_id",
+                        "lifecycle_terminal", "lifecycle_outcome",
+                        "lifecycle_stop_reason", "started_at", "last_error",
+                    )
+                }
+                events = runtime.get("events")
+                if isinstance(events, list):
+                    timeline["events"] = events[-100:]
+                timeline["source"] = "runtime"
+    except (OSError, ValueError):
+        pass
+
+    lifecycle_events = lifecycle / "events.jsonl"
+    if timeline["source"] == "none" or not timeline["events"]:
+        event_lines = _tail_text_lines(lifecycle_events, max_lines=100)
+        parsed: list[Any] = []
+        for line in event_lines:
+            try:
+                parsed.append(json.loads(line))
+            except (TypeError, ValueError):
+                continue
+        if parsed:
+            timeline["events"] = parsed[-100:]
+            timeline["source"] = "events.jsonl"
+
+    supervisor_path = state_dir / "supervisor.json"
+    try:
+        if supervisor_path.is_file() and not supervisor_path.is_symlink() and supervisor_path.stat().st_size <= 4 * 1024 * 1024:
+            supervisor = json.loads(supervisor_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(supervisor, dict):
+                history = supervisor.get("history")
+                if isinstance(history, list):
+                    timeline["supervisor_history"] = history[-50:]
+                timeline["supervisor"] = {
+                    key: supervisor.get(key)
+                    for key in (
+                        "status", "run_id", "round_no", "revision",
+                        "last_error", "completed_at",
+                    )
+                }
+    except (OSError, ValueError):
+        pass
+    return timeline
+
+
+
+def _read_small_json(path: Path, *, limit: int = 262144) -> dict[str, Any] | None:
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def collect_installation_context(project_root: Path) -> dict[str, Any]:
+    """Bounded installation facts the backend needs to reproduce a CLI crash."""
+    root = Path(project_root)
+    manifest = _read_small_json(root / ".bugx" / "manifest.json")
+    hosts = _read_small_json(root / ".bugx" / "hosts.json")
+    installed = []
+    if isinstance(hosts, dict):
+        for item in hosts.get("installed") or []:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                installed.append(item["name"])
+    engine = {}
+    try:
+        from core.infra.build_info import get_build_id
+
+        engine = {
+            "build_id": get_build_id(),
+            "version": client_version(),
+            "channel": None,
+            "metadata_present": False,
+        }
+        from core.infra.client_metadata import release_channel
+
+        engine["channel"] = release_channel()
+        metadata = Path(os.environ.get("BUGX_HOME", str(Path.home() / ".bugx"))) / "core" / "metadata.txt"
+        engine["metadata_present"] = metadata.is_file()
+    except Exception:
+        pass
+    return {
+        "project_root": str(root),
+        "manifest_present": isinstance(manifest, dict),
+        "manifest_layout_version": (manifest or {}).get("layout_version"),
+        "hosts_installed": sorted(installed),
+        "engine": engine,
+    }
+
+
+def collect_command_history(logs: list[str], *, limit: int = 20) -> list[dict[str, Any]]:
+    """Extract recent CLI command lifecycle from diagnostic JSONL lines."""
+    history: list[dict[str, Any]] = []
+    for line in logs:
+        try:
+            entry = json.loads(line)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(entry, dict):
+            continue
+        command = entry.get("command")
+        event = entry.get("event")
+        if not isinstance(command, str):
+            continue
+        if event not in {"command_started", "command_finished", "command_failed"}:
+            continue
+        item: dict[str, Any] = {
+            "event": event,
+            "command": command,
+            "timestamp": entry.get("timestamp"),
+            "pid": entry.get("pid"),
+            "build_id": entry.get("build_id"),
+        }
+        for key in ("exit_code", "message", "error_code"):
+            if key in entry:
+                item[key] = entry.get(key)
+        history.append(item)
+    return history[-limit:]
+
+
+def build_diagnostic_snapshot(
+    project_root: Path,
+    *,
+    command: str | None = None,
+    command_argv: list[str] | None = None,
+    exc: BaseException | None = None,
+    log_bundle: tuple[list[str], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Build one bounded, server-consumable diagnostic snapshot (schema v2)."""
+    env = collect_environment_context()
+    timeline = collect_session_timeline(project_root)
+    if log_bundle is None:
+        logs, log_sources = collect_log_bundle(project_root, max_lines=200)
+    else:
+        logs, log_sources = log_bundle
+    installation = collect_installation_context(project_root)
+    error = None
+    if exc is not None:
+        error = {
+            "type": type(exc).__name__,
+            "message": str(exc)[:2000],
+            "traceback": normalize_traceback_and_paths(
+                "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
+                project_root,
+            )[:20000],
+            "fingerprint": compute_crash_fingerprint(exc),
+        }
+    present = {
+        "environment": bool(env),
+        "command": bool(command or command_argv),
+        "traceback": bool(error and error.get("traceback")),
+        "session_timeline": bool(timeline.get("events") or timeline.get("supervisor_history")),
+        "logs": bool(logs),
+        "installation": bool(installation),
+    }
+    missing = [name for name, ok in present.items() if not ok]
+    snapshot: dict[str, Any] = {
+        "schema_version": 2,
+        "generated_at": time.time(),
+        "client": {
+            "version": env.get("bugx_version"),
+            "build_id": installation.get("engine", {}).get("build_id"),
+            "channel": installation.get("engine", {}).get("channel"),
+            "python": env.get("python_version"),
+            "os": env.get("os"),
+        },
+        "environment": env,
+        "command": {
+            "name": command,
+            "argv": list(command_argv or []),
+            "cwd": os.getcwd(),
+        },
+        "error": error,
+        "session": {
+            "polling_id": timeline.get("polling_id"),
+            "lifecycle_id": timeline.get("lifecycle_id"),
+            "runtime": timeline.get("runtime"),
+            "supervisor": timeline.get("supervisor"),
+        },
+        "timeline": {
+            "source": timeline.get("source"),
+            "events": timeline.get("events") or [],
+            "supervisor_history": timeline.get("supervisor_history") or [],
+        },
+        "logs": {
+            "line_count": len(logs),
+            "sources": log_sources,
+        },
+        "command_history": collect_command_history(logs),
+        "installation": installation,
+        "completeness": {
+            "score": round((len(present) - len(missing)) / max(1, len(present)), 4),
+            "present": present,
+            "missing": missing,
+            "truncated": False,
+        },
+    }
+    # Keep the snapshot small; logs themselves stay in top-level logs_slice.
+    raw = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+    if len(raw) > 1_200_000:
+        snapshot["timeline"]["events"] = snapshot["timeline"]["events"][-30:]
+        snapshot["timeline"]["supervisor_history"] = snapshot["timeline"]["supervisor_history"][-15:]
+        snapshot["command_history"] = snapshot["command_history"][-5:]
+        snapshot["completeness"]["truncated"] = True
+    return snapshot
 
 
 def build_issue_payload(
@@ -276,7 +604,15 @@ def build_issue_payload(
             except Exception:
                 pass
 
-    logs = collect_recent_logs(project_root) if include_logs else []
+    logs, log_sources = (
+        collect_log_bundle(project_root, max_lines=500) if include_logs else ([], [])
+    )
+    snapshot = build_diagnostic_snapshot(
+        project_root,
+        command=(sys.argv[1] if len(sys.argv) > 1 else "issue-report"),
+        command_argv=list(sys.argv),
+        log_bundle=(logs, log_sources),
+    )
 
     error_type = "SessionAnomaly"
     error_message = extracted_error or ""
@@ -296,8 +632,19 @@ def build_issue_payload(
         "session_data": {
             "session": session_data,
             "events": events[-100:] if events else [],
+            "timeline": snapshot.get("timeline") or {},
+            "diagnostics": snapshot,
         },
+        "diagnostic_snapshot": snapshot,
         "logs_slice": logs,
+        "diagnostic_collection": {
+            "log_lines": len(logs),
+            "log_sources": log_sources,
+            "timeline_events": len((snapshot.get("timeline") or {}).get("events") or []),
+            "timeline_source": (snapshot.get("timeline") or {}).get("source"),
+            "session_found": bool(session_data),
+            "completeness": snapshot.get("completeness"),
+        },
     }
     if attached_fingerprint:
         payload["attached_fingerprint"] = attached_fingerprint
@@ -548,7 +895,16 @@ def auto_report_crash(
     raw_tb = traceback.format_exc()
     norm_tb = normalize_traceback_and_paths(raw_tb, project_root)
     env = collect_environment_context()
-    logs = collect_recent_logs(project_root, max_lines=50) if project_root else []
+    logs, log_sources = (
+        collect_log_bundle(project_root, max_lines=200) if project_root else ([], [])
+    )
+    snapshot = build_diagnostic_snapshot(
+        project_root,
+        command=command or "unknown",
+        command_argv=list(sys.argv),
+        exc=exc,
+        log_bundle=(logs, log_sources),
+    ) if project_root else {}
 
     title = f"Crash [{type(exc).__name__}]: {str(exc)[:120]}"
     payload: dict[str, Any] = {
@@ -562,9 +918,21 @@ def auto_report_crash(
         "traceback": norm_tb,
         "fingerprint": fingerprint,
         "command": command or "unknown",
+        "command_argv": list(sys.argv),
         "is_auto_reported": True,
         "environment": env,
+        "session_id": (snapshot.get("session") or {}).get("lifecycle_id") or "",
+        "session_data": (snapshot.get("timeline") or {}) if snapshot else {},
+        "diagnostic_snapshot": snapshot,
         "logs_slice": logs,
+        "diagnostic_collection": {
+            "project_root": str(project_root) if project_root else None,
+            "log_lines": len(logs),
+            "log_sources": log_sources,
+            "timeline_events": len((snapshot.get("timeline") or {}).get("events") or []),
+            "timeline_source": (snapshot.get("timeline") or {}).get("source"),
+            "completeness": (snapshot.get("completeness") or {}),
+        },
     }
 
     # 执行三级安全脱敏与源码遮蔽

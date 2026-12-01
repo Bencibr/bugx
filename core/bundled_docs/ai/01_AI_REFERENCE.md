@@ -2,9 +2,9 @@
 title: BugX AI Host and Worker Reference
 audience: AI hosts and native agents
 status: DOCUMENTATION_UNVERIFIED
-version: 0.1.8
+version: 0.1.9
 protocol: MCP 2024-11-05
-server: bugx-supervisor 0.1.8
+server: bugx-supervisor 0.1.9
 last-verified: 2026-11-17
 ---
 
@@ -99,15 +99,20 @@ autonomous host 选取不是独立事实表：baseline 五宿主来自 `AUTONOMO
 `interfaces/cli/bugx_cli/commands/plugin_kimi.py::_ensure_kimi_plugin` 实现，能力声明为
 `user-agent-registration`；Kimi 的 managed 插件注册由该宿主专用注册器完成，不能落入
 ZCode 专用的 `distribution-plugin` 分支（`core/hosts/kimi.py`）。
+Kimi 插件级 MCP 的 cwd 固定为插件目录（宿主 `cwd: config.cwd ?? pluginRoot`，cwd 仅允许插件内相对路径），
+`--root .` 会指错项目；因此插件清单不声明 `mcpServers`，项目级三通道由
+`bugx install --agent kimi` 写入 `<项目>/.kimi-code/mcp.json`（`requires_absolutize=True`，绝对 `--root`）。
 
 Qoder `install --agent qoder` 合并根 `.mcp.json:mcpServers`，以项目绝对 `--root` 登记 `bugx-supervisor`、`bugx-supervisor-worker`、`bugx-cloud`（并自动迁移移除旧 `bugx-docs`）。Windows 使用安装进程的绝对 Python `.exe` 与 `-P -m bugx_cli.cli`，npm 额外传递该安装的 `PYTHONPATH`、`BUGX_ASSET_ROOT`、`BUGX_CLI_SOURCE`。Doctor 和运行时读取项目级 `.qoder/settings.json` 与根 `.mcp.json`，根定义覆盖同名 server。Doctor 将相对 `--root` 或过期 Windows 启动器判为过期。工具调用需要 Qoder 新会话加载配置并完成项目级批准。卸载依据 Claude / FunIDE / Qoder 的剩余登记决定是否保留根配置中的共享条目。
 
 MiniMax Code 3.1.17 使用 `<DATA_DIR>/agents/bugx/agent.md` 注册 `BugX` 自定义 Agent。
 `<DATA_DIR>/plugins/bugx/.minimax-plugin/plugin.json` 的 `author` 为字符串，
-`servers.mcp.json` 用 `schemaVersion: 1` 和 `mcpServers` 声明插件 MCP。插件提供
-`bugx:bugx-worker` 和 `bugx` Skill。默认 `<DATA_DIR>` 为 `~/.minimax`，可用
+`mcpServers` 为空数组（Plugin V1 合法形态）；插件级 stdio MCP 的 cwd 被限制在插件根/数据根，
+`--root .` 会指向插件目录而非用户项目，因此项目级三通道改由
+`bugx install --agent minimax` 写入项目根 `.mcp.json`（MiniMax 兼容读取，绝对 `--root`）。
+插件提供 `bugx:bugx-worker` 和 `bugx` Skill。默认 `<DATA_DIR>` 为 `~/.minimax`，可用
 `MINIMAX_DATA_DIR` 隔离。主 Agent 的 `x-mavis.avatar` 相对引用同目录的 `bugx-avatar-512.png`。
-`minimax_user_agents` 回执含主 Agent、头像、Worker 与 MCP 路径。
+`minimax_user_agents` 回执含主 Agent、头像、Worker 与项目 MCP 路径。
 注册验证覆盖两个入口，实际 MCP 调用、headless 和标准 ACP 尚未验证。
 
 `bugx install --agent antigravity` 安装用户级 `~/.gemini/config/plugins/bugx-review`。
@@ -356,7 +361,7 @@ report source 语义：
 
     protocolVersion: 2024-11-05
     serverName: bugx-supervisor
-    serverVersion: 0.1.8
+    serverVersion: 0.1.9
     hostHeartbeatIntervalSeconds: 5.0
     transport: local stdio
 
@@ -526,6 +531,7 @@ Shared tools：
     bugx_scheduling_telemetry
     bugx_global_telemetry
     bugx_retrieval_metrics
+    bugx_record_telemetry
     bugx_mining_explore
     bugx_mining_audit
     bugx_test_mutate
@@ -534,6 +540,10 @@ Shared tools：
     bugx_memory_query
 
 总工具数为 66。工具名存在不代表当前 role、Host、scope 或生命周期允许调用；role gate 和 claim epoch 始终优先。
+
+遥测事件由引擎自动产生：`code_review`（CLI post 与 MCP finish，`event_id=cr:<session>:<round>`）、`session_summary`（`ss:<session>`）、`round_summary`（`rs:<session>:<cycle>`）、`attack_graph` 与每日 `installation`/`heartbeat`。宿主只有在需要补报工具侧特有指标时才调用 `bugx_record_telemetry`，不得重复提交引擎已自动产生的同一 `event_id`；`summary`/`metrics` 中禁止源码、路径或凭据明文。
+
+`bugx_scheduling_telemetry`、`bugx_retrieval_metrics`、`bugx_global_telemetry` 是本地只读诊断面（进程内/SQLite），不进入远端审查事件流；远端统计以 `code_review` 为主，`session_summary`/`round_summary` 用于时间线与会话聚合。
 
 Supervisor 只读门面共享同一状态分类：工作区未初始化返回 `UNINITIALIZED/INITIALIZE_PROJECT`；已初始化但 run 未 start 返回 `NO_RUN/START_RUN`，此时 `bugx_supervisor_coverage` 的 coverage 为空、revision=0、`initialized=true`。禁止把未开跑兜底成重装指引。
 
@@ -854,7 +864,7 @@ AI 不得猜测 data sharing consent、report policy、tooling choice、repair s
 |---|---|---|---|---|---|
 | knowledge sync | `bugx cloud sync` | V2 knowledge records（patterns/incidents/tool experience/consumption/tombstones；project 层有本地过滤） | `project|global|all`；显式 `--scope` 优先，省略时读 `cloud.sync_scope_default`，未配置默认为 `project` | 双向；每层 `pull baseline → push → pull`，写 SyncStore/outbox/inbox/conflict/dead-letter | 每层 summary + `cloud status --json` cursor/error/queue/conflict 收敛；0/`ok` 不足够 |
 | project profile | `bugx project sync` | `wire_project_profile(profile)` 的紧凑项目画像/代码指标 | 当前 root；无 knowledge scope | 单向网络，登记/写 `<ROOT>/.bugx/cloud-project.json`；完整 profile 留本地 | JSON `status=ok`, `project_id`, `synced=true`, remote result |
-| telemetry | 普通 CLI 命令每日最多自动记录一次安装/心跳；`bugx telemetry flush|upload` 显式排空队列 | 独立飞轮 outbox 的脱敏事件/metrics；安装事件只带作用域化 installation ID、匿名 device ID、版本/渠道/制品类型/平台；strict 会缩减字段 | 用户级 outbox；batch default 20；未配置时门禁默认开启 | 单向；成功发送项从 outbox 清除，失败保留/递增 attempts；`telemetry.data_sharing=false` 或 `BUGX_TELEMETRY_ENABLED=0` 时本地/远程均停 | 启用时看 `telemetry inspect --latest --json`、egress audit、flush 的 `sent/remaining` 和服务端安装统计；关闭时 `flush` 不联网且返回 0 只表示跳过 |
+| telemetry | 引擎自动产生 `code_review/session_summary/round_summary/attack_graph`，普通 CLI 命令每日最多一次安装/心跳；`bugx telemetry status|flush|upload` 查看/排空队列 | 独立飞轮 outbox 的脱敏事件/metrics；schema v3 带 session/round、host/model、耗时/token/finding/coverage；安装事件只带作用域化 installation ID、匿名 device ID、版本/渠道/制品类型/平台；strict 只保留结构化指标 | 用户级 outbox；batch default 20；未配置时门禁默认开启；event_id 幂等 | 单向；成功发送项从 outbox 清除，失败保留/递增 attempts/记录 last_error；401 先 refresh 重试一次；`telemetry.data_sharing=false` 或 `BUGX_TELEMETRY_ENABLED=0` 时本地/远程均停 | 启用时看 `telemetry status --json`（count/event_types/last_error）、inspect、egress audit、flush 的 `sent/remaining` 和服务端统计；关闭时 `flush` 不联网且返回 0 只表示跳过 |
 | diagnostic report | `bugx cloud log-report` | 诊断日志尾部；default 256 KB，handler clamp 1..1024；device/version/kind/payload | 当前 root；kind default `cli-diagnostics` | 单向 POST，需 auth/配额；日志可能含路径和上下文 | 上传前审查 + bytes/lines、网络结果、退出码 |
 | lesson feedback | `bugx cloud feedback` | 本地 feedback 的 lesson_id/outcome，最多 100，附可选 run/project | 当前项目/lifecycle filter | `--dry-run` 无网络；非 dry-run 单向 POST | dry-run 预览或 updated/missing、网络结果、退出码 |
 | issue/crash reporting | `bugx feedback` / `bugx issue report` / 顶层未捕获异常自动诊断 | 异常堆栈、环境上下文、会话脱敏摘要、近 50 行日志（自动上报强制 mask_source=True 并执行 24h 指纹频控与本地 Outbox 兜底落盘） | project/global；支持 `--attach <fingerprint>` 补充说明 | 单向 POST `/api/v1/agent/issues`；自动上报受 `auto_report_enabled` 门禁与 `BUGX_NO_AUTO_REPORT=1` 约束 | 终端打印工单指纹/编号；离线落盘至 `~/.bugx/cache/crashes/` 并在次启动 Flush |
@@ -943,3 +953,20 @@ cloud dead-letter list --scope all --json
 - 扫描 `pollings/*/lifecycles/*/state/supervisor.json`（mtime 升序，新 lifecycle 覆盖旧值）；
 - 编程入口：`core.supervisor.cross_round.aggregate(root)`；
 - 人类输出新增「跨轮聚合」信息行；进度结论以 merged 口径为准，rounds 仅作分轮展示。
+
+## 14. 宿主编排与运行时环境边界（0.1.9 待发）
+
+- **Kimi/MiniMax 的 MCP 只在项目级注册**：两者插件级 stdio MCP 的 cwd 由宿主锁定在
+  插件根/数据根（Kimi `cwd: config.cwd ?? pluginRoot`，cwd 仅允许插件内相对路径；MiniMax
+  `cwd ∈ {./, ${PLUGIN_ROOT}, ${PLUGIN_DATA}}`），插件清单不得声明 `--root .`。
+  项目级目标：Kimi `<root>/.kimi-code/mcp.json`、MiniMax `<root>/.mcp.json`；
+  `bugx install --agent <kimi|minimax>` 以绝对 `--root` 写入三通道。
+- **npm 包装器不安装运行时**：`scripts/ensure-python.mjs` 只探测系统 Python 3.11+；
+  缺失时写 `runtime/python-manifest.json = {type:"missing", guidance:{schema:"bugx-env-repair/1", actions[...], env_override:"BUGX_PYTHON", verify:["bugx --version","bugx doctor --json"]}}`
+  并 exit 0。`interfaces/bin/bugx.js` 在无解释器时打印同一组 `REPAIR_REQUIRED` 步骤并 exit 2。
+- **AI 环境自修复契约**：宿主 AI 遇 `REPAIR_REQUIRED` 或 Supervisor MCP 未加载时，执行
+  平台化安装步骤 / `BUGX_PYTHON` 覆盖 / `bugx install --agent <host> --root <root>`
+  （无全局 CLI 用 `npx --yes bugx-cli install ...`），随后提示用户新建会话。
+  插件与 postinstall 一律不得下载或安装 Python/Node 运行时。
+- `bugx doctor` 对 kimi/minimax 的检查 = 插件包完整性 + 项目级 MCP 容器逐条匹配；
+  home scope（root == `$HOME`）不做项目 MCP 断言。

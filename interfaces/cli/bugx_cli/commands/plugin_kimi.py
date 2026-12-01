@@ -77,7 +77,13 @@ def _build_agent_bugx(locale: str | None = None) -> str:
         "该入口只把任务交给当前 Kimi Code 会话；BugX CLI 只安装资源，不直接执行审计。\n\n"
         "## 交互适配\n"
         "- 使用结构化提示呈现交互决策。\n"
-        "- 确保可访问 `bugx-supervisor` 与 `bugx-supervisor-worker` MCP 工具。\n"
+        "- 确保可访问 `bugx-supervisor` 与 `bugx-supervisor-worker` MCP 工具。\n\n"
+        "## 环境自修复（首次使用）\n"
+        "- 若 Supervisor MCP 工具未加载：在当前项目执行 `bugx install --agent kimi --root .`\n"
+        "  （没有全局 bugx 时用 `npx --yes bugx-cli install --agent kimi --root .`），\n"
+        "  它会写入 `.kimi-code/mcp.json`（绝对项目根）；随后请用户新建会话再继续。\n"
+        "- 若 Python 3.11+ 不可用：按 `bugx` 输出的 REPAIR_REQUIRED 指引由你执行环境修复，\n"
+        "  不要在插件目录里安装运行时。\n"
     ) if is_zh else (
         "# BugX\n\n"
         "This is BugX's Kimi Code entry.\n\n"
@@ -89,7 +95,14 @@ def _build_agent_bugx(locale: str | None = None) -> str:
         "resources and does not run audits directly.\n\n"
         "## Interaction Adaptation\n"
         "- Present interaction decisions with structured prompts.\n"
-        "- Ensure `bugx-supervisor` and `bugx-supervisor-worker` MCP tools are accessible.\n"
+        "- Ensure `bugx-supervisor` and `bugx-supervisor-worker` MCP tools are accessible.\n\n"
+        "## Environment self-repair (first run)\n"
+        "- If Supervisor MCP tools are not loaded: run `bugx install --agent kimi --root .`\n"
+        "  in the current project (or `npx --yes bugx-cli install --agent kimi --root .`\n"
+        "  when no global bugx exists). It writes `.kimi-code/mcp.json` with an absolute\n"
+        "  project root; ask the user to start a new session afterwards.\n"
+        "- If Python 3.11+ is unavailable: follow the REPAIR_REQUIRED guidance printed by\n"
+        "  `bugx` and repair the host environment; never install runtimes inside the plugin.\n"
     )
     rendered = (
         "---\n"
@@ -177,42 +190,10 @@ def _build_desktop_plugin_manifest(version: str = "0.1.3", locale: str | None = 
             },
             "iconUrl": KIMI_PLUGIN_ICON_URL,
         },
-        "mcpServers": {
-            "bugx-supervisor": {
-                "command": "bugx",
-                "args": [
-                    "mcp",
-                    "serve",
-                    "--root",
-                    ".",
-                    "--role",
-                    "host",
-                ],
-            },
-            "bugx-supervisor-worker": {
-                "command": "bugx",
-                "args": [
-                    "mcp",
-                    "serve",
-                    "--root",
-                    ".",
-                    "--role",
-                    "worker",
-                ],
-            },
-            "bugx-cloud": {
-                "command": "bugx",
-                "args": [
-                    "mcp",
-                    "docs",
-                    "serve",
-                    "--root",
-                    ".",
-                    "--db",
-                    ".bugx/knowledge/docs.sqlite3",
-                ],
-            },
-        },
+        # 插件清单不再声明 mcpServers：Kimi 插件级 MCP 以插件目录为 cwd spawn
+        # （宿主 ``cwd: config.cwd ?? pluginRoot`` 且 cwd 只允许插件内相对路径），
+        # ``--root .`` 会指向插件包自身而不是用户项目。项目级 MCP 由
+        # ``bugx install`` 写入 ``<项目>/.kimi-code/mcp.json``（绝对 --root）。
     }
 
 
@@ -378,7 +359,12 @@ def _ensure_kimi_plugin(
 
 
 def validate_install(root: Path) -> tuple[bool, str]:
-    """Verify Kimi Code plugin registration, files, and MCP server channels."""
+    """Verify Kimi Code plugin registration and files.
+
+    MCP 不在插件清单内：Kimi 插件级 MCP 的 cwd 固定为插件目录，无法指向用户项目；
+    项目级三通道由 ``bugx install`` 写入 ``<项目>/.kimi-code/mcp.json``（绝对 --root）。
+    容器是否就绪由项目 MCP 校验负责，本函数只断言插件包与注册状态。
+    """
     del root
     try:
         kimi_home = _kimi_code_home()
@@ -424,17 +410,6 @@ def validate_install(root: Path) -> tuple[bool, str]:
         manifest_data = json.loads(manifest.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         return False, f"Kimi Code kimi.plugin.json 无法解析（{manifest}）：{exc}"
-    servers = manifest_data.get("mcpServers") if isinstance(manifest_data, dict) else None
-    if not isinstance(servers, dict):
-        return False, f"Kimi Code kimi.plugin.json 缺少 mcpServers（{manifest}）"
-    missing_channels = [
-        ch for ch in ("bugx-supervisor", "bugx-supervisor-worker", "bugx-cloud")
-        if not isinstance(servers.get(ch), dict)
-    ]
-    if missing_channels:
-        return (
-            False,
-            f"Kimi Code kimi.plugin.json 缺少 {', '.join(missing_channels)}（{manifest}）；"
-            "请运行 `bugx install --agent kimi`",
-        )
-    return True, f"Kimi Code 插件与三通道 MCP 已就绪并启用（{dest}）"
+    if not isinstance(manifest_data, dict):
+        return False, f"Kimi Code kimi.plugin.json 顶层必须是对象（{manifest}）"
+    return True, f"Kimi Code 插件已就绪并启用（{dest}）"

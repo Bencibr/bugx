@@ -699,12 +699,15 @@ bugx project sync --root <ROOT> --json
 飞轮是独立的单向 outbox，不使用知识同步的五类 V2 ledger schema：
 
 ```sh
+bugx telemetry status --json
 bugx telemetry inspect --latest --json
 bugx telemetry export --out ./bugx-telemetry.bundle
 bugx telemetry flush --batch-size 20
 # upload 是 flush 的显式别名
 bugx telemetry upload --batch-size 20
 ```
+
+`status` 先看队列条数、事件类型分布与最近失败原因；`flush` 打印本次发送数和剩余条数，失败原因写入 outbox 的 `last_error`，不再只依赖退出码。
 
 当前默认本地位置是：
 

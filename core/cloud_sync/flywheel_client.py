@@ -333,8 +333,21 @@ class FlywheelOutbox:
                 created_at TEXT NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 0
             )""")
+            # Additive local-schema migration: existing installations keep their
+            # queued records and gain observability/idempotency columns in place.
+            self._ensure_column(conn, "event_id", "TEXT")
+            self._ensure_column(conn, "payload_hash", "TEXT")
+            self._ensure_column(conn, "last_error", "TEXT")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_quality ON outbox(tier, id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_event_id ON outbox(event_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_outbox_payload_hash ON outbox(payload_hash)")
             conn.commit()
+
+    @staticmethod
+    def _ensure_column(conn: sqlite3.Connection, name: str, ddl: str) -> None:
+        present = {str(row[1]) for row in conn.execute("PRAGMA table_info(outbox)").fetchall()}
+        if name not in present:
+            conn.execute(f"ALTER TABLE outbox ADD COLUMN {name} {ddl}")
 
     def count(self) -> int:
         with closing(self._connect()) as conn:
@@ -374,18 +387,37 @@ class FlywheelOutbox:
             )
             if not has_proof:
                 rank = 2
+        event_id = str(payload.get("event_id") or "").strip()
+        payload_hash = hashlib.sha256(raw).hexdigest()
         with closing(self._connect()) as conn:
+            # A retry must not append a second copy. Deterministic event_id is
+            # the primary key for review/session events; payload hash covers
+            # older callers and installation heartbeats that carry no event_id.
+            existing = None
+            if event_id:
+                existing = conn.execute("SELECT id FROM outbox WHERE event_id = ? LIMIT 1", (event_id,)).fetchone()
+            if existing is None and payload_hash:
+                existing = conn.execute("SELECT id FROM outbox WHERE payload_hash = ? LIMIT 1", (payload_hash,)).fetchone()
+            if existing is not None:
+                return int(existing[0])
             self._evict(conn, len(compressed))
             cursor = conn.execute(
-                "INSERT INTO outbox(payload, tier, size, created_at) VALUES (?, ?, ?, ?)",
-                (compressed, rank, len(compressed), dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")),
+                "INSERT INTO outbox(payload, tier, size, created_at, event_id, payload_hash) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    compressed, rank, len(compressed),
+                    dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                    event_id or None, payload_hash,
+                ),
             )
             conn.commit()
             return int(cursor.lastrowid)
 
     def items(self, limit: int = 100) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
-            rows = conn.execute("SELECT id, payload, tier, attempts, created_at FROM outbox ORDER BY id LIMIT ?", (limit,)).fetchall()
+            rows = conn.execute(
+                "SELECT id, payload, tier, attempts, created_at, event_id, last_error FROM outbox ORDER BY id LIMIT ?",
+                (limit,),
+            ).fetchall()
         result = []
         for row in rows:
             raw_blob = row[1]
@@ -395,7 +427,11 @@ class FlywheelOutbox:
                 payload_data = json.loads(raw_blob.decode("utf-8"))
             else:
                 payload_data = json.loads(raw_blob)
-            result.append({"id": row[0], "payload": payload_data, "tier": row[2], "attempts": row[3], "created_at": row[4]})
+            result.append({
+                "id": row[0], "payload": payload_data, "tier": row[2],
+                "attempts": row[3], "created_at": row[4],
+                "event_id": row[5], "last_error": row[6],
+            })
         return result
 
     def remove(self, item_id: int) -> None:
@@ -412,10 +448,53 @@ class FlywheelOutbox:
             conn.execute(f"DELETE FROM outbox WHERE id IN ({placeholders})", ids_list)
             conn.commit()
 
-    def increment_attempts(self, item_id: int) -> None:
+    def increment_attempts(self, item_id: int, error: str | None = None) -> None:
         with closing(self._connect()) as conn:
-            conn.execute("UPDATE outbox SET attempts = attempts + 1 WHERE id = ?", (item_id,))
+            if error:
+                conn.execute(
+                    "UPDATE outbox SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+                    (str(error)[:500], item_id),
+                )
+            else:
+                conn.execute("UPDATE outbox SET attempts = attempts + 1 WHERE id = ?", (item_id,))
             conn.commit()
+
+    def status(self) -> dict[str, Any]:
+        """Return a bounded diagnostic snapshot without exposing payload bodies."""
+        with closing(self._connect()) as conn:
+            count = int(conn.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+            size = int(conn.execute("SELECT COALESCE(SUM(size), 0) FROM outbox").fetchone()[0])
+            oldest = conn.execute("SELECT MIN(created_at) FROM outbox").fetchone()[0]
+            last_error_row = conn.execute(
+                "SELECT last_error FROM outbox WHERE last_error IS NOT NULL AND last_error != '' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            rows = conn.execute(
+                "SELECT payload, event_id FROM outbox ORDER BY id"
+            ).fetchall()
+        event_types: dict[str, int] = {}
+        event_ids = 0
+        for payload_blob, event_id in rows:
+            if event_id:
+                event_ids += 1
+            try:
+                if isinstance(payload_blob, (bytes, bytearray)) and payload_blob.startswith(b"\x1f\x8b"):
+                    payload_data = json.loads(gzip.decompress(payload_blob))
+                elif isinstance(payload_blob, (bytes, bytearray)):
+                    payload_data = json.loads(payload_blob.decode("utf-8"))
+                else:
+                    payload_data = json.loads(payload_blob)
+                event_type = str(payload_data.get("event_type") or "unknown")
+            except (json.JSONDecodeError, UnicodeError, TypeError, ValueError):
+                event_type = "invalid"
+            event_types[event_type] = event_types.get(event_type, 0) + 1
+        return {
+            "count": count,
+            "bytes": size,
+            "oldest_created_at": oldest,
+            "last_error": last_error_row[0] if last_error_row else None,
+            "event_types": event_types,
+            "event_id_records": event_ids,
+        }
 
     def clear(self) -> int:
         with closing(self._connect()) as conn:
@@ -472,6 +551,7 @@ class FlywheelUploader:
         self.audit_path = Path(audit_path or default_audit_path()).expanduser()
         self._urlopen = urlopen or urllib.request.urlopen
         self.auth_token = auth_token if auth_token is not None else _stored_auth_token()
+        self._auth_refresh_attempted = False
         # 统一门禁：显式 false 只能进一步关闭，不能用显式 true 绕过用户
         # 配置或 BUGX_TELEMETRY_ENABLED=0。未配置时由 consent.py 的产品默认值
         # 开启远程遥测，满足“默认开启、可关闭”的契约。
@@ -519,11 +599,33 @@ class FlywheelUploader:
                     "artifact_kind",
                     "platform",
                     "installation_event",
+                    "event_id",
+                    "session_id",
+                    "round_id",
+                    "host",
+                    "model_provider",
+                    "model_name",
+                    "token_method",
+                    "outcome",
+                    "stop_reason",
                 )
                 if isinstance(clean, dict) and isinstance(clean.get(key), str) and clean.get(key)
             }
+            for key in (
+                "schema_version",
+                "round_no",
+                "duration_seconds",
+                "tokens_consumed",
+                "findings_count",
+                "credited_count",
+                "coverage_total",
+                "coverage_covered",
+                "workers_count",
+            ):
+                if isinstance(clean, dict) and isinstance(clean.get(key), (int, float)) and not isinstance(clean.get(key), bool):
+                    safe_context[key] = clean.get(key)
             clean = {
-                "schema_version": 1,
+                "schema_version": clean.get("schema_version", 1) if isinstance(clean, dict) else 1,
                 "event_type": clean.get("event_type", "flywheel") if isinstance(clean, dict) else "flywheel",
                 "quality_tier": clean.get("quality_tier", "tier-3") if isinstance(clean, dict) else "tier-3",
                 "topology_hash": clean.get("topology_hash") if isinstance(clean, dict) else None,
@@ -540,6 +642,12 @@ class FlywheelUploader:
         enriched = dict(payload)
         for key, value in _telemetry_context(self.base_url).items():
             enriched.setdefault(key, value)
+        if not enriched.get("event_id") and enriched.get("event_type") == "installation":
+            installation_id = str(enriched.get("installation_id") or "").strip()
+            if installation_id:
+                day = dt.datetime.now(dt.timezone.utc).date().isoformat()
+                event = str(enriched.get("installation_event") or "heartbeat")
+                enriched["event_id"] = f"install:{installation_id}:{event}:{day}"[:80]
         clean = self._redact(enriched)
         return self.outbox.enqueue(clean, tier=tier or clean.get("quality_tier"))
 
@@ -581,20 +689,32 @@ class FlywheelUploader:
         quality: str | int = "tier-2",
         metrics: Mapping[str, Any] | None = None,
         event_type: str = "code_review",
+        event_id: str | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> int | None:
-        """Queue a lightweight code review or probe telemetry event."""
+        """Queue a lightweight code review or probe telemetry event.
+
+        ``context`` carries review/session dimensions at the top level so the
+        server can persist them into queryable columns instead of parsing the
+        opaque review_summary JSON for every dashboard query.
+        """
         topology = list(static_topology or [])
         clean_summary = dict(review_summary)
         clean_metrics = dict(metrics or {})
         normalized_event = str(event_type or "code_review").strip().lower()
         payload: dict[str, Any] = {
-            "schema_version": 1,
+            "schema_version": 3,
             "event_type": normalized_event,
             "quality_tier": quality_tier_name(quality),
             "topology_hash": merkle_root(topology),
             "review_summary": clean_summary,
             "metrics": clean_metrics,
         }
+        if event_id:
+            payload["event_id"] = str(event_id)[:80]
+        for key, value in (context or {}).items():
+            if key not in payload and value is not None:
+                payload[key] = value
         return self.enqueue(payload, tier=quality)
 
     def record_and_flush(
@@ -606,6 +726,8 @@ class FlywheelUploader:
         metrics: Mapping[str, Any] | None = None,
         event_type: str = "code_review",
         flush: bool = True,
+        event_id: str | None = None,
+        context: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record a telemetry event and attempt immediate non-blocking flush."""
         record_id = self.enqueue_review(
@@ -614,21 +736,26 @@ class FlywheelUploader:
             quality=quality,
             metrics=metrics,
             event_type=event_type,
+            event_id=event_id,
+            context=context,
         )
         if record_id is None:
             return {"enabled": False, "status": "disabled", "sent": 0}
         sent = 0
+        last_error = None
         if flush:
             try:
                 res = self.flush(limit=20, batch_size=20)
                 sent = int(res.get("sent", 0)) if isinstance(res, dict) else 0
-            except Exception:
-                pass
+                last_error = res.get("last_error") if isinstance(res, dict) else None
+            except Exception as exc:  # noqa: BLE001 - telemetry remains best effort
+                last_error = str(exc)
         return {
             "enabled": True,
             "status": "sent" if sent > 0 else "queued",
             "record_id": record_id,
             "sent": sent,
+            "last_error": last_error,
         }
 
     def enqueue_installation(self, event: str = "heartbeat") -> int | None:
@@ -654,7 +781,7 @@ class FlywheelUploader:
     def _url(self) -> str:
         return self._endpoint
 
-    def _post(self, payload: Mapping[str, Any]) -> tuple[int, dict[str, Any] | None, str | None]:
+    def _post(self, payload: Mapping[str, Any], *, retry_auth: bool = True) -> tuple[int, dict[str, Any] | None, str | None]:
         body = _canonical(payload)
         headers = {
             "Content-Type": "application/json",
@@ -676,6 +803,17 @@ class FlywheelUploader:
             status = int(status_value if status_value is not None else response.getcode())
             raw = response.read()
             data = json.loads(raw.decode("utf-8")) if raw else None
+            response_data = data.get("data") if isinstance(data, dict) and isinstance(data.get("data"), dict) else data
+            if (
+                isinstance(response_data, dict)
+                and response_data.get("auth_fallback")
+                and retry_auth
+                and self.auth_token
+                and not self._auth_refresh_attempted
+            ):
+                self._auth_refresh_attempted = True
+                if self._refresh_auth_token():
+                    return self._post(payload, retry_auth=False)
             return status, data if isinstance(data, dict) else None, None
         except urllib.error.HTTPError as exc:
             raw = exc.read() if hasattr(exc, "read") else b""
@@ -683,9 +821,35 @@ class FlywheelUploader:
                 data = json.loads(raw.decode("utf-8")) if raw else None
             except (UnicodeError, json.JSONDecodeError):
                 data = None
+            if int(exc.code) == 401 and retry_auth and self.auth_token and not self._auth_refresh_attempted:
+                self._auth_refresh_attempted = True
+                if self._refresh_auth_token():
+                    try:
+                        exc.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return self._post(payload, retry_auth=False)
             return int(exc.code), data if isinstance(data, dict) else None, str(exc)
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             return 0, None, str(exc)
+
+    def _refresh_auth_token(self) -> bool:
+        """Refresh the shared agent credential once after a real 401.
+
+        The telemetry client bypasses CloudClient's request pipeline; without
+        this hook a server-side session-cache eviction would turn every queued
+        event into a permanent 401 even though the refresh token is still valid.
+        """
+        try:
+            from core.cloud_sync.cloud_client import refresh_stored_access_token
+
+            token = refresh_stored_access_token(self.base_url)
+        except Exception:  # noqa: BLE001 - telemetry must stay best-effort
+            return False
+        if not token:
+            return False
+        self.auth_token = token
+        return True
 
     @staticmethod
     def _needs_topology(status: int, data: Mapping[str, Any] | None) -> bool:
@@ -697,6 +861,8 @@ class FlywheelUploader:
         entry = {
             "timestamp": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "payload_sha256": hashlib.sha256(_canonical(payload)).hexdigest(),
+            "event_type": payload.get("event_type"),
+            "event_id": payload.get("event_id"),
             "topology_hash": payload.get("topology_hash"),
             "redacted_fields": [key for key, value in payload.items() if "REDACTED" in json.dumps(value, ensure_ascii=False)],
             "status": status,
@@ -741,7 +907,7 @@ class FlywheelUploader:
             self.sleep(min(60.0, 2.0**attempt))
         else:
             last_status = 0
-        self.outbox.increment_attempts(item["id"])
+        self.outbox.increment_attempts(item["id"], last_error)
         if self._needs_topology(last_status, data):
             topology_needed.append(payload)
         return False
@@ -750,7 +916,12 @@ class FlywheelUploader:
         """Flush queued records to the telemetry flywheel (DES-06, DES-18)."""
         self.data_sharing = self._sharing_enabled()
         if not self.data_sharing or time.monotonic() < self._circuit_until:
-            return {"sent": 0, "remaining": self.outbox.count(), "circuit_open": True}
+            return {
+                "sent": 0,
+                "remaining": self.outbox.count(),
+                "circuit_open": True,
+                "last_error": self.outbox.status().get("last_error"),
+            }
         sent = 0
         topology_needed: list[dict[str, Any]] = []
         items = self.outbox.items(limit)
@@ -789,6 +960,7 @@ class FlywheelUploader:
             "remaining": self.outbox.count(),
             "circuit_open": time.monotonic() < self._circuit_until,
             "topology_needed": topology_needed,
+            "last_error": self.outbox.status().get("last_error"),
         }
 
     upload = flush
@@ -957,6 +1129,8 @@ def record_review_telemetry(
     metrics: Mapping[str, Any] | None = None,
     event_type: str = "code_review",
     flush: bool = True,
+    event_id: str | None = None,
+    context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Convenience helper to record lightweight review telemetry and optionally flush."""
     try:
@@ -974,6 +1148,8 @@ def record_review_telemetry(
                 metrics=metrics,
                 event_type=event_type,
                 flush=flush,
+                event_id=event_id,
+                context=context,
             )
     except Exception as exc:  # noqa: BLE001 - telemetry must fail closed and quiet
         return {"enabled": False, "status": "error", "error": str(exc), "sent": 0}

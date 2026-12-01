@@ -608,12 +608,13 @@ auth_action 必须是 login、status、verify、set-key 或 logout。`auth verif
 
 ### 8.6 telemetry
 
+    bugx telemetry status [--json]
     bugx telemetry inspect [--latest] [--json]
     bugx telemetry export --out OUT [--passphrase PASSPHRASE]
     bugx telemetry flush [--batch-size N]
     bugx telemetry upload [--batch-size N]
 
-flush/upload 的 --batch-size 默认 20；export 写本地产物，flush/upload 可能网络传输。telemetry 使用独立飞轮 outbox，不是 cloud knowledge 的五类 V2 record；成功发送的队列项会被清除，失败项保留并增加尝试次数。未配置时遥测门禁默认开启，普通 CLI 命令每天最多自动入队一次 `installed`/`heartbeat` 安装事件并尽力 flush；安装事件只包含服务端作用域化安装 ID、匿名设备 ID、版本/渠道/制品类型和平台，不包含用户名、主机名、项目路径或凭据。`inspect` 只看本地出网审计，`export` 生成加密离线包。passphrase 仅作为参数或受控环境传递，不能记录到日志。
+flush/upload 的 --batch-size 默认 20；export 写本地产物，flush/upload 可能网络传输。telemetry 使用独立飞轮 outbox，不是 cloud knowledge 的五类 V2 record；成功发送的队列项会被清除，失败项保留并增加尝试次数并记录 `last_error`。`status` 输出队列条数/字节、事件类型分布和最近失败；`inspect` 只看本地出网审计，`export` 生成加密离线包。未配置时遥测门禁默认开启，普通 CLI 命令每天最多自动入队一次 `installed`/`heartbeat` 安装事件并尽力 flush；安装事件只包含服务端作用域化安装 ID、匿名设备 ID、版本/渠道/制品类型和平台，不包含用户名、主机名、项目路径或凭据。passphrase 仅作为参数或受控环境传递，不能记录到日志。
 
 关闭入口：
 
