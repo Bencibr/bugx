@@ -47,7 +47,7 @@
 | `module_coverage.py` | 模块覆盖外部门禁（防清单漏列/伪造 100%）；`hits` 用实测 findings 校正命中列 | `status` / `check` / `final-check` / `hits --findings findings.json` |
 | `coverage_intelligence.py` | 归一行/分支/条件/异常/状态/变异覆盖并映射最小单元 | `import` / `merge` / `gaps` / `gate` |
 | `behavior_graph.py` | 从路由、事件、数据库、配置、权限和并发事实发现系统行为流 | `scan` / `flows` |
-| `test_strategy.py` | 风险优先、最终全覆盖的测试技术与调度计划 | `plan` |
+| `audit_test_strategy.py` | 风险优先、最终全覆盖的测试技术与调度计划 | `plan` |
 | `finding_confirmation.py` | 候选→观察→复现→根因→确认/驳回的外部门禁 | `validate` / `gate` / `transition` |
 | `finding_report.py` | 只导出已确认 Bug，未决候选阻止最终报告 | `validate` / `export` |
 | `tools_kb.py` | 本地工具知识库 30 天有效期检查 | `check` |

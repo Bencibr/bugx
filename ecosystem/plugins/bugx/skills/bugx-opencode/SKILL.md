@@ -1,6 +1,6 @@
 ---
 name: bugx-opencode
-description: "BugX 自主代码审查与智能测试在 OpenCode 宿主的操作手册。当宿主发起/执行 BugX 代码审查、智能测试、深度缺陷排查，或遇到 bugx engine pre 门禁、MCP 会话冲突（session_occupied）、Worker 派发（bugx-worker subagent）、headless/ACP 验收、判读式审计（judge）、findings 确认协议、post 结算封存等问题时使用。触发词：bugx 审查、智能测试、pre 门禁、session_occupied、bugx-worker、judge collect、post --final。"
+description: "BugX 自主代码审查与智能测试在 OpenCode 宿主的操作手册。当宿主发起/执行 BugX 代码审查、智能测试、深度缺陷排查，或遇到 bugx engine pre 门禁、MCP 会话证明、Worker 派发（bugx-worker subagent）、headless/ACP 验收、判读式审计（judge）、findings 确认协议、post 结算封存等问题时使用。触发词：bugx 审查、智能测试、pre 门禁、MCP_SESSION_STALE、bugx-worker、judge collect、post --final。"
 ---
 
 # BugX × OpenCode 使用手册（实战复盘版）
@@ -55,7 +55,7 @@ description: "BugX 自主代码审查与智能测试在 OpenCode 宿主的操作
 1. **MCP 会话证明优先**：先调当前会话已加载的 `bugx-supervisor` Host MCP
    （真实 MCP 在 tools/list 后写入短期会话证明，CLI 子进程读取该证明）。
    **禁止**从 shell 再启动 `bugx mcp serve` / `bugx mcp probe` / stdio 探针——
-   会与 host controller lease 冲突得到 `session_occupied`。
+   那只会另起一条与当前会话无关的通道，拿不到本次会话的证明。
 2. **Worker 派发（C 路径代表）**：主 Agent 用 OpenCode v2 原生 `subagent` 工具，
    agent ID `bugx-worker`，**每次调用必须显式传 `background=false`**（前台等结果）。
    主 Agent 自己读 `bugx engine --root . workers` 完整输出，把完整任务块原样交子
@@ -112,7 +112,7 @@ finding 的 `reproduction` 字段必须非空且可被第三方独立执行；`c
 | 症状 | 根因 | 对策 |
 |---|---|---|
 | pre 没弹门禁询问 | runtime 悬挂（上轮没 `--final`）→ resume | 收口后重跑；交互场景 pre 不带跳过旗标 |
-| `session_occupied` | shell 重复起 serve / stdio 探针 | 只用会话内已装配的 MCP；禁 shell 探针 |
+| `MCP_SESSION_STALE` | shell 重复起 serve / stdio 探针，证明属于另一条通道 | 只用会话内已装配的 MCP；禁 shell 探针 |
 | Worker 没跑 / 提前结束回合 | subagent 未传 `background=false`，或父 Agent 先输出了结束文本 | 每次显式 `background=false`；Worker active 时主 Agent 必须等待 |
 | ACP 验收拿默认 Agent 冒充 | `session/new` 默认主 Agent | 先 `session/set_mode` 选 `bugx`，不可用 fail-closed |
 | pre 超时被记失败 | 工具级 timeout 包装/后台化 | 前台 300s 同步等待，超时如实记 BLOCKED |

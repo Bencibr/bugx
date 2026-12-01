@@ -132,26 +132,40 @@ def command_report(args: argparse.Namespace) -> int:
         host = getattr(args, "host", "127.0.0.1") or "127.0.0.1"
         port = int(getattr(args, "port", 8080) or 8080)
         run_once = bool(getattr(args, "once", False))
+        origins = getattr(args, "origin", None) or None
 
         try:
-            server, thread = start_report_server(bundle, host=host, port=port, run_once=run_once)
+            server, thread = start_report_server(
+                bundle,
+                host=host,
+                port=port,
+                run_once=run_once,
+                allowed_origins=origins,
+            )
+            # 唯一交给操作者的入口是带片段的 URL：token 走 fragment，不走 query，
+            # 因此不会进入 HTTP 请求、访问日志或 Referer。
+            entry_url = server.browser_url("/")
+            base_url = server.security_context.public_base_url
             if as_json:
                 print(json.dumps({
                     "status": "ok",
-                    "server": f"http://{host}:{port}/",
+                    "server": base_url + "/",
+                    "url": entry_url,
                     "report_id": bundle.report_id,
                 }))
             else:
                 print("=" * 76)
-                print(f"🌐 BugX 统一控制台与多项目同步中心已启动: http://{host}:{port}/")
-                print(f"  - 🗂️ 受管项目空间:   http://{host}:{port}/?view=projects")
-                print(f"  - 🔍 漏洞控制台:     http://{host}:{port}/?view=workbench")
-                print(f"  - ⚡ 高颜值交付报告: http://{host}:{port}/?view=visual")
-                print(f"  - 🏛️ 商务正式报告:   http://{host}:{port}/?view=formal")
-                print(f"  - 🔄 同步中心看板:   http://{host}:{port}/?view=sync")
-                print(f"  - 📊 项目列表 API:   http://{host}:{port}/api/projects")
-                print(f"  - 📥 商务 PDF 下载:  http://{host}:{port}/api/export/pdf?report_type=formal")
-                print(f"  - 📥 视觉 PDF 下载:  http://{host}:{port}/api/export/pdf?report_type=visual")
+                print(f"🌐 BugX 统一控制台与多项目同步中心已启动: {entry_url}")
+                print("  仅首次打开上面的链接可完成认证；之后的会话使用 HttpOnly Cookie。")
+                print("  API 客户端请改用请求头 Authorization: Bearer <片段中的 token>。")
+                print(f"  - 🗂️ 受管项目空间:   {base_url}/?view=projects")
+                print(f"  - 🔍 漏洞控制台:     {base_url}/?view=workbench")
+                print(f"  - ⚡ 高颜值交付报告: {base_url}/?view=visual")
+                print(f"  - 🏛️ 商务正式报告:   {base_url}/?view=formal")
+                print(f"  - 🔄 同步中心看板:   {base_url}/?view=sync")
+                print(f"  - 📊 项目列表 API:   {base_url}/api/projects")
+                print(f"  - 📥 商务 PDF 下载:  {base_url}/api/export/pdf?report_type=formal")
+                print(f"  - 📥 视觉 PDF 下载:  {base_url}/api/export/pdf?report_type=visual")
                 print("=" * 76)
             if run_once:
                 thread.join(timeout=5.0)

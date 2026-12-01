@@ -178,7 +178,7 @@ bugx config set telemetry.data_sharing false
 - `cloud-credentials.json`：凭据；
 - `cloud-device-id`：设备身份。
 
-这些位置可以由源码声明的 `BUGX_GLOBAL_*`、`BUGX_CLOUD_*` 环境变量覆盖。文档只保证当前实现的默认路径和覆盖入口，不保证系统钥匙串或其他操作系统凭据服务会代管 BugX 文件。
+这些位置可以由源码声明的 `BUGX_GLOBAL_*`、`BUGX_CLOUD_*` 环境变量覆盖。文档只保证当前实现的默认路径和覆盖入口，不保证系统钥匙串或其他操作系统凭据服务会代管 BugX 文件。凭据文件必须是受限权限的普通文件；BugX 拒绝通过符号链接、 junction/重解析点、FIFO 或超限文件读取凭据，损坏或无法安全验证时按未认证处理。
 
 环境变量不是隐含的项目配置文件。设置语法、项目/用户全局/远端作用域、可操作变量、Host 注入变量和敏感边界见[环境变量参考](../04_reference/01_ENVIRONMENT_VARIABLES.md)。其中 `BUGX_PROJECT_ROOT` 只能指向已存在目录；`BUGX_GLOBAL_*` 会影响所有项目；`BUGX_CLOUD_*` 可能改变用户级云状态或远端目的地。优先使用命令的显式 `--root`、`--scope`、`--privacy` 和 `--cloud-sync` 参数，不要把所有 `BUGX_*` 变量一并导出。
 
@@ -486,7 +486,7 @@ bugx mcp schema --role host
 bugx mcp schema --role worker
 ```
 
-`bugx-docs` 为所有宿主提供双作用域只读文档检索（`bugx:official` 优先通过云端只读 HTTP MCP 实时获取官方最新文档，断网时自动降级到 `~/.bugx/cache/docs/<contract_version>/` 经 SHA-256 验签的官方缓存及随包 `core/bundled_docs/`；`project:<id>` 严格隔离在 `<ROOT>/.bugx/knowledge/docs.sqlite3` 且永不上云）。安装时默认采用「远程优先（Remote-First）」策略直连官方只读端 URL，仅当无法联网或显式传入 `--docs-transport stdio` / 设置 `BUGX_DOCS_OFFLINE=1` 时自动无感降级为本地 `stdio` 网关。也可通过 `bugx guide "<关键词>"` 在终端毫秒查手册。可用 `bugx config set cloud.docs_remote_enabled false` 或 `BUGX_DOCS_OFFLINE=1` 关闭官方库远端拉取。
+`bugx-cloud` 为所有宿主提供双作用域只读文档检索与云端项目 MCP 推荐（`plan_project_mcps`）：`bugx:official` 官档与项目 MCP 规划优先通过云端 HTTP MCP（`/api/v1/mcp/cloud`）获取，断网或本地隐私模式下自动降级到本地 `stdio` 网关、经 SHA-256 验签的官方缓存及本地 `capability_planner` 规则；项目私有文档（`project:<id>`）严格隔离在 `<ROOT>/.bugx/knowledge/docs.sqlite3` 且永不上云。安装时默认采用「远程优先（Remote-First）」策略，也可传入 `--docs-transport stdio` / 设置 `BUGX_DOCS_OFFLINE=1` 强制离线本地模式。在 `pre` 与 `install` 阶段扫描项目技术栈后，会自动按匹配结果（如 `codindex`、`postmcp`、`playwright`）安装锁定版本的可选 MCP 并同步至宿主配置。也可通过 `bugx guide "<关键词>"` 在终端毫秒查手册。可用 `bugx config set cloud.docs_remote_enabled false` 或 `BUGX_DOCS_OFFLINE=1` 关闭官方库远端拉取。
 
 Host 角色拥有 Supervisor 控制面动作，例如 start、finish、recover、verify/confirm；Worker 角色拥有 claim、worker-start、tool-call、heartbeat、checkpoint、submit-finding 以及受控探针动作。部分查询工具为 shared。Worker 需要由宿主注入真实的 native agent identity；不要用固定字符串冒充多个 Worker。
 

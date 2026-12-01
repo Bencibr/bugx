@@ -246,33 +246,48 @@ def trusted_curl_request(req: urllib.request.Request, timeout: float) -> CurlRes
         if ca_bundle:
             command.extend(("--ca-native", "--cacert", str(Path(ca_bundle).expanduser())))
 
+    header_lines: list[str] = []
     for name, value in req.header_items():
         if not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name) or any(
             char in value for char in "\r\n\0"
         ):
             raise ValueError("invalid HTTP header for system curl")
-        command.extend(("--header", f"{name}: {value}"))
-    if req.data is not None:
-        command.extend(("--data-binary", "@-"))
-    command.extend(("--request", req.get_method(), "--dump-header", "/dev/stderr",
-                    "--output", "-", req.full_url))
+        escaped_hdr = f"{name}: {value}".replace("\\", "\\\\").replace('"', '\\"')
+        header_lines.append(f'header = "{escaped_hdr}"')
 
-    # 剔除注入向量：DYLD_*（动态库劫持）与全部 TLS 信任根 env（F-133）。
-    # 保留 BUGX_CA_BUNDLE：它是本函数上面显式读取并转成 --cacert 的代码构造锚，
-    # 不属于被污染的系统信任根注入面。
-    environment = {
-        key: value for key, value in os.environ.items()
-        if not key.startswith("DYLD_") and key not in _TLS_TRUST_ENV_VARS
-    }
+    import tempfile
+    cfg_fd, cfg_path = tempfile.mkstemp(prefix="bugx-curl-hdr-", suffix=".cfg")
     try:
-        result = subprocess.run(
-            command, input=req.data, capture_output=True, timeout=timeout,
-            check=False, env=environment,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise urllib.error.URLError("system curl request timed out") from exc
-    except OSError as exc:
-        raise urllib.error.URLError("system curl is unavailable") from exc
+        os.chmod(cfg_path, 0o600)
+        with os.fdopen(cfg_fd, "w", encoding="utf-8") as handle:
+            handle.write("\n".join(header_lines) + "\n")
+        command.extend(("--config", cfg_path))
+        if req.data is not None:
+            command.extend(("--data-binary", "@-"))
+        command.extend(("--request", req.get_method(), "--dump-header", "/dev/stderr",
+                        "--output", "-", req.full_url))
+
+        # 剔除注入向量：DYLD_*（动态库劫持）与全部 TLS 信任根 env（F-133）。
+        # 保留 BUGX_CA_BUNDLE：它是本函数上面显式读取并转成 --cacert 的代码构造锚，
+        # 不属于被污染的系统信任根注入面。
+        environment = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith("DYLD_") and key not in _TLS_TRUST_ENV_VARS
+        }
+        try:
+            result = subprocess.run(
+                command, input=req.data, capture_output=True, timeout=timeout,
+                check=False, env=environment,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise urllib.error.URLError("system curl request timed out") from exc
+        except OSError as exc:
+            raise urllib.error.URLError("system curl is unavailable") from exc
+    finally:
+        try:
+            os.unlink(cfg_path)
+        except OSError:
+            pass
     if result.returncode:
         detail = next((line for line in reversed(result.stderr.decode(
             "utf-8", errors="replace").splitlines()

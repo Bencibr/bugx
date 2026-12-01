@@ -11,6 +11,7 @@ import os
 import re
 import time
 import uuid
+from pathlib import Path
 from typing import Any
 
 from .supervisor_models import (
@@ -144,6 +145,7 @@ def apply_claim_operation(
     worker_role=None,
     preferred_affinity=None,
     owner_host_id=None,
+    isolate_worktree: bool = False,
 ) -> WorkerClaim:
     """``claim_worker`` 的状态变更体（DES-03）。
 
@@ -155,7 +157,110 @@ def apply_claim_operation(
     """
     supervisor._check_revision(state, expected_revision)
     supervisor._refresh(state, now)
-    supervisor._assert_target_fingerprint(state, now)
+    reclaimed_orphans = supervisor._crash_drain(state, now)
+    orphan_lease_ids: list[str] = []
+    for wid in reclaimed_orphans:
+        c = state.claims.get(wid)
+        if c is not None and getattr(c, "lease_id", None):
+            orphan_lease_ids.append(c.lease_id)
+    for c in state.claims.values():
+        if c.state not in {"expired", "released"}:
+            continue
+        wt_raw = getattr(c, "worktree_path", None)
+        if not wt_raw:
+            continue
+        if getattr(c, "lease_id", None):
+            orphan_lease_ids.append(c.lease_id)
+        if Path(str(wt_raw)).exists():
+            from core.supervisor import worktree_manager as _wt_mgr
+            try:
+                _wt_mgr.archive_and_remove_worktree(
+                    supervisor.workspace_root,
+                    worktree_path=wt_raw,
+                    worktree_branch=getattr(c, "worktree_branch", None),
+                    artifact_root=getattr(c, "artifact_root", None),
+                )
+            except (_wt_mgr.WorktreeError, OSError):
+                pass
+    if orphan_lease_ids:
+        from core.supervisor import project_file_leases as _proj_leases
+        try:
+            _proj_leases.release_project_file_leases(
+                supervisor.workspace_root,
+                lease_ids=list(dict.fromkeys(orphan_lease_ids)),
+                state_path=getattr(supervisor, "state_path", None),
+                now=now,
+            )
+        except OSError:
+            pass
+    if (supervisor.state_path.parent / "hosts.json").is_file():
+        try:
+            from core.supervisor import multi_host_scheduler as _mhs
+
+            _mhs.scavenge_offline_hosts_in_state(supervisor, state, now)
+        except Exception:
+            pass
+    # DOC-20261130-H：claim 也刷新宿主注册表（此前仅 pull 注册，直连 claim
+    # 的宿主在 registry 完全不可见 → "谁在挖"视图失效）。pid=0：claim 通道
+    # 拿不到宿主进程 PID，活性由心跳/TTL 证明；inflight 由活跃 claim 推导。
+    _owner = str(owner_host_id).strip() if isinstance(owner_host_id, str) else ""
+    if _owner:
+        try:
+            from core.supervisor import host_registry as _host_registry
+
+            _inflight = sum(
+                1 for _claim in state.active_claims.values()
+                if str(getattr(_claim, "owner_host_id", "") or "") == _owner
+            )
+            # DOC-20261130-A：claim 通道没有 pull 的 domain 语义，但至少把在挖
+            # 单元所属模块写进注册表，否则"谁在挖"视图对该宿主只有 unit、没有
+            # 负责模块。unit key 形如 ``<path>::<symbol>``，取 ``::`` 前段；
+            # 解析不到时传 None，host_registry 会保留既有值（不覆盖）。
+            _module = ""
+            for _claim in state.active_claims.values():
+                if str(getattr(_claim, "owner_host_id", "") or "") != _owner:
+                    continue
+                for _uid in list(getattr(_claim, "unit_ids", ()) or ()):
+                    _module = _host_registry.unit_module_path(_uid)
+                    if _module:
+                        break
+                if _module:
+                    break
+            _host_registry.register_or_heartbeat_host(
+                supervisor.state_path.parent,
+                host_id=_owner,
+                pid=0,
+                inflight_count=_inflight + 1,
+                ttl_seconds=_host_registry.HOST_CLAIM_TTL_SECONDS,
+                active_module=_module or None,
+                use_lock=False,
+            )
+        except Exception:
+            pass
+    # DOC-SETTLE：结算排干期停止签发**新**租约；在途 claim 的
+    # checkpoint/heartbeat/long_call 不走本路径，不受影响。
+    from core.supervisor import settlement_sync as _settlement_sync
+
+    if _settlement_sync.barrier_active(state, now):
+        barrier = _settlement_sync.settlement_snapshot(state) or {}
+        raise ClaimRejected(
+            f"{_settlement_sync.SETTLEMENT_ERROR_PREFIX}: 结算排干中"
+            f"（owner={barrier.get('owner_host_id')}, epoch={barrier.get('epoch')},"
+            f" deadline={barrier.get('deadline')}）；停止续领新单元，"
+            "待 settlement 完成后重试"
+        )
+    # DOC-20261130-N：claim 直连路径补全局并发上限（与 pull 的
+    # GLOBAL_AT_CAPACITY 对齐）——否则多宿主直连 claim 可绕过全局容量，
+    # 晚到的宿主被饿死。上限取本轮预算 max_concurrency。
+    _max_conc = int(getattr(state.budget, "max_concurrency", 1) or 1)
+    if len(state.active_claims) >= _max_conc:
+        raise ClaimRejected(
+            f"GLOBAL_AT_CAPACITY: 全局并发已达上限"
+            f"（active={len(state.active_claims)} max={_max_conc}）；稍后重试"
+        )
+    supervisor._assert_target_fingerprint(
+        state, now, scoped_units=requested_units or None,
+    )
     if (
         _UNSCOPED_NUMERIC_WORKER_ID.fullmatch(worker_key)
         and not worker_key.startswith(_worker_namespace_prefix(state))
@@ -181,6 +286,7 @@ def apply_claim_operation(
             "预算已耗尽: " + ", ".join(state.budget_reasons or ["unknown"])
         )
     supervisor._ensure_live_for_work(state)
+    supervisor._merge_shared_coverage(state)
     existing_claim = state.claims.get(worker_key)
     continuation = bool(
         continue_worker
@@ -295,6 +401,18 @@ def apply_claim_operation(
                 and not worker_attempts_exhausted(state, unit)
             ]
         if available_units:
+            from .lease_manager import filter_unconflicted_units
+
+            life_kind_now = str(getattr(state, "life_kind", "mine") or "mine").strip().lower()
+            auto_read_only = (write_access is False) or (write_access is None and life_kind_now == "mine")
+            available_units = list(
+                filter_unconflicted_units(
+                    supervisor.workspace_root,
+                    available_units,
+                    read_only=auto_read_only,
+                    state_path=supervisor.state_path,
+                )
+            )
             try:
                 from . import task_scheduler
                 # DOC-140 调度提速：claim 是无人值守路径上最高频的调度
@@ -309,6 +427,26 @@ def apply_claim_operation(
         else:
             selected_units = ()
     else:
+        normalized_units: list[str] = []
+        prefix_aliases = (
+            ("internal:", "内部:"),
+            ("内部:", "internal:"),
+            ("business:", "业务:"),
+            ("业务:", "business:"),
+        )
+        for unit in requested_units:
+            if unit in state.coverage:
+                normalized_units.append(unit)
+                continue
+            mapped = None
+            for src_prefix, dst_prefix in prefix_aliases:
+                if unit.startswith(src_prefix):
+                    candidate = dst_prefix + unit[len(src_prefix):]
+                    if candidate in state.coverage:
+                        mapped = candidate
+                        break
+            normalized_units.append(mapped if mapped is not None else unit)
+        requested_units = tuple(normalized_units)
         unknown = [unit for unit in requested_units if unit not in state.coverage]
         if unknown:
             raise ClaimRejected(
@@ -376,8 +514,12 @@ def apply_claim_operation(
                 + ", ".join(eligible_debt_units)
             )
         raise ClaimRejected("没有可分配的 coverage unit")
+    # 接手同名单 worker 的历史任务包时，允许的上限必须与 claim 契约一致：
+    # Worker checkpoint schema 与调度器都允许一次最多 5 个亲和单元。此前写死
+    # 3 会让 4/5 单元的 recover_expired 必然报「只能领取一个 coverage unit」，
+    # 而宿主的 workers 派发默认就是 5 单元包，恢复通道因此整体失效。
     historical_bundle = (
-        superseded_claim is not None and len(selected_units) <= 3
+        superseded_claim is not None and len(selected_units) <= 5
     )
     if not (allow_bundle or historical_bundle) and len(selected_units) != 1:
         raise ClaimRejected(
@@ -411,9 +553,14 @@ def apply_claim_operation(
     # 派生的源文件路径补 `file:<path>` 互斥键，再与调用方给的键取并集。
     # 读写互斥矩阵（P2）：``write_access is False`` 的 claim 是**只读审计**，
     # 同文件的多个只读 claim 可以并发（读并发安全）；但它与同文件的**写** claim
-    # 互斥。反之写 claim 与同文件任何 claim 互斥。未声明（None）按历史强互斥，
-    # 绝不因为「没声明」就放开写并发。
-    read_only = write_access is False
+    # 互斥。反之写 claim 与同文件任何 claim 互斥。在 ``mine`` 模式下未显式声明
+    # （``write_access is None``）时默认按只读并发处理，避免多宿主挖掘同文件互锁；
+    # ``fix`` 模式或显式 ``write_access=True`` 仍强制排他写锁。
+    life_kind = str(getattr(state, "life_kind", "mine") or "mine").strip().lower()
+    read_only = (write_access is False) or (write_access is None and life_kind == "mine")
+    effective_write_access: bool | None = (
+        False if read_only else (bool(write_access) if write_access is not None else None)
+    )
     own_file_keys = _derived_file_mutex_keys(selected_units)
     merged_resources = tuple(
         dict.fromkeys(
@@ -511,6 +658,67 @@ def apply_claim_operation(
             assigned_fixtures = superseded_claim.assigned_fixtures
             assigned_active_probes = superseded_claim.active_probes
 
+    # DOC-010 S1/S2: 跨 lifecycle 项目级 RW 文件租约 + 调度器托管外置写 Worktree
+    proc_token = process_start_token(process_pid)
+    from core.supervisor import project_file_leases as _proj_leases
+    from core.supervisor import worktree_manager as _wt_mgr
+
+    lease_mode = "read" if read_only else "write"
+    wt_info: dict[str, str] = {}
+    acquired_project_lease = False
+    if own_file_keys:
+        _proj_leases.acquire_project_file_leases(
+            supervisor.workspace_root,
+            lease_id=lease_id,
+            worker_id=worker_key,
+            file_keys=own_file_keys,
+            mode=lease_mode,
+            lease_expires_at=now + float(lease),
+            owner_host_id=(str(owner_host_id).strip() if isinstance(owner_host_id, str) and owner_host_id.strip() else None),
+            lifecycle_id=getattr(state, "round_id", None) or getattr(state, "run_id", None),
+            pid=process_pid,
+            process_start_token=proc_token,
+            state_path=supervisor.state_path,
+            now=now,
+        )
+        acquired_project_lease = True
+
+    if isolate_worktree and not read_only:
+        try:
+            wt_info = _wt_mgr.create_write_worktree(
+                supervisor.workspace_root,
+                lease_id=lease_id,
+                session_id=getattr(state, "session_id", None) or getattr(state, "run_id", None),
+            )
+            if acquired_project_lease and wt_info.get("worktree_path"):
+                _proj_leases.acquire_project_file_leases(
+                    supervisor.workspace_root,
+                    lease_id=lease_id,
+                    worker_id=worker_key,
+                    file_keys=own_file_keys,
+                    mode=lease_mode,
+                    lease_expires_at=now + float(lease),
+                    owner_host_id=(str(owner_host_id).strip() if isinstance(owner_host_id, str) and owner_host_id.strip() else None),
+                    lifecycle_id=getattr(state, "round_id", None) or getattr(state, "run_id", None),
+                    pid=process_pid,
+                    process_start_token=proc_token,
+                    worktree_path=wt_info.get("worktree_path"),
+                    state_path=supervisor.state_path,
+                    now=now,
+                )
+        except Exception:
+            if acquired_project_lease:
+                try:
+                    _proj_leases.release_project_file_leases(
+                        supervisor.workspace_root,
+                        lease_ids=(lease_id,),
+                        state_path=supervisor.state_path,
+                        now=now,
+                    )
+                except Exception:
+                    pass
+            raise
+
     claim = WorkerClaim(
         worker_id=worker_key,
         lease_id=lease_id,
@@ -524,16 +732,16 @@ def apply_claim_operation(
         execution_id=f"exec-{lease_id}",
         artifact_root=artifact_root,
         process_pid=process_pid,
-        process_start_token=process_start_token(process_pid),
-        heartbeat_nonce=(uuid.uuid4().hex if process_pid is not None else None),
+        process_start_token=proc_token,
+        heartbeat_nonce=uuid.uuid4().hex,
         claimed_mono=mono_now,
         lease_expires_mono=mono_now + float(lease),
         last_heartbeat_mono=mono_now,
         total_lease_deadline_mono=mono_now + float(lease) * (DEFAULT_MAX_RENEWALS + 1),
         total_lease_deadline=total_lease_deadline,
-        write_access=(bool(write_access) if write_access is not None else None),
+        write_access=effective_write_access,
         # 只读 claim 记录源码基线：checkpoint 时据此复检「声明只读却新增改动」。
-        source_baseline=_readonly_baseline(supervisor, write_access),
+        source_baseline=_readonly_baseline(supervisor, effective_write_access),
         worker_role=assigned_worker_role,
         domain_affinity=assigned_domain_affinity,
         model_tier=assigned_model_tier,
@@ -542,12 +750,23 @@ def apply_claim_operation(
         assigned_fixtures=assigned_fixtures,
         active_probes=assigned_active_probes,
         owner_host_id=(str(owner_host_id).strip() if isinstance(owner_host_id, str) and owner_host_id.strip() else None),
+        worktree_path=wt_info.get("worktree_path"),
+        worktree_branch=wt_info.get("worktree_branch"),
+        worktree_base_head=wt_info.get("worktree_base_head"),
     )
     if superseded_claim is not None:
         superseded_claim.state = "superseded"
         superseded_claim.execution_state = "released"
         superseded_claim.execution_finished_at = now
         superseded_claim.superseded_by = claim.worker_id
+        from core.supervisor.lease_manager import release_claim_resources
+
+        release_claim_resources(
+            supervisor.workspace_root,
+            [superseded_claim],
+            state_path=supervisor.state_path,
+            now=now,
+        )
         supervisor._append_event(
             state, "worker_superseded", now,
             worker_id=superseded_claim.worker_id,

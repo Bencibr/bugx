@@ -240,9 +240,8 @@
                 <div class="bx-gate-ctrls">
                   <div class="bx-gate-select-wrap">
                     <select id="bx-select-review" class="bx-proj-select bx-gate-select">
-                      <option value="auto">全自动深入审查 (auto)</option>
-                      <option value="interactive">交互式逐步确认 (interactive)</option>
-                      <option value="off">关闭审查 (off)</option>
+                      <option value="mcp-auto">Supervisor MCP 协同自动审查 (mcp-auto)</option>
+                      <option value="manual">人工复核 (manual)</option>
                     </select>
                   </div>
                   <div class="bx-gate-switch-wrap">
@@ -267,7 +266,6 @@
                     <select id="bx-select-polling" class="bx-proj-select bx-gate-select">
                       <option value="auto">持续自治轮询 (auto)</option>
                       <option value="manual">单轮手动触发 (manual)</option>
-                      <option value="off">关闭轮询 (off)</option>
                     </select>
                   </div>
                   <div class="bx-gate-switch-wrap">
@@ -291,8 +289,7 @@
                   <div class="bx-gate-select-wrap">
                     <select id="bx-select-fix-mode" class="bx-proj-select bx-gate-select">
                       <option value="auto">自动修改并合入补丁 (auto)</option>
-                      <option value="confirm">生成补丁待用户批准 (confirm)</option>
-                      <option value="off">仅报告绝不修改源码 (off)</option>
+                      <option value="log-only">仅记录证据、不修改源码 (log-only)</option>
                     </select>
                   </div>
                   <div class="bx-gate-switch-wrap">
@@ -319,8 +316,8 @@
                   <div class="bx-gate-select-wrap">
                     <select id="bx-select-commit" class="bx-proj-select bx-gate-select">
                       <option value="round">每轮自动提交 (round)</option>
-                      <option value="task">按任务提交 (task)</option>
-                      <option value="off">关闭自动提交 (off)</option>
+                      <option value="life">每个 Life 验收后自动提交 (life)</option>
+                      <option value="manual">不自动提交，保留待提交状态 (manual)</option>
                     </select>
                   </div>
                   <div class="bx-gate-switch-wrap">
@@ -1324,12 +1321,12 @@
       if (e.target.checked) {
         fixModeSelect.value = 'auto';
       } else {
-        fixModeSelect.value = 'off';
+        fixModeSelect.value = 'log-only';
       }
       updateGateBadges(true);
     };
     fixModeSelect.onchange = (e) => {
-      autoFixToggle.checked = (e.target.value !== 'off');
+      autoFixToggle.checked = (e.target.value === 'auto');
       updateGateBadges(true);
     };
 
@@ -1371,19 +1368,16 @@
     const autoFixCb = document.getElementById('bx-toggle-autofix');
     const fixModeVal = document.getElementById('bx-select-fix-mode').value;
     if (autoFixCb) {
-      autoFixCb.checked = (fixModeVal !== 'off');
+      autoFixCb.checked = (fixModeVal === 'auto');
     }
     const autoFixBadge = document.getElementById('bx-autofix-badge');
     if (autoFixBadge) {
       if (fixModeVal === 'auto') {
         autoFixBadge.innerHTML = '<span class="bx-status-dot active"></span> 自动合入';
         autoFixBadge.className = 'bx-badge bx-badge-green';
-      } else if (fixModeVal === 'confirm') {
-        autoFixBadge.innerHTML = '<span class="bx-status-dot warning"></span> 待用户批准';
-        autoFixBadge.className = 'bx-badge bx-badge-amber';
       } else {
-        autoFixBadge.innerHTML = '<span class="bx-status-dot inactive"></span> 仅报告 (已关闭)';
-        autoFixBadge.className = 'bx-badge bx-badge-gray';
+        autoFixBadge.innerHTML = '<span class="bx-status-dot warning"></span> 仅记录';
+        autoFixBadge.className = 'bx-badge bx-badge-amber';
       }
     }
 
@@ -1412,10 +1406,10 @@
     const reviewVal = document.getElementById('bx-select-review').value;
     const reviewBadge = document.getElementById('bx-review-badge');
     if (reviewBadge) {
-      const isAuto = reviewVal === 'auto';
-      const isInter = reviewVal === 'interactive';
-      reviewBadge.innerHTML = `<span class="bx-status-dot ${isAuto ? 'active' : (isInter ? 'warning' : 'inactive')}"></span> ${isAuto ? '全自动' : (isInter ? '交互确认' : '已关闭')}`;
-      reviewBadge.className = 'bx-badge ' + (isAuto ? 'bx-badge-green' : (isInter ? 'bx-badge-amber' : 'bx-badge-gray'));
+      const isAuto = reviewVal === 'mcp-auto';
+      const isManual = reviewVal === 'manual';
+      reviewBadge.innerHTML = `<span class="bx-status-dot ${isAuto ? 'active' : (isManual ? 'warning' : 'inactive')}"></span> ${isAuto ? '自动审查' : (isManual ? '人工复核' : '无效值')}`;
+      reviewBadge.className = 'bx-badge ' + (isAuto ? 'bx-badge-green' : (isManual ? 'bx-badge-amber' : 'bx-badge-gray'));
     }
 
     const pollingVal = document.getElementById('bx-select-polling').value;
@@ -1423,16 +1417,16 @@
     if (pollingBadge) {
       const isAuto = pollingVal === 'auto';
       const isManual = pollingVal === 'manual';
-      pollingBadge.innerHTML = `<span class="bx-status-dot ${isAuto ? 'active' : (isManual ? 'warning' : 'inactive')}"></span> ${isAuto ? '持续轮询' : (isManual ? '单轮手动' : '已关闭')}`;
+      pollingBadge.innerHTML = `<span class="bx-status-dot ${isAuto ? 'active' : (isManual ? 'warning' : 'inactive')}"></span> ${isAuto ? '持续轮询' : (isManual ? '单轮手动' : '无效值')}`;
       pollingBadge.className = 'bx-badge ' + (isAuto ? 'bx-badge-green' : (isManual ? 'bx-badge-amber' : 'bx-badge-gray'));
     }
 
     const commitVal = document.getElementById('bx-select-commit').value;
     const commitBadge = document.getElementById('bx-commit-badge');
     if (commitBadge) {
-      const isOff = commitVal === 'off';
-      commitBadge.innerHTML = `<span class="bx-status-dot ${isOff ? 'inactive' : 'active'}"></span> ${commitVal === 'round' ? '每轮提交' : (commitVal === 'task' ? '按任务提交' : '已关闭')}`;
-      commitBadge.className = 'bx-badge ' + (!isOff ? 'bx-badge-cyan' : 'bx-badge-gray');
+      const commitLabel = { round: '每轮提交', life: '按 Life 提交', manual: '手动提交' }[commitVal];
+      commitBadge.innerHTML = `<span class="bx-status-dot ${commitLabel ? 'active' : 'inactive'}"></span> ${commitLabel || '无效值'}`;
+      commitBadge.className = 'bx-badge ' + (commitLabel ? 'bx-badge-cyan' : 'bx-badge-gray');
     }
 
     const statusText = document.getElementById('bx-save-status-text');
@@ -2573,9 +2567,9 @@
 
     // 5. Strategy & Profiles
     const stratPolling = document.getElementById('bx-strat-polling');
-    if (stratPolling) stratPolling.innerText = strat.polling_policy === 'auto' ? '持续自治轮询 (auto)' : (strat.polling_policy === 'manual' ? '单轮手动触发 (manual)' : '关闭轮询');
+    if (stratPolling) stratPolling.innerText = strat.polling_policy === 'auto' ? '持续自治轮询 (auto)' : (strat.polling_policy === 'manual' ? '单轮手动触发 (manual)' : '无效值');
     const stratReview = document.getElementById('bx-strat-review');
-    if (stratReview) stratReview.innerText = strat.review_mode === 'auto' ? '全自动深入审查 (auto)' : (strat.review_mode === 'interactive' ? '交互式逐步确认' : '关闭审查');
+    if (stratReview) stratReview.innerText = strat.review_mode === 'mcp-auto' ? 'Supervisor MCP 协同自动审查 (mcp-auto)' : (strat.review_mode === 'manual' ? '人工复核 (manual)' : '无效值');
     const stratScale = document.getElementById('bx-strat-scale');
     if (stratScale) stratScale.innerText = `推荐 ${strat.recommended_concurrency || 4} 并发 / ${strat.recommended_rounds || 5} 轮次`;
     const gradeBadge = document.getElementById('bx-strategy-grade-badge');

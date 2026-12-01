@@ -86,6 +86,11 @@ def _verify_readonly_claim(
     静默覆盖。这里用 claim 时的 ``git status`` 基线复检，把「只读声明」
     变成可验证事实。基线缺失（git 不可用）时跳过——那是授予阶段的
     fail-closed 责任，不在提交侧猜测。
+
+    DOC-20261130-A：归因按 claim 单元的文件路径定界（``unit_scope_paths``）。
+    共享工作树下其他宿主/会话在 scope 外的新增改动不可归因给本 worker
+    （git 不记录工作树改动者），误算会误杀无辜的只读 claim；scope 内新增
+    改动仍是硬拒绝。单元 ID 解析不出路径时保持全量检查（不弱化）。
     """
 
     claim = state.claims.get(worker_key)
@@ -98,7 +103,12 @@ def _verify_readonly_claim(
         from core.governance import readonly_enforcer
     except ImportError:
         return
-    violation = readonly_enforcer.verify_untouched(self.workspace_root, baseline)
+    violation = readonly_enforcer.verify_untouched(
+        self.workspace_root, baseline,
+        scoped_paths=readonly_enforcer.unit_scope_paths(
+            getattr(claim, "unit_ids", None) or (),
+        ),
+    )
     if violation:
         self._append_event(
             state, "checkpoint_rejected", now, worker_id=worker_key,

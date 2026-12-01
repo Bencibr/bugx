@@ -6,15 +6,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Note for Users**: For granular internal commit notes from previous alpha/patch development cycles, see the internal development records in `docs/08_internal/`.
 
-## [0.1.6] - 2026-11-26
+## [0.1.8] - 2026-12-01
 
-### Added / 功能
-- **GitHub Copilot 官方一级受支持宿主与端到端装配**：新增对 GitHub Copilot 的全面原生支持（`bugx install --agent copilot`，别名 `github-copilot`、`gh-copilot`、`copilot-chat`）。自动生成并管理规范的 Agent 入口与指令（项目级 `.github/agents/bugx.agent.md` + `.github/copilot-instructions.md`，用户级 `~/.copilot/agents/bugx.agent.md`），自动写入与镜像项目级 MCP 配置（`.vscode/mcp.json` 与 `.mcp.json`），提供 `bugx doctor --agent copilot` 自动诊断与自愈。
-- **WorkBuddy / CodeBuddy 原生宿主深度接入**：在各平台文档矩阵与 CLI 安装体系中完整对齐 WorkBuddy / CodeBuddy 支持，提供原生 Skill、桌面端多变体镜像及项目级 MCP 装配。
+### ✨ 本次亮点
+1. **多宿主并发挖掘收口**：多台 AI 宿主可安全共挖同一账本（结算排干栅栏 + 全局并发容量门 + 宿主实况视图）
+2. **审计状态存储重构 + 读写提速**：覆盖账本双代 sidecar 存储，主快照体积 -56%；revision 读缓存、无锁轮询、心跳合并写
+3. **跨轮覆盖聚合**：进度统计支持多生命周期去重口径，告别「只看当前轮」盲区
 
-### Changed / 优化
-- **宿主矩阵与分发文档同步**：同步更新 README、README_EN、OVERVIEW、NPM/PyPI 分发文档中的支持宿主对照表，全方位覆盖 GitHub Copilot、WorkBuddy、Qoder、Trae、Cline 等现代 AI 编程助手。
-- **双语国际化文案对齐**：补齐 Copilot 中英文交互指令与引导头部模板，确保多语言环境下宿主入口平滑加载。
+### 功能
+- 多宿主并发挖掘收口：结算排干栅栏、claim 全局并发容量门、`supervisor hosts` 实况视图、跨生命周期锁定文件过滤
+- 跨轮覆盖聚合：`coverage status/check` 新增 `cross_round` 去重口径
+- 审计状态存储重构：覆盖账本双代 sidecar，主快照体积下降约 56%，新增崩溃自愈语义
+- Finding 顺延：候选缺陷支持 `--defer`，不阻塞轮次收官
+- 凭据健康可见：损坏与未登录状态明确区分并告警；清单状态旁给出真源覆盖计数
 
-### Fixed / 修复
-- **用户级 Agent 注册事务回执契约修复**：修复用户级 Agent 安装过程中 `ensure_user_agents` 回执缺失 `"written"` 字段导致的 `KeyError` 异常，完善跨宿主用户级资源部署事务原子性与备份回滚能力。
+### 优化
+- Supervisor 读写性能：revision 读缓存、无锁轮询快照、心跳合并写
+- 审计事件瘦身：超大事件字段自动摘要化
+- opencode 装配健壮性：项目级 MCP 命令落盘绝对项目根，旧配置重装自动治愈
+- 发布工程：新增 wheel 重建时点门与 AI 上下文文档更新门
+- README 生态关键词对齐当前模型代次（Gemini 4 / Claude 5.5 / GPT-5.6）
+
+### 修复
+- 修复多台宿主争用同一租约时的注册覆盖、长调用掉线与超发拒止问题
+- 修复带空 `resource_keys` 的 Worker 领取被误拒的问题
+- 修复 opencode 项目配置写入相对路径导致宿主侧 MCP 解析错位的问题
+- 修复分片快照下业务准入校验顺序导致读取失败的问题
+- 修复状态恢复时孤立 revision 栅栏无法自愈、阻塞新轮启动的问题
+- 修复自主 CVE 沙箱落在被测目标内时递归复制导致路径超长的问题

@@ -2,9 +2,9 @@
 title: BugX AI Host and Worker Reference
 audience: AI hosts and native agents
 status: DOCUMENTATION_UNVERIFIED
-version: 0.1.7
+version: 0.1.8
 protocol: MCP 2024-11-05
-server: bugx-supervisor 0.1.7
+server: bugx-supervisor 0.1.8
 last-verified: 2026-11-17
 ---
 
@@ -100,7 +100,7 @@ autonomous host 选取不是独立事实表：baseline 五宿主来自 `AUTONOMO
 `user-agent-registration`；Kimi 的 managed 插件注册由该宿主专用注册器完成，不能落入
 ZCode 专用的 `distribution-plugin` 分支（`core/hosts/kimi.py`）。
 
-Qoder `install --agent qoder` 合并根 `.mcp.json:mcpServers`，以项目绝对 `--root` 登记 `bugx-supervisor`、`bugx-supervisor-worker`、`bugx-docs`。Windows 使用安装进程的绝对 Python `.exe` 与 `-P -m bugx_cli.cli`，npm 额外传递该安装的 `PYTHONPATH`、`BUGX_ASSET_ROOT`、`BUGX_CLI_SOURCE`。Doctor 和运行时读取项目级 `.qoder/settings.json` 与根 `.mcp.json`，根定义覆盖同名 server。Doctor 将相对 `--root` 或过期 Windows 启动器判为过期。工具调用需要 Qoder 新会话加载配置并完成项目级批准。卸载依据 Claude / FunIDE / Qoder 的剩余登记决定是否保留根配置中的共享条目。
+Qoder `install --agent qoder` 合并根 `.mcp.json:mcpServers`，以项目绝对 `--root` 登记 `bugx-supervisor`、`bugx-supervisor-worker`、`bugx-cloud`（并自动迁移移除旧 `bugx-docs`）。Windows 使用安装进程的绝对 Python `.exe` 与 `-P -m bugx_cli.cli`，npm 额外传递该安装的 `PYTHONPATH`、`BUGX_ASSET_ROOT`、`BUGX_CLI_SOURCE`。Doctor 和运行时读取项目级 `.qoder/settings.json` 与根 `.mcp.json`，根定义覆盖同名 server。Doctor 将相对 `--root` 或过期 Windows 启动器判为过期。工具调用需要 Qoder 新会话加载配置并完成项目级批准。卸载依据 Claude / FunIDE / Qoder 的剩余登记决定是否保留根配置中的共享条目。
 
 MiniMax Code 3.1.17 使用 `<DATA_DIR>/agents/bugx/agent.md` 注册 `BugX` 自定义 Agent。
 `<DATA_DIR>/plugins/bugx/.minimax-plugin/plugin.json` 的 `author` 为字符串，
@@ -113,8 +113,8 @@ MiniMax Code 3.1.17 使用 `<DATA_DIR>/agents/bugx/agent.md` 注册 `BugX` 自�
 `bugx install --agent antigravity` 安装用户级 `~/.gemini/config/plugins/bugx-review`。
 原生主 Agent 为 `BugX`（插件内部 slug 为 `bugx-review`），同一插件还包含 `bugx-worker`、审查 Skill 和官方
 `assets/bugx-avatar.svg`；插件级
-`mcp_config.json` 保持空容器，项目级 `.agents/mcp_config.json` 承载
-`bugx-supervisor`、`bugx-supervisor-worker` 与 `bugx-docs`。安装回执键为
+`mcp_config.json` 承载绑定当前项目绝对 `--root` 的
+`bugx-supervisor`、`bugx-supervisor-worker` 与 `bugx-cloud`（自动迁移旧 `bugx-docs`；Antigravity 不自动扫描工作区 `.agents/mcp_config.json` 或 `.agents/plugins/`，切项目需重跑 `bugx install --root <新项目> --agent antigravity`）。安装回执键为
 `antigravity_user_agents`，`doctor` 必须调用 Antigravity 专用校验读取用户级受管文件，不能
 把 `.gemini/config/plugins` 拼成项目相对路径。Windows `agy 1.5.16` 已由真实
 headless Agent 调用 docs MCP 并返回隔离 README 的引用哈希；错误项目作用域被拒绝。
@@ -308,6 +308,7 @@ Dev mode does not bypass Git, version, MCP, credential, budget, evidence, or Hos
     engine path mismatch -> STOP, inspect process source and override variables
     pre exit 2          -> read BUGX_INTERACTION_REQUEST, wait for real choice
     pre exit 3          -> reinstall/load Host entry, restart Host, rerun pre once
+    pre exit 4          -> read BUGX_STARTUP_STATUS, preserve the existing session
     other non-zero      -> collect stderr/status/log, classify BLOCKED or RECOVERY_REQUIRED
     pre exit 0          -> startup gate only; continue lifecycle, not completion
 
@@ -355,11 +356,47 @@ report source 语义：
 
     protocolVersion: 2024-11-05
     serverName: bugx-supervisor
-    serverVersion: 0.1.7
+    serverVersion: 0.1.8
     hostHeartbeatIntervalSeconds: 5.0
     transport: local stdio
 
 Server 是有限请求处理器，不替 Host 长轮询，不自行启动 Worker，不进行隐式项目初始化。tools/list 的真实握手后写入 session proof；proof 必须绑定 scope、lifecycle、run 和实际会话身份。
+
+#### 3.1.1 Proof selection and host-channel freshness
+
+`core/skills/mcp_session_proof.py::iter_session_proofs()` 是唯一 proof 读取入口：
+
+- 输入同时包含 schema-1 `mcp-session-proof-{host,worker}.json` 与 schema-2
+  `<state>/mcp-sessions/<uuid>/proof.json`；不得设置任意 32/512 候选上限；
+- 候选按文件 `st_mtime_ns` 降序；拒绝 symlink、超限/损坏 JSON、跨 root，以及 schema-2
+  目录名不等于 `instance_id` 的记录；`engine_build` 匹配、PID 存活与 start token 一致性
+  由消费方施加（门禁见 `mcp_process_tracker`，ACP 探针刻意不按引擎版本过滤）；
+- schema-1 legacy 记录同样受严格校验：`schema_version` 必须是 1、文件名角色必须等于
+  `role`、`root` 必须匹配目标项目、`pid` 必须安全可探活、`loaded/callable/healthy`
+  必须是布尔值、`updated_at` 不得明显位于未来；不满足即整条丢弃，而不是当作空对象；
+- Host/Worker 独立选择最新有效 `ACTIVE`。`RETIRING` 只在同角色没有 `ACTIVE` 时兜底，
+  投影必须为 `loaded=true, callable=false, healthy=false`；`CLOSED` 保留审计回执但不参与就绪；
+- 活动年龄由 proof 自己发布：schema-2 取 `written_at`，schema-1 取 `updated_at`；
+  `session_proof_activity_age()` 无有效 proof 时返回 `None`，不得推断为零或活跃；
+- 新鲜度按角色区分（`proof_is_fresh()`）：host 心跳每 5s 重写 proof，故 `role=host` 的活动
+  年龄超过 `HOST_PROOF_MAX_AGE_SECONDS=60` 即视为失效，不得贡献 `loaded/callable/healthy`；
+  worker 无等价周期心跳，进程存活且 start token 匹配即可，禁止套用 60s 阈值；
+- 数值边界 fail-closed：`pid` 必须是 `0 < pid <= 2**31-1` 的非 bool 整数
+  （`is_valid_pid()`），时间戳必须是正有限数；`10**400`、`float('inf')`、深层嵌套 JSON 等
+  畸形输入按 `SessionProofError` 丢弃候选，不得抛 `OverflowError`/`RecursionError` 冒泡。
+
+`core/mcp_handlers/channel_lifecycle.py::_read_host_channel_unavailable()` 是
+`host-channel-unavailable.json` 的唯一读取/自愈入口。该快照属于已废弃的独占会话时代，
+多宿主架构不再写入，只保留历史残留的读取自愈：
+
+- 时间戳可解析且在 TTL 内、`holder_pid` 为空：保留冲突，不推断持有者存活与否；
+- 时间戳可解析且在 TTL 内、`holder_pid` 已知、`holder_process_start_token` 非空且与当前
+  进程启动 token 一致、进程存活：返回冲突，`available=false`；
+- 过期、未来时间越界、时间/TTL 不可解析（含超大整数）、畸形或超大、PID 非法或已死、
+  已知 PID 但缺少或不匹配启动 token：清除快照，返回 `(None, True)`；
+- 无记录：返回 `(None, False)`；
+- 自愈只删除该快照，不发送信号、不删除 proof，也不把任何 `controller.lock` 文件内容或
+  零字节墓碑当作内核锁证据。
 
 ### 3.2 Roles
 
@@ -410,6 +447,13 @@ Prompt、resource 和 tools/list 只能提供上下文或协议事实；它们�
 Host-only tools：
 
     bugx_supervisor_start
+    bugx_supervisor_pull
+    bugx_supervisor_detach
+    bugx_supervisor_file_leases
+    bugx_supervisor_merge_enqueue
+    bugx_supervisor_merge_process
+    bugx_supervisor_merge_status
+    bugx_supervisor_merge_land
     bugx_supervisor_findings
     bugx_supervisor_reset_budget
     bugx_supervisor_rebind_target
@@ -431,6 +475,13 @@ Host-only tools：
     graph_cancel
     graph_finalize
     bugx_mining_harden
+
+本轮契约增量（2026-11-30，多宿主共通性修复）：
+
+- CLI `bugx supervisor hosts --json`：条目含 `state/heartbeat_age_seconds/max_concurrency/active_domain/stale/inflight_claims`，`totals.stale_active`；`--prune` 只物理清除离线超保留期条目，active 永不淘汰。
+- CLI `module_coverage discover --write`：把重建清单写回 `--manifest`；写回前跑启动门禁自校验（含异常兜底），未通过拒绝写盘；省略 `--write` 仅打印（历史行为）。
+- `bugx_supervisor_recover` / `bugx supervisor recover`：仅当「只有孤立 revision fence、无 state/backup」时清除栅栏并回到 `NO_RUN`；任一快照存在一律 fail-closed。
+- 宿主注册：claim / heartbeat 通道写入 `active_module`（由 unit key 解析）；解析不到不覆盖既有值。
 
 Worker-only tools：
 
@@ -484,6 +535,10 @@ Shared tools：
 
 总工具数为 66。工具名存在不代表当前 role、Host、scope 或生命周期允许调用；role gate 和 claim epoch 始终优先。
 
+Supervisor 只读门面共享同一状态分类：工作区未初始化返回 `UNINITIALIZED/INITIALIZE_PROJECT`；已初始化但 run 未 start 返回 `NO_RUN/START_RUN`，此时 `bugx_supervisor_coverage` 的 coverage 为空、revision=0、`initialized=true`。禁止把未开跑兜底成重装指引。
+
+`status` 始终带 `coverage_summary`（`total/by_state/covered/terminal/processed/pending/complete`）与 `shared_coverage`（项目级共享覆盖原始条数，`validate=false` 时 `validation=deferred`）；`coverage` 各分支带 `summary`。`covered` 是严格证据覆盖，`terminal` 含 `not_applicable/removed/superseded`，`processed` 为非 pending。lifecycle 封存后 `status` 返回 `next_action=LIFECYCLE_SEALED`、空 `recovery_chain` 和 `lifecycle_hint`，一切 `rebind/start/recover/reset_budget/claim/pull/checkpoint/next_round` 均拒绝；`lifecycle_history` 给出跨轮终态（旧轮次 `source=runtime/legacy=true`）。
+
 Web/UI 入口为 `bugx probe [--timeout-seconds <秒>] ui --root <项目> --url <URL>`。
 外层看护默认 120 秒，允许显式设置到 1800 秒以内；它不替代页面/动作自己的超时。
 `manifest.json` 绑定项目根、
@@ -493,14 +548,14 @@ run ID、Chromium、视口、原生缩放、截图哈希、axe-core 和场景结
 `--reference-url` 使用同配置的浏览器对照截图。`--repair-css` 默认预览，`--apply` 需要
 回环目标，验证 `repair.json` 和二次收据，新增视觉退化会回滚。模型 `ADVISORY` 独立保存。
 
-### 3.5 bugx-docs dual-scope server contract
+### 3.5 bugx-cloud dual-scope & project-capability server contract
 
-- **Transport & Channels**：默认采用「远程优先（Remote-First）」策略直连只读官方官档端点 `/api/v1/mcp/docs?contract_version=<X.Y.Z>`；网络不可达或传入 `--docs-transport stdio` / `BUGX_DOCS_OFFLINE=1` 时自动无感降级为本地 `stdio` 网关 (`bugx mcp docs serve --root . --db .bugx/knowledge/docs.sqlite3`)。项目私有文档（`project:<id>`）严格本地隔离，永不上云。
+- **Transport & Channels**：默认采用「远程优先（Remote-First）」策略直连只读云端端点 `/api/v1/mcp/cloud?contract_version=<X.Y.Z>`（由旧 `/api/v1/mcp/docs` 升级而来，并自动迁移宿主配置中的 `bugx-docs` 条目）；网络不可达或传入 `--docs-transport stdio` / `BUGX_DOCS_OFFLINE=1` 时自动无感降级为本地 `stdio` 网关 (`bugx mcp docs serve --root . --db .bugx/knowledge/docs.sqlite3`)。项目私有文档（`project:<id>`）严格本地隔离，永不上云。
 - **Dual-Scope Isolation**：
   - `bugx:official`：优先读取 `~/.bugx/cache/docs/<contract_version>/<sha256>.sqlite3`（经 `sync.lock` 单飞锁、1.5s manifest 超时、`contract_version` 前缀校验、SHA-256 + `PRAGMA quick_check` 验签并原子切换 `current.json`，旧文件即时或 `.gc-pending` 延迟物理删除）；离线、未配置或服务端未就绪时自动回退至随包基线 `core/bundled_docs/`。
   - `project:<id>`：仅扫描当前工作区可控 Markdown（`README*`、`docs/**/*.md`、`core/**/*.md`），严格落盘在 `<ROOT>/.bugx/knowledge/docs.sqlite3`，绝不上云。
-- **Section-Chunked Schema & Tools**：索引层采用 `document_sections` + `sections_fts (tokenize='trigram')`，提供 `resolve_library`、`search_docs`、`list_sections`、`fetch_doc`（按标题路径切分且保留嵌套 `###` 子标题，匹配失败返回规范 TOC 清单）。
-- **Airgap & Orthogonality**：`BUGX_DOCS_OFFLINE=1`、`cloud.docs_remote_enabled=false` 或 `--mode local-only` 下保证 `bugx-docs` 零出网；`bugx-docs` 只做无状态只读操作指导 RAG，与 18 张表的结构化错题/经验台账 `lesson-ledger.sqlite3` 及语言数据集 `seed_corpus` 严格正交分离、互不合并。
+- **Section-Chunked Schema & Tools**：索引层采用 `document_sections` + `sections_fts (tokenize='trigram')`，提供 `resolve_library`、`search_docs`、`list_sections`、`fetch_doc`（按标题路径切分且保留嵌套 `###` 子标题，匹配失败返回规范 TOC 清单），并新增 `plan_project_mcps` 工具：根据项目特征与技术栈从云端目录实时规划推荐所需的第三方/可选 MCP（云端不可达时自动回退本地 `capability_planner`），`install`/`pre` 阶段会自动安装匹配的可选 MCP（如 `codindex`、`postmcp`、`playwright`）并同步写入宿主配置。
+- **Airgap & Orthogonality**：`BUGX_DOCS_OFFLINE=1`、`cloud.docs_remote_enabled=false` 或 `--mode local-only` 下保证 `bugx-cloud` 零出网；文档检索只做无状态只读操作指导 RAG，与 18 张表的结构化错题/经验台账 `lesson-ledger.sqlite3` 及语言数据集 `seed_corpus` 严格正交分离、互不合并。
 
 Storybook 使用 `--storybook <base> --list-stories` 或 `--story <id>`，从 v4/v5 index 取证，
 绑定 story ID、预览路径及 index 哈希。场景通过 `story` 选组件画布，`--reference-url`
@@ -512,8 +567,8 @@ Storybook 使用 `--storybook <base> --list-stories` 或 `--story <id>`，从 v4
 Host/Worker 编排必须实现以下顺序：
 
     1. Host runs pre and obtains project/polling/lifecycle/run context.
-    2. Host calls bugx_supervisor_start.
-    3. Worker calls bugx_supervisor_claim for one unit.
+    2. Host calls bugx_supervisor_start (with join_active=true default so concurrent hosts share the active lifecycle).
+    3. Host calls bugx_supervisor_pull (preferred for multi-host elastic sharding: assigns non-overlapping domain-clustered units, sets write_access=false in mine mode, or write_access=true + isolate_worktree=true in fix mode) and dispatches the returned claim/unit_ids to workers; standalone workers without pre-assigned units call bugx_supervisor_claim for one unit (automatically skipping files locked by peer hosts).
     4. Worker immediately calls bugx_supervisor_worker_start.
     5. Worker records every tool use with bugx_supervisor_tool_call.
     6. Worker renews lease with heartbeat during long work.
@@ -531,7 +586,7 @@ Host/Worker 编排必须实现以下顺序：
 - 单次 claim 默认一个 work unit；bundle allowance 只能来自本地 orchestrator 的明确契约；
 - checkpoint retry 复用同一个 checkpoint_id，避免重复事实；
 - lease epoch/claim epoch 不匹配时 fail-closed；
-- Host 是 controller lease 的唯一控制方；
+- Host 控制面动作按 `hosts.json` 注册的多宿主身份裁决，同一项目可有多个 host 通道；
 - next_round 返回 GATE_UNSATISFIED 时不得当作成功；
 - 没有人工补写状态、补发命令或替 Agent 决策时，自治流程才可能进入终态。
 
@@ -577,6 +632,8 @@ Coverage status 是另一套枚举：
 
 covered 是 coverage value，不是 evidence status。pending、partial、unverified、stale、blocked 是 coverage debt；corrupted 是全局阻塞。缺少 artifact hash、target fingerprint、exit code 或身份绑定时，不能填 passed。
 
+judge 电池与复现证据还必须显式携带 `evidence_kind=behavioral|introspection`。`checkpoint_payload_from_verdict` 只允许 `behavioral` 证据晋升 `covered`；`inspect <symbol>` 与 `module members` 固定标记为 `introspection`，缺字段或只有审视证据一律保持 `unverified`。失败的 behavioral reproduction 只在同一裁决存在 Finding 时作为 `reproduction_poc` 覆盖主单元，不得跨单元复用；`insufficient_data` 与 `artifact_only` 的既有裁决不被该规则放宽。
+
 覆盖继承沿链溯源（`core/coverage/coverage_discovery.py`）：covered 判定带 `inherited_from`
 备注时沿备注继续向祖先溯源。单跳直接采纳；多跳成功返回 `chain=<polling-id>/<lifecycle-id> -> ...`
 供结算日志留痕。fail-closed 条件（不随链条放宽）：任一跳清单缺失/无法解析/scope 无 covered
@@ -604,7 +661,7 @@ Finding state machine：
     candidate -> verify -> confirmed
                        \-> rejected
 
-submit_finding 只产生 candidate。verify_finding 由 Host 执行两条独立 positive cases 加固定 negative control，并记录 receipt/hash。confirm_finding 必须绑定 verify receipt；Worker 自报、模型判断或单个正例不够。
+submit_finding 只产生 candidate。verify_finding 由 Host 执行两条独立 positive cases 加固定 negative control，并记录 receipt/hash。confirm_finding 必须绑定 verify receipt；Worker 自报、模型判断或单个正例不够。 checkpoint 受理后（claim=submitted、同 Round 且已有 checkpoint digest）可经 append 通道补交 finding：findings-only 提交（coverage/evidence 留空），差分证据由宿主落盘 finding-evidence-*.json 并挂入 finding.evidence；跨轮或无 digest 仍拒绝。
 
 REFUTED 是结构性证伪终态，schema 强约束（`core/ledger/finding_lifecycle.py`，NR-5 fail-closed）：
 
@@ -767,12 +824,14 @@ pain_mining 维度执行器：对 `PRODUCT_IDENTITY.pains` 逐痛点检索 HN Al
 
     bugx interaction list --root <project> --json
     bugx interaction show <question_id> --root <project> --json
-    bugx interaction answer <question_id> --value <value> --root <project> --json
-    bugx interaction cancel <question_id> --root <project> --reason <reason> --json
+    bugx interaction answer <question_id> --request-id <request_id> --value <value> --root <project> --json
+    bugx interaction cancel <question_id> --request-id <request_id> --root <project> --reason <reason> --json
 
 AI 不得猜测 data sharing consent、report policy、tooling choice、repair strategy、destructive action 或 recovery decision。未回答问题必须保持 BLOCKED/待交互；回答需要真实 question_id 并写入状态。
 
-信箱消费语义（F-RSI-20261118-001）：`answer` 写入的答案在宿主重跑 pre 时被对应门禁消费。cloud_sync/report_policy/strategy_plan 均走统一信箱通道（TTY 与非 TTY 对称）；strategy_plan 取值 `approve_and_start|customize|save_and_later` 与 `--strategy-plan` flag 等效，显式 flag 优先于信箱。blocked 交互环境下 report_policy 维持安全默认 local（信箱答案不消费，防陈旧值放大外发）。
+启动问题只以当前 `BUGX_INTERACTION_REQUEST` 为准。若有 `resume_args`，用该请求的 `request_id` 提交真实答复，再按返回的 `resume_args` 续接原命令。信箱核对生命周期，拒绝过期或已消费的请求。没有 `resume_args` 的问题按其声明的操作处理。blocked 交互环境下 report_policy 仍采用 local，普通问题不要求启动请求标识。
+
+`engine status --json` 分别报告 `runtime`、生命周期 `coverage` 和 `supervisor`。会话心跳、Worker 活动、调度轮次及生命周期轮次各自有独立字段。仅在当前结构化门禁或明确授权边界需要人工决策时发问。
 
 ## 10. Privacy and network contract
 
@@ -833,6 +892,12 @@ cloud dead-letter list --scope all --json
 
 最终状态只能根据结构化状态和实际网络结果选择 `COMPLETE`、`BLOCKED`、`RECOVERY_REQUIRED` 或 `UNVERIFIED`。工具列表、配置文件写入、服务端任意 JSON、Task 打印和命令退出 0 均不是 cloud egress 的充分证据。
 
+文件锁与诊断自愈约束：任何并发写操作均通过 `core/secure_atomic.py::file_lock` 串行化；缺少平台锁原语时抛 `LockBackendMissing(LockUnsupported)` 强阻断；`heal_stale_locks` 仅做只读枚举，禁止删除 `*.lock` 文件。非 worktree 场景的并发写使用 `core/secure_atomic.py::atomic_write_if_sha256`（冲突抛 `FileConflictError`）防止盲覆写。
+
+多宿主并发读写隔离与串行合并协议（DOC-010）：跨 Lifecycle 文件互斥由项目级 `active-file-leases.json`（`bugx_supervisor_file_leases` / `cli.py file-leases`）统一管理；源码修复期通过 `bugx_supervisor_pull(write_access=true, isolate_worktree=true)` 由调度器统一分配外置 `git worktree`；修复验证闭环后经 `bugx_supervisor_merge_enqueue` → `bugx_supervisor_merge_process` 串行执行热点派生文件守卫、rebase 与 Post-Rebase 最小验证并原子推进集成分支；主工作树干净时才允许 `bugx_supervisor_merge_land` 快进合入主分支；队列仍有待合并项时 `bugx_supervisor_finish` 强制阻断。
+
+凭据与敏感状态读取统一使用 `core/secure_atomic.py::read_regular_file`：有界普通文件、组件级 no-follow、POSIX dirfd 固定；无 dirfd 平台使用重解析点检查与文件身份复核；FIFO 以非阻塞打开拒绝，任何不安全或变更状态均 fail-closed，禁止回退到 `Path.read_text()`。
+
 ## 11. Readiness rule
 
 以下任何一项缺失，都不能返回“产品功能已验收”：
@@ -846,3 +911,35 @@ cloud dead-letter list --scope all --json
 7. 至少覆盖 ACP timeout/cancel、MCP failure、checkpoint retry/failure、heartbeat loss/lease reclaim、provider limit、budget exhaustion、open Finding 和 output truncation 的可观察处置。
 
 仅有 parser、schema、prompt、模型文本、loopback 或单元结果时，机器状态必须是 UNVERIFIED 或 BLOCKED。当前实现和本文件的契约可以被源码确认，但真实宿主 ACP、自治闭环、远端 cloud 和跨平台安装的运行证据仍需目标环境单独提供。
+
+
+## 结算栅栏（DOC-SETTLE）
+
+- `bugx_supervisor_finish` 可带 `drain_timeout_seconds`(30-3700)：peer 在途时返回
+  `DRAINING{settlement}`，此时禁止续领新单元（`claim` 拒绝 `SETTLEMENT_DRAINING`、
+  `pull` 返回 `WAITING_SETTLE`，均 retry_after_ms=2000）；排干后重试 finish 收口。
+- CLI 等价：`bugx engine post --drain [--drain-timeout N]`；超时 rc=3 并自动释放栅栏。
+- 无 `--drain` 时行为不变（`active_workers_remaining` fail-closed）。
+
+## 12. 存储分片与事件压缩契约（0.1.8）
+
+- coverage 不再内联进 `supervisor.json`：写入 `<state>.coverage.json`（cur 代）与
+  `<state>.coverage.bak.json`（上一代）双代 sidecar，主快照仅保留 `coverage_sha256`；
+  读侧按快照 revision 配对（cur 优先，bak 回退），双代皆不匹配 →
+  `RECOVERY_REQUIRED: coverage sidecar 与快照 revision 不匹配`（fail-closed）。
+  解析 supervisor.json 的工具必须经 `RunState`/`read_coverage_for` 合并，禁止直读主快照取 coverage。
+- 事件字段压缩：`append_event` 单字段序列化 >8KB 时替换为
+  `{"__compact__": {"sha256","bytes","count"}}`；解析历史事件遇 `__compact__` 视为「内容已摘要、原件可溯源」。
+- **`run_started` 事件字段更名**：`coverage_units`（全量列表）→
+  `coverage_units_count`（数量）+ `coverage_units_sha256`（摘要）。解析 run_started 的旧代码必须同步。
+- claim 契约放宽：`resource_keys: []`（空数组）按「未提供」处理，不再拒绝。
+- 业务准入成员校验延迟：分片形态下 `business_admissions` 的「unit ∈ coverage」校验在
+  sidecar 合并后补验（`validate_business_admissions`），from_dict 仅做结构校验。
+
+## 13. 跨轮覆盖聚合契约（0.1.8）
+
+- `coverage status --json` / `check` 新增 `cross_round` 字段：
+  `{"rounds":[{polling,lifecycle,revision,total,<各状态计数>}],"merged":{状态:数},"merged_total","merged_covered"}`；
+- 扫描 `pollings/*/lifecycles/*/state/supervisor.json`（mtime 升序，新 lifecycle 覆盖旧值）；
+- 编程入口：`core.supervisor.cross_round.aggregate(root)`；
+- 人类输出新增「跨轮聚合」信息行；进度结论以 merged 口径为准，rounds 仅作分轮展示。

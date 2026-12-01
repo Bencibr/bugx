@@ -16,6 +16,11 @@ import time
 from pathlib import Path
 from typing import Any
 
+from core.runtime.startup_policies import (
+    POLICY_FIELDS,
+    normalize_policy,
+    policy_invalid_message,
+)
 from core.webui.mcp_inspector import inspect_workspace_mcp
 
 
@@ -28,6 +33,16 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
     except Exception:
         pass
     return {}
+
+
+def _policy_or_raw(field: str, raw: Any, default: str) -> str:
+    """读回策略值时归一为规范值（如 ``review_mode`` 的历史种子 ``auto``）。
+
+    归一不了的值原样返回：展示层照实呈现，由 ``bugx engine pre`` 的门禁明确拒绝
+    并给出重置命令，这里不静默替换成默认值。
+    """
+    value = raw if isinstance(raw, str) and raw.strip() else default
+    return normalize_policy(field, value) or value
 
 
 def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
@@ -176,10 +191,10 @@ def get_project_settings(project_root: Path | str) -> dict[str, Any]:
     cloud_sync_enabled = (cloud_policy not in ("local", "block"))
     cloud_bound = bool(cloud_pid)
 
-    fix_mode = cfg.get("fix_mode", "auto")
-    review_mode = cfg.get("review_mode", "auto")
-    polling_policy = cfg.get("polling_policy", "auto")
-    commit_policy = cfg.get("commit_policy", "round")
+    fix_mode = _policy_or_raw("fix_mode", cfg.get("fix_mode"), "auto")
+    review_mode = _policy_or_raw("review_mode", cfg.get("review_mode"), "auto")
+    polling_policy = _policy_or_raw("polling_policy", cfg.get("polling_policy"), "auto")
+    commit_policy = _policy_or_raw("commit_policy", cfg.get("commit_policy"), "round")
     privacy = cfg.get("privacy", "standard")
     backup_before_fix = cfg.get("backup_before_fix", True)
 
@@ -204,11 +219,12 @@ def get_project_settings(project_root: Path | str) -> dict[str, Any]:
         "cloud_sync_enabled": cloud_sync_enabled,
         "cloud_policy": cloud_policy,  # 1. 云端同步门禁: 'authorized', 'local', 'full', 'block'
         "cloud_bound": cloud_bound,
-        "review_mode": review_mode,  # 2. 审查方式门禁: 'auto', 'interactive', 'off'
-        "polling_policy": polling_policy,  # 3. 轮询策略门禁: 'auto', 'manual', 'off'
-        "auto_fix_code": (fix_mode == "auto"),  # 严格自动合入补丁
-        "fix_mode": fix_mode,  # 4. 修复模式门禁: 'auto', 'confirm', 'off'
-        "commit_policy": commit_policy,  # 5. 提交策略门禁: 'round', 'task', 'off'
+        # 策略值均为 core.runtime.startup_policies 的规范值
+        "review_mode": review_mode,  # 2. 审查方式门禁: 'mcp-auto', 'manual'
+        "polling_policy": polling_policy,  # 3. 轮询策略门禁: 'auto', 'manual'
+        "auto_fix_code": (fix_mode == "auto"),  # 自动修复并合入补丁
+        "fix_mode": fix_mode,  # 4. 修复模式门禁: 'auto', 'log-only'
+        "commit_policy": commit_policy,  # 5. 提交策略门禁: 'life', 'round', 'manual'
 
         # 辅助安全与边界配置
         "cloud_project_id": cloud_pid or None,
@@ -796,16 +812,20 @@ def update_project_settings(project_root: Path | str, updates: dict[str, Any]) -
     cfg_file = dot_bugx / "config.json"
     cfg = _read_json_safe(cfg_file)
 
-    # Allowed gates updates
-    # 1. 修复模式门禁 (以显式 fix_mode 为准，兼顾 auto_fix_code 兼容)
-    if "fix_mode" in updates:
-        mode = str(updates["fix_mode"]).lower()
-        if mode not in ("auto", "confirm", "off"):
-            raise ValueError(f"Invalid fix_mode: {mode}")
-        cfg["fix_mode"] = mode
-    elif "auto_fix_code" in updates:
-        auto_fix = bool(updates["auto_fix_code"])
-        cfg["fix_mode"] = "auto" if auto_fix else "off"
+    # 1. 四个启动策略：落盘前归一为规范值，归一不了的值在写入侧即拒绝（fail-fast），
+    #    保证凡能写进 .bugx/config.json 的策略值都能被 `bugx engine pre` 接受。
+    #    修复模式以显式 fix_mode 为准，布尔 auto_fix_code 是它的简写。
+    if "fix_mode" not in updates and "auto_fix_code" in updates:
+        updates = {
+            **updates,
+            "fix_mode": "auto" if updates["auto_fix_code"] else "log-only",
+        }
+    for field in POLICY_FIELDS:
+        if field in updates:
+            value = normalize_policy(field, updates[field])
+            if value is None:
+                raise ValueError(policy_invalid_message(field, updates[field]))
+            cfg[field] = value
 
     # 2. 云端同步门禁 (以显式 cloud_policy 为准，兼顾 cloud_sync_enabled 兼容)
     if "cloud_policy" in updates:
@@ -819,24 +839,6 @@ def update_project_settings(project_root: Path | str, updates: dict[str, Any]) -
             cfg["cloud_policy"] = "local"
         else:
             cfg["cloud_policy"] = "authorized"
-
-    if "commit_policy" in updates:
-        cp = str(updates["commit_policy"]).lower()
-        if cp not in ("round", "task", "off"):
-            raise ValueError(f"Invalid commit_policy: {cp}")
-        cfg["commit_policy"] = cp
-
-    if "review_mode" in updates:
-        rm = str(updates["review_mode"]).lower()
-        if rm not in ("auto", "interactive", "off"):
-            raise ValueError(f"Invalid review_mode: {rm}")
-        cfg["review_mode"] = rm
-
-    if "polling_policy" in updates:
-        pp = str(updates["polling_policy"]).lower()
-        if pp not in ("auto", "manual", "off"):
-            raise ValueError(f"Invalid polling_policy: {pp}")
-        cfg["polling_policy"] = pp
 
     if "backup_before_fix" in updates:
         cfg["backup_before_fix"] = bool(updates["backup_before_fix"])

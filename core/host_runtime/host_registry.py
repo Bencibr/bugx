@@ -12,7 +12,8 @@
 ``startup_environment`` 都必须从这里取，不得再写本地字面量；CLI 侧
 ``host_adapters.HOST_ADAPTERS`` 与本清单由宿主注册完整性检查做双向一致性守护。
 
-依赖约束：本模块只允许依赖标准库，避免成为新的 import 环。
+依赖约束：本模块只允许依赖标准库与零内部依赖的 ``core.secure_atomic``，
+避免成为新的 import 环。
 """
 
 from __future__ import annotations
@@ -20,12 +21,23 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import shutil
+import stat
 from types import MappingProxyType
 
 try:
     from core import hosts as host_plugins
 except ImportError:
     import core.hosts as host_plugins
+
+from core.secure_atomic import (
+    AtomicWriteError,
+    atomic_write_bytes_at,
+    open_secure_directory,
+    remove_secure_directory,
+)
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 # 受支持宿主（顺序即稳定展示顺序）。新增宿主必须同时更新：
 #   1. 本清单；2. HOST_MARKERS；3. CLI 侧 src/bugx_cli/host_adapters.py。
@@ -48,6 +60,7 @@ SUPPORTED_HOSTS: tuple[str, ...] = (
     "trea",
     "funide",
     "copilot",
+    "catpaw",
 )
 
 # ``unknown`` 是「无法识别」这一一等结果，不是宿主，恒排在最后。
@@ -134,6 +147,8 @@ HOST_EXECUTABLE_ALIASES: dict[str, str] = {
     "github-copilot": "copilot",
     "gh-copilot": "copilot",
     "copilot-chat": "copilot",
+    "catpawai": "catpaw",
+    "catpaw-ai": "catpaw",
 }
 
 
@@ -318,42 +333,34 @@ def host_concurrency_bounds(name: object) -> tuple[int, int] | None:
     return None if plugin is None else plugin.worker_runtime.concurrency_bounds
 
 
-def _prepare_scout_cline_data(root: Path) -> Path:
-    """DOC-241: 为 Cline Recon Scout 构造隔离的零 MCP 运行时环境。
+def _scout_temp_paths(host: str | None, root: Path) -> tuple[Path, Path, Path]:
+    """Recon scout 隔离数据面的路径骨架：``(可信根, 本项目基目录, 本宿主目录)``。
 
-    Cline 默认会读取 ~/.cline/data/settings/cline_mcp_settings.json，其中若已通过
-    bugx install 安装了 bugx-supervisor，Cline 的后台 hub 守护进程会在执行任何
-    任务时自动启动 bugx mcp serve 并长久驻留，从而锁死当前项目的 controller.lock。
-    此处构造隔离的 data-dir：保留模型凭据（providers.json），但强制 mcpServers 为空，
-    确保纯 LLM 文本推理，零进程残留、零锁争抢。
+    D13：目录树一律经 ``core.secure_atomic`` 的安全 primitive 建立/清理，
+    本函数只负责纯路径计算，不做任何 mkdir/chmod。
     """
-    # recon scout 的隔离 data-dir 必须落在**项目树之外**：bugx doctor 承诺默认
-    # 只读诊断，而本函数会在项目内建 .bugx/scratch/scout_cline_data（20+ 条目），
-    # 直接把零写盘契约破掉（test_a1_doctor_is_read_only_by_default 实测）。
-    # 放到系统临时目录，按项目根区分，避免同机多项目互相覆盖。
-    import hashlib as _hashlib
-    import tempfile as _tempfile
-    _scope = _hashlib.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()[:12]
-    scout_dir = Path(_tempfile.gettempdir()) / f"bugx-scout-{_scope}" / "scout_cline_data"
-    settings_dir = scout_dir / "settings"
-    settings_dir.mkdir(parents=True, exist_ok=True)
-    mcp_file = settings_dir / "cline_mcp_settings.json"
-    mcp_file.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+    import hashlib
+    import tempfile
 
-    target_providers = settings_dir / "providers.json"
-    if not target_providers.exists() or target_providers.stat().st_size == 0:
-        candidate_paths = [
-            Path.home() / ".cline" / "data" / "settings" / "providers.json",
-            Path.home() / "Library" / "Application Support" / "Code" / "User" / "globalStorage" / "saoudrizwan.claude-dev" / "settings" / "providers.json",
-        ]
-        for cand in candidate_paths:
-            if cand.is_file():
-                try:
-                    target_providers.write_bytes(cand.read_bytes())
-                    break
-                except Exception:
-                    pass
-    return scout_dir
+    scope = hashlib.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()[:12]
+    temp_root = Path(tempfile.gettempdir())
+    base_dir = temp_root / f"bugx-scout-{scope}"
+    scout_dir = base_dir if host is None else base_dir / f"scout_{host}_data"
+    return temp_root, base_dir, scout_dir
+
+
+def cleanup_scout_isolated_data(root: Path, host: str | None = None) -> bool:
+    """物理清理本项目的 scout 隔离数据面，返回后断言目录已不存在。
+
+    调用方（侦察失败 / 超时 / 正常收尾分支）用它保证零残留：清理全程组件级
+    no-follow，绝不跟随被劫持成符号链接的目录；成功判据是 lstat 级物理消失。
+    目标被替换为符号链接或他人目录时强失败（抛 :class:`AtomicWriteError`），
+    不会误删链接指向的受害者数据。
+    """
+    host = str(host).strip().casefold() if host else None
+    temp_root, base_dir, target = _scout_temp_paths(host, root)
+    remove_secure_directory(target, root=temp_root)
+    return not target.exists() and not target.is_symlink()
 
 
 def _real_node_binary() -> str | None:
@@ -444,6 +451,35 @@ def _read_scout_inventory(engine_run: object, root: Path) -> object | None:
     return payload.get(key) if isinstance(payload, dict) else payload
 
 
+def _provider_file_needs_copy(settings_fd: int) -> bool:
+    """相对已钉住的 settings dirfd 检查 providers.json，全程 no-follow。
+
+    返回 ``True`` 表示需要（重新）拷贝。缺失或空文件 → 需要；已存在有效文件 →
+    就地收紧为 ``0600`` 并返回 ``False``；符号链接 / 非普通文件 / 他人文件 →
+    抛 :class:`AtomicWriteError` 强失败，绝不读取链接目标。
+    """
+    try:
+        fd = os.open(
+            "providers.json", os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC,
+            dir_fd=settings_fd,
+        )
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        raise AtomicWriteError(f"无法安全打开 scout providers.json: {exc}") from exc
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise AtomicWriteError("scout providers.json 不是当前用户拥有的普通文件")
+        if info.st_size == 0:
+            return True
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(fd, 0o600)
+        return False
+    finally:
+        os.close(fd)
+
+
 def _prepare_scout_isolated_data(host: str, root: Path) -> Path:
     """为声明了 ``recon_scout_isolated_data`` 的宿主构造零 MCP 的临时数据面。
 
@@ -454,38 +490,60 @@ def _prepare_scout_isolated_data(host: str, root: Path) -> Path:
     Cline 具体形态：保留 ``providers.json`` 里的模型凭据，但把
     ``settings/cline_mcp_settings.json`` 的 ``mcpServers`` 强制为空——否则 Cline
     的后台 hub 会为已安装的 ``bugx-supervisor`` 拉起常驻 ``bugx mcp serve``，
-    锁死被测项目的 controller.lock。
+    给侦察任务引入额外 MCP 进程与证据写入。
+
+    D13 契约：目录树经 :func:`core.secure_atomic.open_secure_directory` 建立
+    （组件级 no-follow、固定 ``0700``、复用前校验属主），文件经
+    :func:`core.secure_atomic.atomic_write_bytes_at` 通过已钉住的 dirfd 写入
+    （固定 ``0600``，不跟随预建符号链接，不受 umask 影响）。任何一步失败都
+    强抛 :class:`AtomicWriteError`（由调用方降级为静态播种），并尽力物理清理
+    本次已建立的目录；不再保留 Cline 专用平行实现。
     """
-    import hashlib
     import json
-    import tempfile
 
-    scope = hashlib.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()[:12]
-    scout_dir = Path(tempfile.gettempdir()) / f"bugx-scout-{scope}" / f"scout_{host}_data"
+    host = str(host).strip().casefold()
+    temp_root, _base_dir, scout_dir = _scout_temp_paths(host, root)
     settings_dir = scout_dir / "settings"
-    settings_dir.mkdir(parents=True, exist_ok=True)
-    (settings_dir / "cline_mcp_settings.json").write_text(
-        json.dumps({"mcpServers": {}}) + "\n", encoding="utf-8",
-    )
+    settings_fd = open_secure_directory(settings_dir, root=temp_root, mode=0o700)
+    try:
+        atomic_write_bytes_at(
+            settings_fd,
+            "cline_mcp_settings.json",
+            (json.dumps({"mcpServers": {}}) + "\n").encode("utf-8"),
+            mode=0o600,
+        )
 
-    # 模型凭据必须带过去：清空 mcpServers 是为了「无 MCP」，不是「无凭据」。
-    # 漏掉这段会让 Scout 因缺少 provider 配置直接失败（迁移时曾丢失，实测
-    # 隔离目录里只有 settings/cline_mcp_settings.json）。
-    if host == "cline":
-        target = settings_dir / "providers.json"
-        if not target.exists() or target.stat().st_size == 0:
+        # 模型凭据必须带过去：清空 mcpServers 是为了「无 MCP」，不是「无凭据」。
+        # 漏掉这段会让 Scout 因缺少 provider 配置直接失败（迁移时曾丢失，实测
+        # 隔离目录里只有 settings/cline_mcp_settings.json）。
+        if host == "cline" and _provider_file_needs_copy(settings_fd):
             for candidate in (
                 Path.home() / ".cline" / "data" / "settings" / "providers.json",
                 Path.home() / "Library" / "Application Support" / "Code" / "User"
                 / "globalStorage" / "saoudrizwan.claude-dev" / "settings"
                 / "providers.json",
             ):
-                if candidate.is_file():
-                    try:
-                        target.write_bytes(candidate.read_bytes())
-                        break
-                    except OSError:
-                        pass
+                if candidate.is_symlink() or not candidate.is_file():
+                    continue
+                try:
+                    payload = candidate.read_bytes()
+                except OSError:
+                    continue
+                atomic_write_bytes_at(
+                    settings_fd, "providers.json", payload, mode=0o600,
+                )
+                break
+    except BaseException:
+        os.close(settings_fd)
+        settings_fd = -1
+        try:
+            remove_secure_directory(scout_dir, root=temp_root)
+        except (AtomicWriteError, OSError):
+            pass
+        raise
+    finally:
+        if settings_fd != -1:
+            os.close(settings_fd)
     return scout_dir
 
 
@@ -547,19 +605,17 @@ def build_recon_scout_env(host_name: str, root: Path) -> dict[str, str]:
     host = str(host_name).strip().casefold()
     env: dict[str, str] = {}
     # 同上：scout 的隔离数据面一律放系统临时目录，不写项目树，
-    # 否则只读命令（doctor 等）会污染被测工作区。
-    import hashlib as _hashlib2
-    import tempfile as _tempfile2
-    _scope2 = _hashlib2.sha256(str(Path(root).resolve()).encode("utf-8")).hexdigest()[:12]
-    _scout_base = Path(_tempfile2.gettempdir()) / f"bugx-scout-{_scope2}"
+    # 否则只读命令（doctor 等）会污染被测工作区。D13：目录创建收敛到
+    # ``open_secure_directory``（no-follow + 固定 0700），禁止裸 mkdir/chmod。
+    temp_root, _base_dir, scout_base = _scout_temp_paths(None, root)
     if host == "opencode":
-        opencode_data = _scout_base / "opencode_data"
-        opencode_data.mkdir(parents=True, exist_ok=True)
+        opencode_data = scout_base / "opencode_data"
+        fd = open_secure_directory(opencode_data, root=temp_root, mode=0o700)
+        os.close(fd)
         env["XDG_DATA_HOME"] = str(opencode_data)
         env["PWD"] = str(Path(root).resolve())
     elif host == "cline":
-        scout_dir = _scout_base / "scout_cline_data"
-        scout_dir.mkdir(parents=True, exist_ok=True)
+        scout_dir = _prepare_scout_isolated_data(host, root)
         env["CLINE_DATA_DIR"] = str(scout_dir)
     return env
 
@@ -671,6 +727,8 @@ __all__ = [
     "SUPPORTED_HOSTS",
     "UNKNOWN_HOST",
     "build_recon_scout_command",
+    "build_recon_scout_env",
+    "cleanup_scout_isolated_data",
     "configured_host",
     "configured_hosts",
     "host_autonomous_cli",

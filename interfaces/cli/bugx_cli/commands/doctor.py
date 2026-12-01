@@ -1129,6 +1129,17 @@ def _global_home_host_checks(
             f"用户级 Skill 已就绪（{wb_skill}）" if wb_skill.is_file() else f"缺少用户级 Skill（{wb_skill}）",
         ))
 
+    from ..host_adapters import _catpaw_user_skill_paths
+    cp_skills = _catpaw_user_skill_paths()
+    if wanted("catpaw") and (any(p.exists() for p in cp_skills) or (target_hosts is not None and "catpaw" in target_hosts)):
+        cp_ok = all(p.is_file() and not p.is_symlink() for p in cp_skills)
+        checks.append((
+            "CatPawAI 全局适配包",
+            cp_ok,
+            f"用户级 Skill 已就绪（{cp_skills[0]}）" if cp_ok else f"缺少用户级 Skill（{cp_skills[0]}）",
+        ))
+        user_mcp_hosts.add("catpaw")
+
     return checks, user_mcp_hosts
 
 
@@ -1160,7 +1171,7 @@ def _repair_active_host_mcp_config(
             from .plugin_kimi import _ensure_kimi_plugin
 
             _ensure_kimi_plugin(root, source)
-        elif host_name == "zcode":
+        elif host_name in {"zcode", "catpaw"}:
             write_host_mcp_config(root, host_name)
         elif not is_home_scope and host_name == "opencode":
             _ensure_opencode_config(root)
@@ -1461,6 +1472,31 @@ def _doctor_parallel_reads(
         return {key: future.result() for key, future in futures.items()}
 
 
+def _doctor_host_scope(
+    args: argparse.Namespace, root: Path, *, is_home_scope: bool,
+) -> tuple[set[str] | None, str]:
+    from .agent import _detected_host_name
+
+    requested = {
+        value.strip()
+        for item in getattr(args, "agent", [])
+        for value in item.split(",")
+        if value.strip()
+    }
+    if "all" in requested:
+        if requested != {"all"}:
+            raise CliError("--agent all 不能和指定宿主同时使用")
+        return None, "all"
+    if requested:
+        return requested, "explicit"
+    if is_home_scope or getattr(args, "installation_only", False) or getattr(args, "repair", False):
+        return None, "all"
+    host = _detected_host_name(root)
+    if host in {adapter.name for adapter in HOST_ADAPTERS}:
+        return {host}, "current"
+    return None, "all"
+
+
 def command_doctor(args: argparse.Namespace) -> int:
     from .agent import _check_host_mcp_config
     from .lifecycle import _global_opencode_integrity_check, _global_pi_integrity_check
@@ -1486,6 +1522,7 @@ def command_doctor(args: argparse.Namespace) -> int:
             for issue in payload.get("issues", []):
                 print(f"  ! 不一致：{issue}")
         return code
+    target_hosts, host_scope = _doctor_host_scope(args, root, is_home_scope=is_home_scope)
     checks = []
     checks.append(("Python >= 3.11", sys.version_info >= (3, 11), sys.version.split()[0]))
     try:
@@ -1589,14 +1626,6 @@ def command_doctor(args: argparse.Namespace) -> int:
 
         checks.append(("项目初始化状态", initialized, init_detail))
         checks.append((".bugx 运行目录", layout is not None, layout_error or str(root / ".bugx")))
-    raw_requested_hosts = []
-    for item in getattr(args, "agent", []):
-        for sub in str(item).split(","):
-            sub = sub.strip()
-            if sub:
-                raw_requested_hosts.append(sub)
-    target_hosts = set(raw_requested_hosts) if raw_requested_hosts else None
-
     progress.update(25, "项目和宿主检查完成")
     if is_home_scope:
         host_checks, installed_host_names = _global_home_host_checks(root, target_hosts=target_hosts)
@@ -1942,9 +1971,13 @@ def command_doctor(args: argparse.Namespace) -> int:
         except ValueError:
             host_label = host_name
         installation_required.add(f"{host_label} MCP 配置")
-    if not is_home_scope and "opencode" in installed_host_names:
+    if not is_home_scope and "opencode" in installed_host_names and (
+        target_hosts is None or "opencode" in target_hosts
+    ):
         installation_required.update({"OpenCode MCP 配置", "OpenCode 全局入口完整性"})
-    if not is_home_scope and "pi" in installed_host_names:
+    if not is_home_scope and "pi" in installed_host_names and (
+        target_hosts is None or "pi" in target_hosts
+    ):
         installation_required.add("Pi 全局 Skill 完整性")
     installation_ready = all(
         ok for name, ok, detail in checks if name in installation_required
@@ -2011,6 +2044,7 @@ def command_doctor(args: argparse.Namespace) -> int:
     payload = {
         "version": __version__, "root": str(root),
         "mode": "installation-only" if args.installation_only else "runtime",
+        "host_scope": {"mode": host_scope, "agents": sorted(target_hosts or ())},
         "installation_ready": installation_ready,
         "runtime_ready": runtime_ready,
         "optional_degraded": optional_degraded,
@@ -2025,6 +2059,7 @@ def command_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(f"BugX {get_full_version()}")
+        print("  宿主范围：" + (", ".join(sorted(target_hosts)) if target_hosts else "全部已登记宿主"))
         for name, ok, detail in checks:
             optional_miss = (not ok) and name not in installation_required
             marker = "✓" if ok else ("△" if optional_miss else "!")

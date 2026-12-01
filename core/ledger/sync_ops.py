@@ -30,6 +30,7 @@ from .schema import (
     state_digest,
     sync_state_hash,
     sanitize_text,
+    get_meta_value,
     ledger_transaction,
     validate_pattern,
     database_path,
@@ -99,65 +100,78 @@ def require_verified_incident_evidence(
         )
 
 
-def reset_cloud_scope(
-    path: str | os.PathLike[str],
-    *,
-    reason: str = "SYNC_RESYNC_REQUIRED",
-) -> dict[str, int]:
-    """Clear current cloud facts after an explicit server reset requirement.
+def _reset_cloud_scope_tx(c: sqlite3.Connection, reason: str) -> dict[str, int]:
+    """清空云端归属事实（必须在已栅栏的 ledger 事务内调用，D3）。
 
-    Sync transport state is owned by ``SyncStore``. This function removes
-    current patterns, incidents, tool aggregates, derived indexes, and import
-    receipts from one local ledger while preserving audit/history tables,
-    evidence, feedback, and consumption records for forensics. An empty pull
-    alone never calls this function.
+    Sync transport state is owned by ``SyncStore``. This helper removes current
+    patterns, incidents, tool aggregates, derived indexes and import receipts
+    from one local ledger while preserving audit/history tables, evidence,
+    feedback and consumption records for forensics. 它只在 ``commit_cloud_resync``
+    的单一事务内被调用：完整基线尚未通过校验时，任何调用方都不得先清空事实。
     """
-    reason = sanitize_text(reason, "reason")
-
-    def go(c: sqlite3.Connection) -> dict[str, int]:
-        pattern_ids = [
-            row[0] for row in c.execute("SELECT pattern_id FROM patterns").fetchall()
-        ]
-        incident_count = int(
-            c.execute("SELECT COUNT(*) FROM incidents").fetchone()[0]
-        )
-        tool_count = int(
-            c.execute("SELECT COUNT(*) FROM tool_experience").fetchone()[0]
-        )
-        if pattern_ids:
-            placeholders = ",".join("?" for _ in pattern_ids)
-            for table, column in (
-                ("probes", "pattern_id"),
-                ("aliases", "pattern_id"),
-                ("sources", "pattern_id"),
-                ("occurrences", "pattern_id"),
-            ):
-                c.execute(
-                    f"DELETE FROM {table} WHERE {column} IN ({placeholders})",
-                    pattern_ids,
-                )
-        c.execute("DELETE FROM patterns_fts")
-        c.execute("DELETE FROM patterns")
-        c.execute("DELETE FROM incidents")
-        c.execute("DELETE FROM tool_experience")
-        c.execute("DELETE FROM sync_import_receipts")
-        record_event(
-            c,
-            "cloud-scope-reset",
-            {
-                "reason": reason,
-                "patterns": len(pattern_ids),
-                "incidents": incident_count,
-                "tools": tool_count,
-            },
-        )
-        return {
+    pattern_ids = [
+        row[0] for row in c.execute("SELECT pattern_id FROM patterns").fetchall()
+    ]
+    incident_count = int(c.execute("SELECT COUNT(*) FROM incidents").fetchone()[0])
+    tool_count = int(c.execute("SELECT COUNT(*) FROM tool_experience").fetchone()[0])
+    if pattern_ids:
+        placeholders = ",".join("?" for _ in pattern_ids)
+        for table, column in (
+            ("probes", "pattern_id"),
+            ("aliases", "pattern_id"),
+            ("sources", "pattern_id"),
+            ("occurrences", "pattern_id"),
+        ):
+            c.execute(
+                f"DELETE FROM {table} WHERE {column} IN ({placeholders})",
+                pattern_ids,
+            )
+    c.execute("DELETE FROM patterns_fts")
+    c.execute("DELETE FROM patterns")
+    c.execute("DELETE FROM incidents")
+    c.execute("DELETE FROM tool_experience")
+    c.execute("DELETE FROM sync_import_receipts")
+    record_event(
+        c,
+        "cloud-scope-reset",
+        {
+            "reason": reason,
             "patterns": len(pattern_ids),
             "incidents": incident_count,
             "tools": tool_count,
-        }
+        },
+    )
+    return {
+        "patterns": len(pattern_ids),
+        "incidents": incident_count,
+        "tools": tool_count,
+    }
 
-    return ledger_transaction(path, go)
+
+# Ledger 侧持久 resync intent：与 SyncStore journal 同 generation，是双库
+# 崩溃恢复的唯一本地锚点（无特权环境不承诺跨库物理原子）。
+CLOUD_RESYNC_GENERATION_KEY = "cloud_resync_generation"
+CLOUD_RESYNC_IMPORT_KEY = "cloud_resync_import_id"
+CLOUD_RESYNC_MANIFEST_KEY = "cloud_resync_manifest_hash"
+
+
+def read_cloud_resync_intent(
+    path: str | os.PathLike[str],
+) -> dict[str, str] | None:
+    """读取 ledger 侧 resync intent；无 intent 或未初始化时返回 None。"""
+    db = database_path(path)
+    if not db.exists():
+        return None
+    with connect_ledger(db, readonly=True) as c:
+        validate_pattern(c, db)
+        generation = get_meta_value(c, CLOUD_RESYNC_GENERATION_KEY)
+        if not generation:
+            return None
+        return {
+            "generation": generation,
+            "import_id": get_meta_value(c, CLOUD_RESYNC_IMPORT_KEY),
+            "manifest_hash": get_meta_value(c, CLOUD_RESYNC_MANIFEST_KEY),
+        }
 
 
 def record_evidence_receipt(
@@ -646,22 +660,17 @@ def sync_import_receipt(
     return dict(row) if row else None
 
 
-def import_synced_records(
-    path: str | os.PathLike[str],
-    patterns: Iterable[Mapping[str, Any]] = (),
-    incidents: Iterable[Mapping[str, Any]] = (),
-    tool_records: Iterable[Mapping[str, Any]] = (),
-    tombstones: Iterable[Mapping[str, Any]] = (),
-    consumption_events: Iterable[Mapping[str, Any]] = (),
+def _prepare_sync_import(
     *,
-    allow_remote_active: bool = True,
-    actor: str = "supervisor",
-    snapshot_id: str | None = None,
-    manifest_hash: str = "",
+    patterns: Iterable[Mapping[str, Any]],
+    incidents: Iterable[Mapping[str, Any]],
+    tool_records: Iterable[Mapping[str, Any]],
+    tombstones: Iterable[Mapping[str, Any]],
+    consumption_events: Iterable[Mapping[str, Any]],
+    allow_remote_active: bool,
 ) -> dict[str, Any]:
-    """原子导入一个已验证的云端快照。"""
-    if actor != "supervisor":
-        raise LessonLedgerError("云端知识导入必须由 Supervisor 提交")
+    """Normalize + validate one cloud batch once; ordinary import and resync
+    share this single implementation (no second import path)."""
     pattern_items = [
         synced_pattern(item, allow_remote_active=allow_remote_active)
         for item in patterns
@@ -674,6 +683,8 @@ def import_synced_records(
         synced_incident(raw, allow_remote_active=allow_remote_active)
         for raw in incident_raw
     ]
+    if len({item["incident_id"] for item in incident_items}) != len(incident_items):
+        raise LessonLedgerError("导入批次内 incident_id 不得重复")
     tombstone_items = [dict(item) for item in tombstones]
     consumption_items = []
     for raw in consumption_events:
@@ -688,96 +699,277 @@ def import_synced_records(
         }:
             raise LessonLedgerError("云端 consumption event 无效")
         consumption_items.append(item)
+    return {
+        "pattern_items": pattern_items,
+        "incident_raw": incident_raw,
+        "incident_items": incident_items,
+        "tool_items": tool_items,
+        "tombstone_items": tombstone_items,
+        "consumption_items": consumption_items,
+        "content_hash": sync_import_content_hash(
+            pattern_items, incident_items, tool_items, tombstone_items,
+            consumption_items,
+        ),
+        "record_count": (
+            len(pattern_items)
+            + len(incident_raw)
+            + len(tool_items)
+            + len(tombstone_items)
+            + len(consumption_items)
+        ),
+    }
+
+
+def _duplicate_import_result(c: sqlite3.Connection, receipt: Any) -> dict[str, Any]:
+    return {
+        "status": "duplicate",
+        "receipt": dict(receipt),
+        "patterns": {"created": 0, "activated": 0, "duplicate": 0},
+        "incidents": {"created": 0, "activated": 0, "duplicate": 0},
+        "tools": {"imported": [], "duplicates": [], "stale": []},
+        "consumption_events": 0,
+        "revision": c.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+    }
+
+
+def _import_prepared_sync_tx(
+    c: sqlite3.Connection,
+    prepared: dict[str, Any],
+    *,
+    snapshot_key: str | None,
+    remote_manifest_hash: str,
+    allow_remote_active: bool,
+) -> dict[str, Any]:
+    """Import one already-normalized batch inside the caller's transaction."""
+    if snapshot_key:
+        receipt = c.execute(
+            "SELECT snapshot_id,manifest_hash,content_hash,record_count,created_at,committed_at "
+            "FROM sync_import_receipts WHERE snapshot_id=?",
+            (snapshot_key,),
+        ).fetchone()
+        if receipt:
+            if receipt[2] != prepared["content_hash"] or (
+                remote_manifest_hash
+                and receipt[1]
+                and receipt[1] != remote_manifest_hash
+            ):
+                raise LessonLedgerError(
+                    f"snapshot_id 已存在但内容不一致，拒绝重放: {snapshot_key}"
+                )
+            return _duplicate_import_result(c, receipt)
+    pattern_result = {"created": 0, "activated": 0, "duplicate": 0}
+    for item in prepared["pattern_items"]:
+        pattern_result[import_synced_pattern_tx(c, item)] += 1
+    incident_result = {"created": 0, "activated": 0, "duplicate": 0}
+    for raw in prepared["incident_raw"]:
+        item = synced_incident(
+            raw, allow_remote_active=allow_remote_active, c=c
+        )
+        incident_result[import_synced_incident_tx(c, item)] += 1
+    tool_result = import_tool_experience_tx(c, prepared["tool_items"])
+    consumption_result = {"recorded": 0, "duplicate": 0}
+    for item in prepared["consumption_items"]:
+        status = record_consumption_event_tx(c, item)["status"]
+        consumption_result[status] += 1
+    for item in prepared["tombstone_items"]:
+        apply_synced_tombstone_tx(c, item)
+    if snapshot_key:
+        now = now_iso()
+        c.execute(
+            "INSERT INTO sync_import_receipts(snapshot_id,manifest_hash,content_hash,"
+            "record_count,created_at,committed_at) VALUES(?,?,?,?,?,?)",
+            (
+                snapshot_key,
+                remote_manifest_hash,
+                prepared["content_hash"],
+                prepared["record_count"],
+                now,
+                now,
+            ),
+        )
+        record_event(
+            c,
+            "cloud-import-committed",
+            {
+                "snapshot_id": snapshot_key,
+                "content_hash": prepared["content_hash"],
+                "record_count": prepared["record_count"],
+            },
+        )
+    return {
+        "status": "imported",
+        "patterns": pattern_result,
+        "incidents": incident_result,
+        "tools": tool_result,
+        "consumption_events": consumption_result["recorded"],
+        "revision": c.execute("SELECT COUNT(*) FROM events").fetchone()[0],
+    }
+
+
+def import_synced_records(
+    path: str | os.PathLike[str],
+    patterns: Iterable[Mapping[str, Any]] = (),
+    incidents: Iterable[Mapping[str, Any]] = (),
+    tool_records: Iterable[Mapping[str, Any]] = (),
+    tombstones: Iterable[Mapping[str, Any]] = (),
+    consumption_events: Iterable[Mapping[str, Any]] = (),
+    *,
+    allow_remote_active: bool = True,
+    actor: str = "supervisor",
+    snapshot_id: str | None = None,
+    manifest_hash: str = "",
+) -> dict[str, Any]:
+    """原子导入一个已验证的云端快照（增量路径，不删除任何本地事实）。"""
+    if actor != "supervisor":
+        raise LessonLedgerError("云端知识导入必须由 Supervisor 提交")
+    prepared = _prepare_sync_import(
+        patterns=patterns,
+        incidents=incidents,
+        tool_records=tool_records,
+        tombstones=tombstones,
+        consumption_events=consumption_events,
+        allow_remote_active=allow_remote_active,
+    )
     snapshot_key = sanitize_text(snapshot_id, "snapshot_id") if snapshot_id else None
     remote_manifest_hash = str(manifest_hash or "")
-    content_hash = sync_import_content_hash(
-        pattern_items, incident_items, tool_items, tombstone_items,
-        consumption_items,
-    )
-    record_count = (
-        len(pattern_items)
-        + len(incident_raw)
-        + len(tool_items)
-        + len(tombstone_items)
-        + len(consumption_items)
-    )
-    if len({item["incident_id"] for item in incident_items}) != len(incident_items):
-        raise LessonLedgerError("导入批次内 incident_id 不得重复")
 
     def go(c: sqlite3.Connection):
-        if snapshot_key:
-            receipt = c.execute(
-                "SELECT snapshot_id,manifest_hash,content_hash,record_count,created_at,committed_at "
-                "FROM sync_import_receipts WHERE snapshot_id=?",
-                (snapshot_key,),
-            ).fetchone()
-            if receipt:
-                if receipt[2] != content_hash or (
-                    remote_manifest_hash
-                    and receipt[1]
-                    and receipt[1] != remote_manifest_hash
-                ):
-                    raise LessonLedgerError(
-                        f"snapshot_id 已存在但内容不一致，拒绝重放: {snapshot_key}"
-                    )
-                return {
-                    "status": "duplicate",
-                    "receipt": dict(receipt),
-                    "patterns": {"created": 0, "activated": 0, "duplicate": 0},
-                    "incidents": {"created": 0, "activated": 0, "duplicate": 0},
-                    "tools": {"imported": [], "duplicates": [], "stale": []},
-                    "consumption_events": 0,
-                    "revision": c.execute("SELECT COUNT(*) FROM events").fetchone()[
-                        0
-                    ],
-                }
-        pattern_result = {"created": 0, "activated": 0, "duplicate": 0}
-        for item in pattern_items:
-            pattern_result[import_synced_pattern_tx(c, item)] += 1
-        incident_result = {"created": 0, "activated": 0, "duplicate": 0}
-        for raw in incident_raw:
-            item = synced_incident(
-                raw, allow_remote_active=allow_remote_active, c=c
+        return _import_prepared_sync_tx(
+            c,
+            prepared,
+            snapshot_key=snapshot_key,
+            remote_manifest_hash=remote_manifest_hash,
+            allow_remote_active=allow_remote_active,
+        )
+
+    return ledger_transaction(path, go)
+
+
+def _write_resync_intent_tx(
+    c: sqlite3.Connection, *, generation: str, import_id: str, manifest_hash: str,
+) -> None:
+    for key, value in (
+        (CLOUD_RESYNC_GENERATION_KEY, generation),
+        (CLOUD_RESYNC_IMPORT_KEY, import_id),
+        (CLOUD_RESYNC_MANIFEST_KEY, manifest_hash),
+    ):
+        c.execute(
+            "INSERT INTO meta(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+
+def commit_cloud_resync(
+    path: str | os.PathLike[str],
+    *,
+    generation: str,
+    import_id: str,
+    manifest_hash: str,
+    replace_ledger: bool,
+    expected_revision: int,
+    expected_head_hash: str,
+    reason: str,
+    patterns: Iterable[Mapping[str, Any]] = (),
+    incidents: Iterable[Mapping[str, Any]] = (),
+    tool_records: Iterable[Mapping[str, Any]] = (),
+    tombstones: Iterable[Mapping[str, Any]] = (),
+    consumption_events: Iterable[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """栅栏、替换并导入一个已持久化 generation 的完整基线（单事务，D3）。
+
+    顺序刻意如此：
+    1. 先查 import receipt —— Ledger 已提交过的 generation 必须能幂等重放，
+       此时 revision/head_hash 已因导入而前进，不能再拿旧栅栏判定；
+    2. 复核 (revision, head_hash) 栅栏：拉取基线期间发生的任何本地事实写入
+       都会改变它，此时强阻断，绝不以旧基线抹掉更新的本地事实；
+    3. 同一事务内 reset + import，要么全部生效要么全部回滚；
+    4. generation intent 与导入结果同事务落盘，供 SyncStore 完成前崩溃时核对。
+    """
+    generation = sanitize_text(generation, "generation")
+    import_id = sanitize_text(import_id, "import_id")
+    manifest_hash = str(manifest_hash or "")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_hash):
+        raise LessonLedgerError("resync manifest_hash 必须是规范 SHA-256")
+    if generation not in import_id:
+        raise LessonLedgerError("resync import_id 未绑定 generation")
+    if (
+        not isinstance(expected_revision, int)
+        or isinstance(expected_revision, bool)
+        or expected_revision < 0
+    ):
+        raise LessonLedgerError("expected_revision 必须是非负整数")
+    expected_head_hash = str(expected_head_hash or "")
+    # 全新账本尚未记录任何事件时 head_hash 合法为空串（schema.initialize）；
+    # 非空时必须是链上哈希，禁止用任意字符串充当栅栏。
+    if expected_head_hash and not re.fullmatch(r"[0-9a-fA-F]{64}", expected_head_hash):
+        raise LessonLedgerError("expected_head_hash 必须是 SHA-256")
+    if not isinstance(replace_ledger, bool):
+        raise LessonLedgerError("replace_ledger 必须是布尔值")
+    reason = sanitize_text(reason, "reason")
+    prepared = _prepare_sync_import(
+        patterns=patterns,
+        incidents=incidents,
+        tool_records=tool_records,
+        tombstones=tombstones,
+        consumption_events=consumption_events,
+        allow_remote_active=True,
+    )
+
+    def go(c: sqlite3.Connection):
+        previous_generation = get_meta_value(c, CLOUD_RESYNC_GENERATION_KEY)
+        receipt = c.execute(
+            "SELECT snapshot_id,manifest_hash,content_hash,record_count,created_at,committed_at "
+            "FROM sync_import_receipts WHERE snapshot_id=?",
+            (import_id,),
+        ).fetchone()
+        if receipt:
+            if receipt[2] != prepared["content_hash"] or (
+                receipt[1] and receipt[1] != manifest_hash
+            ):
+                raise LessonLedgerError("resync import receipt 内容不一致")
+            if previous_generation and previous_generation != generation:
+                raise LessonLedgerError("resync ledger generation 不一致")
+            if get_meta_value(c, CLOUD_RESYNC_IMPORT_KEY) not in {"", import_id}:
+                raise LessonLedgerError("resync ledger import_id 不一致")
+            _write_resync_intent_tx(
+                c, generation=generation, import_id=import_id,
+                manifest_hash=manifest_hash,
             )
-            incident_result[import_synced_incident_tx(c, item)] += 1
-        tool_result = import_tool_experience_tx(c, tool_items)
-        consumption_result = {"recorded": 0, "duplicate": 0}
-        for item in consumption_items:
-            status = record_consumption_event_tx(c, item)["status"]
-            consumption_result[status] += 1
-        for item in tombstone_items:
-            apply_synced_tombstone_tx(c, item)
-        if snapshot_key:
-            now = now_iso()
-            c.execute(
-                "INSERT INTO sync_import_receipts(snapshot_id,manifest_hash,content_hash,"
-                "record_count,created_at,committed_at) VALUES(?,?,?,?,?,?)",
-                (
-                    snapshot_key,
-                    remote_manifest_hash,
-                    content_hash,
-                    record_count,
-                    now,
-                    now,
-                ),
+            return {
+                **_duplicate_import_result(c, receipt),
+                "generation": generation,
+                "reset": {"patterns": 0, "incidents": 0, "tools": 0},
+            }
+        if previous_generation == generation:
+            raise LessonLedgerError(
+                "resync generation 已标记但 import receipt 缺失，拒绝猜测重建")
+        actual_revision = int(c.execute("SELECT COUNT(*) FROM events").fetchone()[0])
+        actual_head_hash = get_meta_value(c, "head_hash")
+        if actual_revision != expected_revision or (
+            (actual_head_hash or "") != expected_head_hash
+        ):
+            raise LessonLedgerError(
+                "resync 前 ledger revision/head_hash 已变化，基线已过期: "
+                f"expected=({expected_revision},{expected_head_hash or '<empty>'}) "
+                f"actual=({actual_revision},{actual_head_hash or '<empty>'})"
             )
-            record_event(
-                c,
-                "cloud-import-committed",
-                {
-                    "snapshot_id": snapshot_key,
-                    "content_hash": content_hash,
-                    "record_count": record_count,
-                },
-            )
-        return {
-            "status": "imported",
-            "patterns": pattern_result,
-            "incidents": incident_result,
-            "tools": tool_result,
-            "consumption_events": consumption_result["recorded"],
-            "revision": c.execute("SELECT COUNT(*) FROM events").fetchone()[0],
-        }
+        reset_result = (
+            _reset_cloud_scope_tx(c, f"cloud-resync:{generation}:{reason}")
+            if replace_ledger else {"patterns": 0, "incidents": 0, "tools": 0}
+        )
+        result = _import_prepared_sync_tx(
+            c,
+            prepared,
+            snapshot_key=import_id,
+            remote_manifest_hash=manifest_hash,
+            allow_remote_active=True,
+        )
+        _write_resync_intent_tx(
+            c, generation=generation, import_id=import_id,
+            manifest_hash=manifest_hash,
+        )
+        return {**result, "generation": generation, "reset": reset_result}
 
     return ledger_transaction(path, go)
 

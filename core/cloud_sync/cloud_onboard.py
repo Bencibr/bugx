@@ -9,6 +9,10 @@
   Pull（§6.3）：读 committed cursor → 分页拉取并逐页暂存 inbox → 全量校验 →
   tombstone/冲突过滤 → Supervisor 原子导入 → 「inbox imported + cursor 推进」
   原子提交 → quarantine 落地仅作诊断。
+  Resync（D3）：服务端要求重建基线时走两段式事务 —— 先完整拉取并逐页 + 总
+  manifest 双重校验所有页面，通过后才写 SyncStore resync journal
+  （prepared → quarantined → ledger_committed → completed），在单一 Ledger 事务内
+  栅栏复核 + reset + 导入，再在单一 SyncStore 事务内提交新 cursor。
 
 威胁模型边界（F-RSI-20261115-145 实测证实）：
 - ``project_key`` 是公开可推断的标识符（sha256(origin URL + root commit)），
@@ -21,7 +25,8 @@
 
 不变量：显式 quarantine 导入只能为 candidate；私有多设备同步按远端治理状态恢复
 active/candidate；committed cursor 只随成功导入推进；
-任一页失败时 Ledger、旧 snapshot 与 committed cursor 均不变化（AD-008-02/03）。
+任一页失败时 Ledger、旧 snapshot 与 committed cursor 均不变化（AD-008-02/03）；
+未完成校验的 resync 基线绝不删除 Ledger 事实或 pending outbox（D3）。
 """
 
 from __future__ import annotations
@@ -74,10 +79,10 @@ def get_imports(**extra_ns):
     )
     from core.cloud_sync.cloud_schema import manifest_hash, validate_records
     from core.ledger.lesson_ledger import (
-        add_incident, add_lesson, import_synced_records, initialize as init_ledger,
-        database_path, import_tool_experience, list_incidents,
-        read as read_ledger, reset_cloud_scope, tool_metrics,
-        synced_pattern, synced_incident,
+        add_incident, add_lesson, commit_cloud_resync, import_synced_records,
+        initialize as init_ledger, database_path, import_tool_experience,
+        list_incidents, read as read_ledger, read_cloud_resync_intent,
+        sync_import_receipt, tool_metrics, synced_pattern, synced_incident,
     )
     from core.runtime.project_profile import (
         ensure_project_profile, load_project_profile, save_project_profile,
@@ -92,9 +97,11 @@ def get_imports(**extra_ns):
           "read_ledger": read_ledger, "list_incidents": list_incidents,
           "add_lesson": add_lesson, "add_incident": add_incident,
           "import_synced_records": import_synced_records,
+          "commit_cloud_resync": commit_cloud_resync,
+          "read_cloud_resync_intent": read_cloud_resync_intent,
+          "sync_import_receipt": sync_import_receipt,
           "synced_pattern": synced_pattern,
           "synced_incident": synced_incident,
-          "reset_cloud_scope": reset_cloud_scope,
           "import_tool_experience": import_tool_experience,
           "init_ledger": init_ledger, "database_path": database_path,
           "tool_metrics": tool_metrics,

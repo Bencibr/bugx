@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import sysconfig
+import time
 from pathlib import Path
 
 if __package__:
@@ -248,31 +249,54 @@ def _source_count(root: Path) -> int:
     return count
 
 
+def _is_transient_daemon_accept_error(result: subprocess.CompletedProcess[str]) -> bool:
+    """Return whether codebase-memory-mcp hit its internal daemon-accept timeout."""
+    combined = f"{result.stderr or ''}\n{result.stdout or ''}".casefold()
+    if "could not accept client within" not in combined and "daemon is active or starting" not in combined:
+        return False
+    try:
+        parsed = json.loads(result.stdout or "")
+    except (json.JSONDecodeError, TypeError):
+        return True
+    return not (isinstance(parsed, dict) and isinstance(parsed.get("projects"), list))
+
+
 def _list_projects_with_retry(
     executable: str, environment: dict[str, str],
 ) -> tuple[subprocess.CompletedProcess[str] | None, str, bool]:
     """Run the machine-readable project-list command with one bounded retry.
 
-    A slow cold start is not a broken accelerator. Terminal outcomes such as a
-    non-zero exit code or unparsable output are returned immediately so the
-    caller reports them once instead of paying a second start. The third item
-    is the machine-checkable ``transient`` flag the caller records.
+    A slow cold start or transient daemon-accept timeout is not a broken
+    accelerator. Terminal outcomes such as a non-zero exit code or unparsable
+    output are returned immediately so the caller reports them once instead of
+    paying a second start. The third item is the machine-checkable
+    ``transient`` flag the caller records.
     """
     base = _cli_timeout_seconds()
     retried = f"首次 list_projects 超时（>{base:.0f}s），已按双倍预算重试"
+    daemon_retried = "首次 list_projects 遇到 daemon 握手超时（30000ms），已等待后重试"
+    last_note = retried
     for attempt, timeout in enumerate((base, min(CLI_TIMEOUT_MAX_SECONDS, base * 2.0)), start=1):
         try:
             result = list_projects_json(
                 executable, environment=environment, timeout_seconds=timeout,
             )
         except subprocess.TimeoutExpired as exc:
+            last_note = retried
             if attempt == 1:
                 continue
             return None, f"{retried}，仍然超时（>{timeout:.0f}s）：{exc}", True
         except OSError as exc:
             return None, f"list_projects 执行异常：{exc}", False
-        return result, (retried if attempt > 1 else ""), False
-    return None, retried, True
+        if _is_transient_daemon_accept_error(result):
+            detail = (result.stderr or result.stdout or "").strip()
+            last_note = daemon_retried
+            if attempt == 1:
+                time.sleep(1.0)
+                continue
+            return None, f"{daemon_retried}，仍然失败：{detail}", True
+        return result, (last_note if attempt > 1 else ""), False
+    return None, last_note, True
 
 
 def list_projects_json(

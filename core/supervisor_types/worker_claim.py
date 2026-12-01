@@ -14,6 +14,8 @@ from core.supervisor_types.exceptions import PersistenceError
 
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 MAX_PROCESS_START_TOKEN_LENGTH = 1024
+MAX_OBSERVED_EXECUTION_RECEIPTS = 256
+MAX_OBSERVED_TARGET_FINGERPRINT_LENGTH = 1024
 
 
 @dataclass
@@ -47,6 +49,7 @@ class WorkerClaim:
     process_pid: int | None = None
     process_start_token: str | None = None
     heartbeat_nonce: str | None = None
+    observed_execution_receipts: dict[str, str] = field(default_factory=dict)
     preempted_reason: str | None = None
     superseded_by: str | None = None
     renewal_count: int = 0
@@ -69,6 +72,9 @@ class WorkerClaim:
     assigned_fixtures: tuple[str, ...] = ()
     active_probes: tuple[str, ...] = ()
     owner_host_id: str | None = None
+    worktree_path: str | None = None
+    worktree_branch: str | None = None
+    worktree_base_head: str | None = None
 
     def __post_init__(self) -> None:
         if self.claimed_mono is None:
@@ -131,6 +137,7 @@ class WorkerClaim:
             "process_pid": self.process_pid,
             "process_start_token": self.process_start_token,
             "heartbeat_nonce": self.heartbeat_nonce,
+            "observed_execution_receipts": copy.deepcopy(self.observed_execution_receipts),
             "preempted_reason": self.preempted_reason,
             "superseded_by": self.superseded_by,
             "renewal_count": self.renewal_count,
@@ -153,6 +160,9 @@ class WorkerClaim:
             "assigned_fixtures": list(self.assigned_fixtures),
             "active_probes": list(self.active_probes),
             "owner_host_id": self.owner_host_id,
+            "worktree_path": self.worktree_path,
+            "worktree_branch": self.worktree_branch,
+            "worktree_base_head": self.worktree_base_head,
         }
 
     @classmethod
@@ -181,6 +191,26 @@ class WorkerClaim:
             resource_keys = tuple(str(item).strip() for item in raw_resources)
             if any(not item for item in (*unit_ids, *resource_keys)):
                 raise ValueError("unit_ids/resource_keys 不能包含空值")
+            raw_observed = value.get("observed_execution_receipts", {})
+            if not isinstance(raw_observed, dict):
+                raise TypeError("observed_execution_receipts 必须是对象")
+            if len(raw_observed) > MAX_OBSERVED_EXECUTION_RECEIPTS:
+                raise ValueError("observed_execution_receipts 条目过多")
+            observed_execution_receipts: dict[str, str] = {}
+            for receipt_digest, observed_target in raw_observed.items():
+                if (
+                    not isinstance(receipt_digest, str)
+                    or not SHA256_RE.fullmatch(receipt_digest)
+                    or receipt_digest != receipt_digest.lower()
+                ):
+                    raise ValueError("observed_execution_receipts 键必须是小写 SHA-256")
+                if (
+                    not isinstance(observed_target, str)
+                    or not observed_target.strip()
+                    or len(observed_target) > MAX_OBSERVED_TARGET_FINGERPRINT_LENGTH
+                ):
+                    raise ValueError("observed_execution_receipts 目标指纹无效")
+                observed_execution_receipts[receipt_digest] = observed_target
             fenced_from_attempts = value.get("fenced_from_attempts", False)
             if not isinstance(fenced_from_attempts, bool):
                 raise TypeError("fenced_from_attempts 必须是布尔值")
@@ -245,6 +275,7 @@ class WorkerClaim:
                     None if value.get("heartbeat_nonce") is None
                     else str(value["heartbeat_nonce"])
                 ),
+                observed_execution_receipts=observed_execution_receipts,
                 preempted_reason=(
                     None if value.get("preempted_reason") is None
                     else str(value["preempted_reason"])
@@ -290,6 +321,18 @@ class WorkerClaim:
                 owner_host_id=(
                     None if value.get("owner_host_id") is None
                     else str(value["owner_host_id"]).strip() or None
+                ),
+                worktree_path=(
+                    None if value.get("worktree_path") is None
+                    else str(value["worktree_path"]).strip() or None
+                ),
+                worktree_branch=(
+                    None if value.get("worktree_branch") is None
+                    else str(value["worktree_branch"]).strip() or None
+                ),
+                worktree_base_head=(
+                    None if value.get("worktree_base_head") is None
+                    else str(value["worktree_base_head"]).strip() or None
                 ),
             )
         except (KeyError, TypeError, ValueError) as exc:

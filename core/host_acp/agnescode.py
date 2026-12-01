@@ -60,14 +60,18 @@ class AgnesCodeAcpPlugin(AcpPlugin):
                 continue
             if root_resolved not in resolved.parents and resolved.parent != root_resolved:
                 continue
-            try:
-                if resolved.is_symlink() or not resolved.is_file():
-                    continue
-                payload = json.loads(resolved.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, ValueError):
-                continue
-            if not isinstance(payload, dict):
-                continue
+            # F-20261129（I-518d6397842b / I-3d10af30dd9f）：损坏 JSON 或缺失文件
+            # 原实现静默 continue，探活项目里 BugX MCP 通道未绑定且零报错。
+            # 对齐 kimi 同族（I-c362680e1b05 修复后语义）：损坏 → payload={} 重建
+            # 写回；缺失 → 创建默认结构。symlink 仍拒绝（安全边界不变）。
+            payload: dict[str, Any] = {}
+            if resolved.is_file() and not resolved.is_symlink():
+                try:
+                    loaded = json.loads(resolved.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        payload = loaded
+                except (OSError, UnicodeError, ValueError):
+                    payload = {}
             if "mcp" not in payload:
                 payload["mcp"] = {}
             block = payload["mcp"]
@@ -91,7 +95,8 @@ class AgnesCodeAcpPlugin(AcpPlugin):
                     entries[server_name] = target_def
                     changed = True
 
-            if changed:
+            if changed or not resolved.exists():
+                resolved.parent.mkdir(parents=True, exist_ok=True)
                 resolved.write_text(
                     json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
                     encoding="utf-8",

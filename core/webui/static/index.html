@@ -51,6 +51,70 @@
     <link rel="icon" type="image/png" href="./favicon.png" />
     <link rel="apple-touch-icon" href="./icon-192.png" />
     <script>
+      // BugX Studio 认证引导：token 只从 URL 片段 (#bugx_token=) 读取，读取后立即
+      // 用 replaceState 抹掉片段，再由 POST /auth/bootstrap 换取 HttpOnly Cookie。
+      // 片段不会进入 HTTP 请求行、服务端访问日志或 Referer；本文件不含任何秘密。
+      (function () {
+        var token = '';
+        try {
+          var params = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+          var found = params.getAll('bugx_token');
+          if (found.length === 1) token = found[0];
+        } catch (e) { token = ''; }
+        if (window.location.hash) {
+          try {
+            window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          } catch (e) {}
+        }
+
+        function blocked(message) {
+          var app = document.getElementById('app');
+          if (!app) return;
+          app.textContent = message;
+          app.setAttribute('style', 'padding:32px;font:14px/1.6 -apple-system,system-ui,sans-serif;color:#475569;');
+        }
+
+        function loadApp() {
+          var module = document.createElement('script');
+          module.type = 'module';
+          module.crossOrigin = 'anonymous';
+          module.src = './assets/index-CXAsl8mr.js';
+          document.head.appendChild(module);
+
+          var settings = document.createElement('script');
+          settings.async = false;
+          settings.defer = true;
+          settings.src = './project-settings.js?v=366';
+          document.head.appendChild(settings);
+        }
+
+        function run() {
+          var headers = token ? { Authorization: 'Bearer ' + token } : {};
+          token = '';
+          fetch('/auth/bootstrap', {
+            method: 'POST',
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: headers
+          }).then(function (response) {
+            if (!response.ok) {
+              blocked('BugX Studio 需要认证。请在终端重新运行 bugx report serve 并打开带 #bugx_token 的新链接。');
+              return;
+            }
+            loadApp();
+          }).catch(function () {
+            blocked('BugX Studio 无法连接到本地服务。');
+          });
+        }
+
+        if (document.readyState === 'loading') {
+          document.addEventListener('DOMContentLoaded', run, { once: true });
+        } else {
+          run();
+        }
+      })();
+    </script>
+    <script>
       (function() {
         try {
           var t = localStorage.getItem('atomcode.theme') || 'light';
@@ -65,7 +129,7 @@
         } catch(e) {}
       })();
     </script>
-    <script type="module" crossorigin src="./assets/index-CXAsl8mr.js"></script>
+    <!-- 应用脚本只能由上面的认证引导在拿到 HttpOnly Cookie 后注入。 -->
     <link rel="stylesheet" crossorigin href="./assets/index-DHQUtWtx.css">
     <link rel="stylesheet" href="./design-tokens.css?v=369">
     <link rel="stylesheet" href="./00-base.css?v=369">
@@ -81,7 +145,6 @@
     <link rel="stylesheet" href="./10-icons.css?v=369">
     <link rel="stylesheet" href="./11-project-options.css?v=369">
     <link rel="stylesheet" href="./12-profile-tab.css?v=369">
-    <script src="./project-settings.js?v=366" defer></script>
   </head>
   <body>
     <div id="app">

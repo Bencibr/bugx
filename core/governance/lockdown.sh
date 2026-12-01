@@ -23,7 +23,7 @@
 #     platform_adapter.py / codebase_memory_probe.py / codebase_memory_bridge.py /
 #     efficiency_probe.py /
 #     finding_confirmation.py / coverage_intelligence.py / behavior_graph.py /
-#     test_strategy.py
+#     audit_test_strategy.py
 #     lesson_ledger.py
 #     → chmod 444（只读）
 #   - bugx-life.json.snapshot（基线）→ chmod 444（只读，防改写基线）
@@ -35,7 +35,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-for f in verify_life.py launch_bugx.py module_coverage.py symbol_index.py project_graph.py audit_campaign.py tools_kb.py prep_validate.py agent_eval.py model_runner.py finding_report.py finding_confirmation.py coverage_intelligence.py behavior_graph.py test_strategy.py finding_lifecycle.py platform_adapter.py codebase_memory_probe.py codebase_memory_bridge.py efficiency_probe.py lesson_ledger.py; do
+for f in verify_life.py launch_bugx.py module_coverage.py symbol_index.py project_graph.py audit_campaign.py tools_kb.py prep_validate.py agent_eval.py model_runner.py finding_report.py finding_confirmation.py coverage_intelligence.py behavior_graph.py audit_test_strategy.py finding_lifecycle.py platform_adapter.py codebase_memory_probe.py codebase_memory_bridge.py efficiency_probe.py lesson_ledger.py; do
     if [[ -f "$f" ]]; then
         chmod a-w "$f"
         echo "  ✓ $f → 只读"
@@ -47,4 +47,4 @@ if [[ -f bugx-life.json.snapshot ]]; then
 fi
 echo
 echo "外部防线文件已锁定为只读；bugx-life.json 保持可写（agent 结算用）。"
-echo "解锁（后续维护）：chmod u+w verify_life.py launch_bugx.py module_coverage.py symbol_index.py project_graph.py audit_campaign.py tools_kb.py prep_validate.py agent_eval.py model_runner.py finding_report.py finding_confirmation.py coverage_intelligence.py behavior_graph.py test_strategy.py finding_lifecycle.py platform_adapter.py codebase_memory_probe.py codebase_memory_bridge.py efficiency_probe.py lesson_ledger.py"
+echo "解锁（后续维护）：chmod u+w verify_life.py launch_bugx.py module_coverage.py symbol_index.py project_graph.py audit_campaign.py tools_kb.py prep_validate.py agent_eval.py model_runner.py finding_report.py finding_confirmation.py coverage_intelligence.py behavior_graph.py audit_test_strategy.py finding_lifecycle.py platform_adapter.py codebase_memory_probe.py codebase_memory_bridge.py efficiency_probe.py lesson_ledger.py"

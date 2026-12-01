@@ -55,6 +55,7 @@ from core.launch_phases.common import (
     POLLING_POLICIES,
     POLLING_DECISION_REQUIRED,
     get_last_child_failure,
+    set_last_child_failure,
     resolve_project_root,
     uses_project_layout,
     child_environment,
@@ -118,6 +119,7 @@ from core.launch_phases.supervisor_bridge import (
 )
 
 from core.governance.token_budget import estimate_tokens
+from core.runtime import interaction_store
 import core.secure_atomic as secure_atomic
 import tempfile
 
@@ -128,17 +130,12 @@ try:
 except ImportError:
     project_profile = None
 
-try:
-    from core.ledger import lesson_ledger
-except ImportError:
-    lesson_ledger = None
-
-
 _STATEFUL_COMMANDS = frozenset({
     "pre", "audit", "post", "polling", "heartbeat", "pause", "resume",
     "abort", "bootstrap-coverage", "fix-review", "revalidate-candidates",
     "control", "workers", "daemon",
 })
+EXISTING_SESSION = 4
 
 @dataclass(frozen=True)
 class RunResult:
@@ -478,7 +475,7 @@ _STARTUP_OPTIONS = (
     ("cloud-sync", "commit-policy", "fix-mode", "host", "lesson-category", "lesson-query",
      "life-kind", "max-round-wall-seconds", "polling", "profile", "report-policy",
      "review-mode", "serial-reason", "session-recovery", "startup-action",
-     "startup-interaction", "strategy-plan", "tooling-choice"),
+     "startup-interaction", "startup-request-id", "strategy-plan", "tooling-choice"),
 )
 
 
@@ -491,6 +488,14 @@ def _manual_action_parser(command: str) -> argparse.ArgumentParser | None:
         modes.add_argument("--final", action="store_true", help="最终结算")
         parser.add_argument("--allow-incomplete", action="store_true")
         parser.add_argument("--allow-serial", action="store_true")
+        parser.add_argument(
+            "--drain", action="store_true",
+            help="两阶段结算：先拉起结算栅栏（peer 停止续领），排干 active_claims 后再收口",
+        )
+        parser.add_argument(
+            "--drain-timeout", type=float, dest="drain_timeout",
+            help="排干等待上限（秒，30-3700）；超时以 rc=3 结构化退出并释放栅栏",
+        )
     elif command in {"status", "control"}:
         if command == "control":
             parser.add_argument("action", nargs="?", default="status",
@@ -527,6 +532,53 @@ def _reject_legacy_share_policy(argv: list[str]) -> int | None:
         )
         return 2
     return None
+
+
+def _emit_startup_status(status: str, reason: str, **details: object) -> None:
+    print("BUGX_STARTUP_STATUS " + json.dumps({
+        "status": status,
+        "reason": reason,
+        **details,
+    }, ensure_ascii=False))
+
+
+def _existing_session_status() -> int | None:
+    """An active project session must be inspected before a new startup."""
+    if not uses_project_layout():
+        return None
+    from core.supervisor.observability import read_persisted_progress
+
+    root = resolve_project_root()
+    try:
+        runtime = runtime_summary(reconcile=False)
+    except (OSError, ValueError, RuntimeError) as exc:
+        _emit_startup_status("RECOVERY_REQUIRED", str(exc), next_action="VIEW_EXISTING_SESSION")
+        return EXISTING_SESSION
+
+    if not runtime.get("active"):
+        return None
+    supervisor = read_persisted_progress(root)
+    matched = (
+        supervisor.get("polling_id"), supervisor.get("lifecycle_id")
+    ) == (runtime.get("polling_id"), runtime.get("lifecycle_id"))
+    recovery = (
+        not matched
+        or runtime.get("stalled")
+        or supervisor["status"] in {"NO_RUN", "UNVERIFIED", "FAILED", "STALLED", "BUDGET_EXHAUSTED"}
+    )
+    _emit_startup_status(
+        "RECOVERY_REQUIRED" if recovery else "ALREADY_ACTIVE",
+        "现有会话的运行状态需要核对" if recovery else "项目已有活动会话",
+        next_action="VIEW_EXISTING_SESSION",
+        polling_id=runtime.get("polling_id"),
+        lifecycle_id=runtime.get("lifecycle_id"),
+        runtime_run_id=runtime.get("run_id"),
+        runtime_state=runtime.get("state"),
+        lifecycle_round=runtime.get("current_round"),
+        heartbeat_age_seconds=runtime.get("heartbeat_age_seconds"),
+        supervisor=supervisor,
+    )
+    return EXISTING_SESSION
 
 
 def main(argv: list[str]) -> int:
@@ -574,10 +626,23 @@ def main(argv: list[str]) -> int:
                 print("[launch_bugx] --json 仅用于 control status。", file=sys.stderr)
                 return 2
         if command == "post" and options.dry_run:
-            if options.allow_incomplete or options.allow_serial:
-                print("[launch_bugx] --dry-run 不接受结算授权选项。", file=sys.stderr)
+            if options.allow_incomplete or options.allow_serial or options.drain or options.drain_timeout:
+                print("[launch_bugx] --dry-run 不接受结算授权或排干选项。", file=sys.stderr)
                 return 2
             return _post_dry_run_cli()
+    if command in {"pre", "audit"}:
+        set_last_child_failure("")
+        try:
+            with interaction_store.startup_answer_scope(
+                options.startup_request_id, resolve_project_root(),
+            ):
+                return _main_impl(values, _options=options)
+        except interaction_store.AnswerRejected as exc:
+            _emit_startup_status("INVALID_REQUEST", str(exc), next_action="REVIEW_STARTUP_REQUEST")
+            return 1
+        except interaction_store.StoreUnavailable as exc:
+            _emit_startup_status("BLOCKED", str(exc), next_action="CHECK_INTERACTION_STORE")
+            return 1
     if command != "post":
         return _main_impl(values, _options=options)
     from core.launch_phases.post_observability import (
@@ -622,6 +687,10 @@ def _main_impl(
         # 帮助契约要求三种写法都只读：`pre help` / `pre -h` 若不在这里截住，
         # 会落进真实 pre 相位并写启动态，违反文档承诺。
         return _print_help()
+    if cmd in {"pre", "audit"}:
+        existing = _existing_session_status()
+        if existing is not None:
+            return existing
     if cmd == "status" and os.environ.get("BUGX_PROJECT_ROOT"):
         # Querying a fresh project must not require the layout that only pre
         # creates.  Keep this path read-only and recheck inside status().
@@ -907,6 +976,8 @@ def _main_impl(
                             final=_options.final,
                             allow_incomplete=_options.allow_incomplete,
                             allow_serial=_options.allow_serial,
+                            drain=_options.drain,
+                            drain_timeout=_options.drain_timeout,
                             _post_attempt_token=_post_attempt_token,
                         )
                         phase_status = "ok" if result == 0 else "failed"
@@ -1120,6 +1191,8 @@ def _main_impl(
         }, ensure_ascii=False))
         return 1
     except Exception as exc:  # pragma: no cover - exercised by integration failures.
+        if cmd in {"pre", "audit"} and isinstance(exc, interaction_store.StoreUnavailable):
+            raise
         cmd_duration = round(max(0.0, time.monotonic() - cmd_started), 3)
         if cmd == "post":
             try:

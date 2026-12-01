@@ -105,9 +105,9 @@ def cached_unit_risk_score(
     key = (str(root.resolve()), file_path, content_hash)
     if key not in cache:
         try:
-            from core.repair import test_strategy
+            from core.repair import audit_test_strategy
 
-            cache[key] = test_strategy.calculate_unit_risk_score(file_path, root)
+            cache[key] = audit_test_strategy.calculate_unit_risk_score(file_path, root)
         except Exception:
             # Risk is prioritization metadata, not coverage evidence. Preserve the
             # existing default-difficulty behavior and don't retry per symbol row.
@@ -826,9 +826,15 @@ def evidence_manifest_errors(
         return [f"覆盖证据 manifest 不存在: {manifest}"]
     try:
         from core.coverage import coverage_evidence
+        from core.supervisor_types.target_fingerprint import workspace_fingerprint
 
+        expected_targets = (
+            {unit: workspace_fingerprint(root) for unit in expected}
+            if final else None
+        )
         report = coverage_evidence.validate_manifest(
             manifest, workspace_root=root, expected_units=expected,
+            expected_targets=expected_targets,
         )
     except (OSError, ValueError) as exc:
         return [f"覆盖证据 manifest 无法验证: {exc}"]
@@ -934,9 +940,9 @@ def discovery_row(number: str, unit: dict, *, reset: bool = True,
             operation_cache = risk_cache if risk_cache is not None else {}
             calc_risk = cached_unit_risk_score(file_path, root, digest, operation_cache)
             if calc_risk is not None:
-                from core.repair import test_strategy
+                from core.repair import audit_test_strategy
 
-                difficulty = test_strategy.risk_score_to_difficulty(calc_risk)
+                difficulty = audit_test_strategy.risk_score_to_difficulty(calc_risk)
                 note += f" risk:{int(calc_risk)}"
         except Exception:
             pass
@@ -1340,9 +1346,9 @@ def business_discovery_rows(root: Path, rows: list[ModuleRow]) -> list[str]:
             
             diff = "3"
             try:
-                from core.repair import test_strategy
-                risk = test_strategy.calculate_unit_risk_score(s_file, root)
-                diff = test_strategy.risk_score_to_difficulty(risk)
+                from core.repair import audit_test_strategy
+                risk = audit_test_strategy.calculate_unit_risk_score(s_file, root)
+                diff = audit_test_strategy.risk_score_to_difficulty(risk)
                 r_note = f" risk:{int(risk)}"
             except Exception:
                 r_note = ""

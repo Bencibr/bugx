@@ -46,6 +46,10 @@ core/supervisor/
 │   ├── finding_commit.py        # Finding 提交前守门员，校验反事实测试用例与漏洞证明
 │   ├── rejection_remedies.py    # 被拒 Finding 的补救与二次验证启发式策略生成器
 │   ├── coverage_sync.py         # 代码覆盖度实时同步引擎，收集并合并 AST 探针命中率
+│   ├── shared_coverage.py       # 多宿主/跨 Lifecycle 实时共享覆盖进度存储
+│   ├── project_file_leases.py   # 项目级跨 Lifecycle RW 文件租约与死进程懒回收（DOC-010 S1）
+│   ├── worktree_manager.py      # 调度器托管的外置 Git Worktree 隔离与清理器（DOC-010 S2）
+│   ├── merge_queue.py           # 单写者串行合并队列、Post-Rebase 复验与热点派生文件守卫（DOC-010 S3/S5）
 │   ├── graph_sync.py            # 代码知识图谱与调用链关系内存缓存同步器
 │   ├── context_sync.py          # 共享会话上下文同步器，分发全局配置与环境指纹
 │   ├── next_round_sync.py       # 轮次迭代递进同步器，重置临时租约并计算下一轮探索种子
@@ -139,6 +143,7 @@ flowchart TD
 | `rejection_remedies.py` | 被拒 Finding 的补救与二次验证启发式策略生成器 | `RejectionRemedyPlanner` |
 | `round_governor.py` | 攻防多轮迭代控制机，基于收益衰减曲线与探索增量动态决策轮数 | `RoundGovernor` |
 | `serial_authorization.py` | 串行关键区（如写文件、跑测试）许可授权管理器，防止竞态冲突 | `SerialAuthorizer` |
+| `shared_coverage.py` | 多宿主/跨 Lifecycle 实时共享覆盖进度存储，防覆盖割裂与重复派发 | `record_shared_coverage`, `load_valid_shared_coverage` |
 | `SPEC.md` | Supervisor 核心机制详细技术设计规范 | 状态机模型与租约数学模型 |
 | `start_sync.py` | Worker 启动同步器，建立子进程环境与通信管道连接 | `StartSynchronizer` |
 | `state_store.py` | 会话状态持久化存储库底层实现，提供带锁读写与原子更新 | `StateStore` |
@@ -152,6 +157,11 @@ flowchart TD
 | `worker_lifecycle.py` | 单个 Worker 实例状态追踪与异常捕获容器 | `WorkerLifecycleTracker` |
 | `worker_runtime.py` | Worker 运行时环境管控与执行环境隔离保障 | `WorkerRuntime` |
 | `worker_sync.py` | Worker 总体运行拓扑同步器，维护全局活跃 Worker 池视图 | `WorkerSynchronizer` |
+| `host_registry.py` | 多宿主并发注册表（`hosts.json`）与活跃域/模块状态维护 | `HostRegistry` |
+| `multi_host_scheduler.py` | 多宿主微批拉取、域粘性组团与 Peer Barrier 调度器 | `pull_units_for_host` |
+| `project_file_leases.py` | 项目级跨 Lifecycle RW 文件租约表（`active-file-leases.json`），支持死 PID 懒回收与围栏释放 | `acquire_project_file_leases`, `release_project_file_leases` |
+| `worktree_manager.py` | 调度器统一托管的外置 Git Worktree 物理隔离管理器与孤儿补丁归档清理器 | `create_write_worktree`, `archive_and_remove_worktree` |
+| `merge_queue.py` | 单写者串行合并队列（`merge.lock`）、Post-Rebase 语义验证门禁与热点派生文件守卫 | `enqueue_merge_request`, `process_merge_queue`, `land_integration_branch` |
 
 ---
 

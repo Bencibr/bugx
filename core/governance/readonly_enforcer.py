@@ -54,11 +54,23 @@ def snapshot_source_state(root: Path) -> dict[str, object] | None:
     return {"head": head.strip(), "dirty": dirty}
 
 
-def verify_untouched(root: Path, baseline: dict[str, object] | None) -> str | None:
+def verify_untouched(
+    root: Path,
+    baseline: dict[str, object] | None,
+    scoped_paths: set[str] | None = None,
+) -> str | None:
     """复检：返回**违规描述**（``None`` = 未越权）。
 
     判定只针对「新增/变化的已改动文件」：基线里本来就 dirty 的文件（并行会话、
     启动前脏工作树）不算这次 claim 的越权，避免把别人的改动栽给只读 worker。
+
+    ``scoped_paths``（DOC-20261130-A）：claim 单元可解析出的文件路径集合。
+    共享工作树下多宿主/多 Agent 并发写是引擎明确支持的形态——scope 外的新增
+    脏文件无法归因给本 worker（git 不记录工作树改动者），把它们算作越权会
+    误杀无辜的只读 worker（实测：外部会话改 ``supervisor_handlers.py`` 导致
+    ``issue_uploader`` 只读 claim 两次被拒）。因此 scope 内的新增改动才算
+    违规（真正的只读纪律破坏，fail-closed 保留）；scope 外不归因。
+    ``None``（单元 ID 解析不出路径）保持全量检查，不弱化既有保证。
     """
 
     if not baseline:
@@ -69,10 +81,49 @@ def verify_untouched(root: Path, baseline: dict[str, object] | None) -> str | No
     before = set(baseline.get("dirty") or ())
     after = set(current.get("dirty") or ())
     fresh = sorted(after - before)
+    if scoped_paths:
+        fresh = [entry for entry in fresh if _matches_scope(entry, scoped_paths)]
     if not fresh:
         return None
     preview = ", ".join(fresh[:5])
     return f"声明只读却新增改动: {preview}（共 {len(fresh)} 个文件）"
+
+
+def unit_scope_paths(unit_ids: object) -> set[str] | None:
+    """从 claim 的 ``unit_ids`` 提取可归因的仓库相对路径集合。
+
+    单元 ID 解析委托 ``supervisor_types.target_fingerprint.unit_scope_path``
+    （``内部:3:src/a.py::f`` 同一口径，与 scoped 前滚共用单一实现）。
+    返回 ``None`` = 一个路径都解析不出（调用方应保持全量检查，
+    fail-closed 不弱化）。
+    """
+    from core.supervisor_types.target_fingerprint import unit_scope_path
+
+    paths: set[str] = set()
+    for raw in unit_ids or ():
+        candidate = unit_scope_path(raw)
+        if candidate:
+            paths.add(candidate)
+    return paths or None
+
+
+def _matches_scope(changed: str, scopes: set[str]) -> bool:
+    normalized = changed.replace("\\", "/").lstrip("./")
+    # porcelain v1 重命名行形如 "R  old -> new"，两侧都在归因范围内
+    if " -> " in normalized:
+        left, _, right = normalized.partition(" -> ")
+        return (
+            _matches_scope(left.strip(), scopes)
+            or _matches_scope(right.strip(), scopes)
+        )
+    for scope in scopes:
+        if (
+            normalized == scope
+            or normalized.startswith(scope + "/")
+            or scope.startswith(normalized + "/")
+        ):
+            return True
+    return False
 
 
 def prepare_readonly_view(root: Path, target: Path) -> Path | None:

@@ -33,6 +33,8 @@ _PROBE_TIMEOUT_SECONDS = 8.0
 _MAX_SOURCE_CHARS = 6000
 _MAX_OUTPUT_CHARS = 900
 _MAX_PROBES_PER_UNIT = 8
+_BEHAVIORAL_EVIDENCE = "behavioral"
+_INTROSPECTION_EVIDENCE = "introspection"
 
 _VERDICT_STATUSES = ("clean", "bug", "insufficient_data")
 
@@ -143,6 +145,7 @@ def _battery_probes(file_path: str, symbol: str, root: Path) -> list[dict[str, s
         })
         probes.append({
             "desc": f"inspect {symbol}",
+            "evidence_kind": _INTROSPECTION_EVIDENCE,
             "code": (
                 f"import importlib,functools,inspect\n"
                 f"m=importlib.import_module({mod!r})\n"
@@ -171,6 +174,7 @@ def _battery_probes(file_path: str, symbol: str, root: Path) -> list[dict[str, s
         })
         probes.append({
             "desc": "module members",
+            "evidence_kind": _INTROSPECTION_EVIDENCE,
             "code": f"import importlib,inspect; m=importlib.import_module({mod!r});"
                     f" print(sorted(n for n,v in vars(m).items() if not n.startswith('_'))[:40])",
         })
@@ -644,6 +648,7 @@ def run_battery(
     # 用线程池并行执行、按 probe 顺序回填，行为与串行逐字节一致。
     def _execute(index_probe: tuple[int, dict[str, str]]) -> tuple[int, dict[str, Any]]:
         index, probe = index_probe
+        evidence_kind = probe.get("evidence_kind", _BEHAVIORAL_EVIDENCE)
         argv = [sys.executable, "-c", probe["code"]]
         started = time.time()
         try:
@@ -660,6 +665,7 @@ def run_battery(
             "argv": argv,
             "command": " ".join(argv[:2]) + f" -c <probe:{probe['desc']}>",
             "desc": probe["desc"],
+            "evidence_kind": evidence_kind,
             "exit_code": exit_code,
             "stdout": out[:2000],
             "stderr": err[-2000:],
@@ -674,7 +680,10 @@ def run_battery(
             "timestamp": time.time(),
             "target_fingerprint": target_fingerprint,
         }
-        name = f"probe-{hashlib.sha256(probe['desc'].encode()).hexdigest()[:32]}.json"
+        # 工件名必须绑定 unit_id：同文件不同单元会执行 desc 完全相同的探针，
+        # 仅哈希 desc 会让后者覆盖前者，先前证据的 artifact_sha256 随即失效，
+        # checkpoint 的 receipt 哈希校验必然拒绝（正式崩溃已复现）。
+        name = f"probe-{hashlib.sha256((unit_id + chr(0) + probe['desc']).encode()).hexdigest()[:32]}.json"
         path = artifact_root / name
         path.write_text(json.dumps(record, ensure_ascii=False, indent=1), encoding="utf-8")
         os.chmod(path, 0o600)
@@ -682,6 +691,7 @@ def run_battery(
         sha = hashlib.sha256(path.read_bytes()).hexdigest()
         return index, {
             "_unit_id": unit_id,
+            "evidence_kind": evidence_kind,
             "command": record["command"],
             "exit_code": exit_code,
             "artifact_path": rel,
@@ -1068,6 +1078,7 @@ def execute_reproduction(
     record = {
         "schema_version": 1, "argv": [sys.executable, argv[1]] if len(argv) > 1 else [sys.executable],
         "command": command, "exit_code": exit_code,
+        "evidence_kind": _BEHAVIORAL_EVIDENCE,
         "stdout": out[:2000], "stderr": err[-2000:],
         "duration_ms": round((time.time() - started) * 1000, 2),
         "execution_id": execution_id, "lease_id": lease_id,
@@ -1084,6 +1095,7 @@ def execute_reproduction(
     status = "passed" if exit_code == 0 else "failed"
     return {
         "command": command, "exit_code": exit_code,
+        "evidence_kind": _BEHAVIORAL_EVIDENCE,
         "artifact_path": rel, "artifact_sha256": sha,
         "target_fingerprint": target_fingerprint,
         "timestamp": record["timestamp"], "worker_id": worker_id,
@@ -1128,6 +1140,24 @@ def parse_verdict(text: str, unit_id: str) -> dict[str, Any]:
     return data
 
 
+def _is_coverage_evidence(
+    evidence: Mapping[str, Any],
+    *,
+    reproduction: bool = False,
+    has_findings: bool = False,
+) -> bool:
+    if evidence.get("evidence_kind") != _BEHAVIORAL_EVIDENCE:
+        return False
+    if evidence.get("status") == "passed" and evidence.get("exit_code") == 0:
+        return True
+    return (
+        reproduction
+        and has_findings
+        and evidence.get("status") == "failed"
+        and evidence.get("exit_code") != 0
+    )
+
+
 def checkpoint_payload_from_verdict(
     claim: Mapping[str, Any],
     verdict: Mapping[str, Any],
@@ -1136,12 +1166,12 @@ def checkpoint_payload_from_verdict(
 ) -> dict[str, Any] | None:
     """把裁决映射成 supervisor checkpoint payload（机器构造，无手搓）。
 
-    - clean 且电池/复现证据可绑定 → 全单元 covered（结构化证据落账）
+    - clean 且单元有显式 behavioral 电池/复现证据 → 全单元 covered
     - insufficient_data → 全单元 unverified（judge 明确拒判：不得以电池
       探针通过冒充已覆盖；artifact_only 例外记 not_applicable）
     - bug → 单元 covered，findings 附带，且每条 finding 的复现收据
       （宿主实跑）优先作为该单元 evidence；无复现收据时回退电池 evidence，
-      finding 标记 reproducible=false。
+      finding 标记 reproducible=false。introspection 证据永不晋升 covered。
     """
     unit_ids = list(claim.get("unit_ids") or [])
     if not unit_ids:
@@ -1184,16 +1214,26 @@ def checkpoint_payload_from_verdict(
         own = [
             e for e in battery_evidence
             if e.get("_unit_id") == unit
-            and e.get("status") == "passed" and e.get("exit_code") == 0
+            and _is_coverage_evidence(e)
         ]
         chosen = None
-        if unit == primary_unit and reproduction_evidence is not None:
+        if (
+            unit == primary_unit
+            and reproduction_evidence is not None
+            and _is_coverage_evidence(
+                reproduction_evidence,
+                reproduction=True,
+                has_findings=bool(findings),
+            )
+        ):
             chosen = reproduction_evidence
         elif own:
             chosen = own[0]
         elif len(unit_ids) == 1:
-            chosen = reproduction_evidence or next(
-                (e for e in battery_evidence if e.get("status") == "passed"), None)
+            chosen = next(
+                (e for e in battery_evidence if _is_coverage_evidence(e)),
+                None,
+            )
         if chosen is None:
             continue
         entry = {k: v for k, v in chosen.items() if not k.startswith("_")}

@@ -35,6 +35,7 @@ for _p in (str(_REPO_ROOT), str(_CORE_DIR)):
         sys.path.insert(0, _p)
 
 from core.supervisor import audit_supervisor
+from core.supervisor.checkpoint_pipeline import execution_receipt_sha256
 import core.secure_atomic as secure_atomic
 
 
@@ -83,6 +84,8 @@ def finalize(
         raise ValueError("command 不能为空")
     if status == "covered" and exit_code != 0:
         raise ValueError("covered 要求 exit_code=0")
+    if status == "covered" and artifacts is None and not (isinstance(artifact, str) and artifact.strip()):
+        raise ValueError("covered 状态必须提供真实测试/验证工件 artifact，禁止用空工件自动生成 recovery JSON")
 
     supervisor = audit_supervisor.Supervisor(root, state_path=state_path)
     state = supervisor.status()
@@ -132,6 +135,24 @@ def finalize(
             )
         artifact_rel = artifact_path.relative_to(root.resolve()).as_posix()
         artifact_sha256 = _sha256(artifact_path)
+        receipt = {
+            "schema_version": 1,
+            "execution_id": claim.execution_id,
+            "worker_id": worker_id,
+            "lease_id": claim.lease_id,
+            "command": command,
+            "exit_code": evidence_exit,
+            "artifact_path": artifact_rel,
+            "artifact_sha256": artifact_sha256,
+            "status": evidence_status,
+        }
+        if status == "covered":
+            receipt_digest = execution_receipt_sha256(receipt)
+            if claim.observed_execution_receipts.get(receipt_digest) != state.target_fingerprint:
+                raise ValueError(
+                    "covered 只能引用 Supervisor 已观测并登记的 execution receipt；"
+                    "请先使用 bugx_supervisor_run_sandboxed_probe，且 command/artifact 完全一致"
+                )
         evidence_entry: dict[str, object] = {
             "command": command,
             "exit_code": evidence_exit,
@@ -144,17 +165,7 @@ def finalize(
             "round_no": claim.round_no,
             "lease_id": claim.lease_id,
             "status": evidence_status,
-            "execution_receipt": {
-                "schema_version": 1,
-                "execution_id": claim.execution_id,
-                "worker_id": worker_id,
-                "lease_id": claim.lease_id,
-                "command": command,
-                "exit_code": evidence_exit,
-                "artifact_path": artifact_rel,
-                "artifact_sha256": artifact_sha256,
-                "status": evidence_status,
-            },
+            "execution_receipt": receipt,
         }
         if tokens > 0:
             evidence_entry["tokens_consumed"] = int(tokens)

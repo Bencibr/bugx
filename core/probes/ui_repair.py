@@ -187,13 +187,8 @@ def repair_tokens(
         return receipt, None
 
     lock = target.with_name(f".{target.name}.bugx-ui.lock")
-    try:
-        lock_fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        receipt.update(status="BLOCKED", reason="another CSS repair owns the stylesheet lock")
-        atomic_write_json(receipt_path, receipt)
-        return receipt, None
-    os.close(lock_fd)
+    from core.secure_atomic import AtomicWriteError, LockUnavailable, file_lock
+
     backup = directory / "repair-before.css"
     written = False
     verified = None
@@ -203,48 +198,55 @@ def repair_tokens(
         raise InterruptedError("repair interrupted")
 
     try:
-        if _target(root, css).read_bytes() != before:
-            raise UIContractError("stylesheet changed after the repair preview")
-        mode = stat.S_IMODE(target.stat().st_mode)
-        atomic_write_bytes(backup, before, mode=0o600)
-        receipt.update(status="APPLYING", backup=str(backup))
-        atomic_write_json(receipt_path, receipt)
-        old_handler = signal.signal(signal.SIGTERM, interrupt)
-        written = True
-        atomic_write_bytes(target, after, mode=mode)
-        rerun = directory / "after"
-        rerun.mkdir(mode=0o700)
-        verified = verify(rerun)
-        write_ui_evidence(rerun, verified)
-        receipt["verification"] = str(rerun / "manifest.json")
-        reasons = _regressions(baseline, verified, names, directory)
-        if reasons:
-            raise UIContractError("; ".join(reasons))
-        if _target(root, css).read_bytes() != after:
-            raise UIContractError("stylesheet changed during verification")
-        receipt["status"] = "VERIFIED_APPLIED"
-    except BaseException as exc:
-        receipt["reason"] = str(exc) or type(exc).__name__
-        receipt["status"] = "BLOCKED"
-        if written:
+        with file_lock(lock, shared=False, mode="try"):
             try:
-                current = _target(root, css).read_bytes()
-                if current == after:
-                    atomic_write_bytes(target, before, mode=mode)
-                elif current != before:
-                    raise UIContractError("stylesheet contains other edits")
                 if _target(root, css).read_bytes() != before:
-                    raise UIContractError("rollback byte verification failed")
-                receipt["status"] = "ROLLED_BACK"
-            except (OSError, UIContractError) as rollback:
-                receipt.update(status="RECOVERY_REQUIRED", rollback_error=str(rollback))
-        verified = None
-        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
-            atomic_write_json(receipt_path, receipt)
-            raise
-    finally:
-        if old_handler is not None:
-            signal.signal(signal.SIGTERM, old_handler)
-        lock.unlink(missing_ok=True)
+                    raise UIContractError("stylesheet changed after the repair preview")
+                mode = stat.S_IMODE(target.stat().st_mode)
+                atomic_write_bytes(backup, before, mode=0o600)
+                receipt.update(status="APPLYING", backup=str(backup))
+                atomic_write_json(receipt_path, receipt)
+                old_handler = signal.signal(signal.SIGTERM, interrupt)
+                written = True
+                atomic_write_bytes(target, after, mode=mode)
+                rerun = directory / "after"
+                rerun.mkdir(mode=0o700)
+                verified = verify(rerun)
+                write_ui_evidence(rerun, verified)
+                receipt["verification"] = str(rerun / "manifest.json")
+                reasons = _regressions(baseline, verified, names, directory)
+                if reasons:
+                    raise UIContractError("; ".join(reasons))
+                if _target(root, css).read_bytes() != after:
+                    raise UIContractError("stylesheet changed during verification")
+                receipt["status"] = "VERIFIED_APPLIED"
+            except BaseException as exc:
+                receipt["reason"] = str(exc) or type(exc).__name__
+                receipt["status"] = "BLOCKED"
+                if written:
+                    try:
+                        current = _target(root, css).read_bytes()
+                        if current == after:
+                            atomic_write_bytes(target, before, mode=mode)
+                        elif current != before:
+                            raise UIContractError("stylesheet contains other edits")
+                        if _target(root, css).read_bytes() != before:
+                            raise UIContractError("rollback byte verification failed")
+                        receipt["status"] = "ROLLED_BACK"
+                    except (OSError, UIContractError) as rollback:
+                        receipt.update(status="RECOVERY_REQUIRED", rollback_error=str(rollback))
+                verified = None
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    atomic_write_json(receipt_path, receipt)
+                    raise
+            finally:
+                if old_handler is not None:
+                    signal.signal(signal.SIGTERM, old_handler)
+    except LockUnavailable:
+        receipt.update(status="BLOCKED", reason="another CSS repair owns the stylesheet lock")
+        atomic_write_json(receipt_path, receipt)
+        return receipt, None
+    except (AtomicWriteError, OSError) as exc:
+        raise UIContractError(f"无法安全获取样式表锁: {lock}: {exc}") from exc
     atomic_write_json(receipt_path, receipt)
     return receipt, verified

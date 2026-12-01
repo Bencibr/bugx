@@ -418,5 +418,5 @@ bugx update --check --root /path/to/project
 
 | 变量 | 引擎写入时机 | 注意 |
 |---|---|---|
-| `BUGX_TEST_TARGET_DIR` | `core/repair/test_generator.py` | 仅测试框架注入；手动设置可能破坏校验边界 |
+| `BUGX_TEST_TARGET_DIR` | `core/repair/suite_generator.py` | 仅测试框架注入；手动设置可能破坏校验边界 |
 

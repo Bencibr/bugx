@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://bugx.local/schemas/skill-pack.schema.json",
   "title": "BugX Skill Pack Manifest",
+  "description": "Skill pack manifest 的唯一契约权威 (S1)。core/skills/skill_pack.py 直接解释本文件：运行时不另写一份字段规则，schema 声明的字段集合与关键字集合即运行时强制集合；出现本引擎未实现的关键字时校验器 fail-closed，禁止 schema 静默放宽。file_hashes 对 builtin 层可选，但 project/global 签名 overlay 必须由运行时强制提供（运行时单调收紧，绝不放宽 schema）。",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -18,19 +19,27 @@
       "const": 1
     },
     "skill_id": {
+      "description": "同时作为磁盘目录名与状态键；必须是可安全落盘的单一路径分量。",
       "type": "string",
-      "pattern": "^[a-z0-9-]+$"
+      "pattern": "^[a-z0-9-]+$",
+      "minLength": 1,
+      "maxLength": 64
     },
     "version": {
       "type": "string",
-      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "maxLength": 32
     },
     "skill_version": {
       "type": "string",
-      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "maxLength": 32
     },
     "issued_at": {
-      "type": "string"
+      "description": "overlay 层必填且必须是 ISO-8601 UTC，由运行时 _validate_issued_at 强校验。",
+      "type": "string",
+      "minLength": 10,
+      "maxLength": 64
     },
     "profile": {
       "enum": [
@@ -40,13 +49,34 @@
     },
     "entitlements": {
       "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
       "items": {
-        "type": "string"
+        "type": "string",
+        "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$",
+        "maxLength": 128
       }
     },
     "required_capabilities": {
       "type": "object",
+      "maxProperties": 32,
       "additionalProperties": true
+    },
+    "file_hashes": {
+      "description": "包内相对路径 -> 小写 SHA-256。签名 overlay 强制要求，且必须逐文件覆盖包内除 manifest.json/manifest.sig 之外的全部普通文件。",
+      "type": "object",
+      "minProperties": 1,
+      "maxProperties": 512,
+      "propertyNames": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 512,
+        "pattern": "^(?!.*(?:^|/)\\.\\.?(?:/|$))(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._+-]*[A-Za-z0-9])(?:/(?:[A-Za-z0-9]|[A-Za-z0-9][A-Za-z0-9._+-]*[A-Za-z0-9]))*$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[0-9a-f]{64}$"
+      }
     },
     "scope": {
       "enum": [
@@ -57,6 +87,7 @@
     },
     "applies_if": {
       "type": "object",
+      "additionalProperties": false,
       "required": [
         "forms",
         "surfaces"
@@ -64,28 +95,42 @@
       "properties": {
         "forms": {
           "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
           "items": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "maxLength": 64
           }
         },
         "surfaces": {
           "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
           "items": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "maxLength": 64
           }
         },
         "frameworks": {
           "type": "array",
+          "maxItems": 64,
+          "uniqueItems": true,
           "items": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "maxLength": 64
           }
         }
       }
     },
     "stage_pipeline": {
       "type": "array",
+      "maxItems": 64,
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": [
           "stage_id",
           "barrier",
@@ -93,7 +138,9 @@
         ],
         "properties": {
           "stage_id": {
-            "type": "string"
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+            "maxLength": 64
           },
           "barrier": {
             "type": "boolean"
@@ -119,14 +166,20 @@
           },
           "consumes": {
             "type": "array",
+            "maxItems": 64,
             "items": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+              "maxLength": 64
             }
           },
           "produces": {
             "type": "array",
+            "maxItems": 64,
             "items": {
-              "type": "string"
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+              "maxLength": 64
             }
           }
         }
@@ -134,21 +187,31 @@
     },
     "optional_modules": {
       "type": "array",
+      "maxItems": 64,
+      "uniqueItems": true,
       "items": {
-        "type": "string"
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9._-]*$",
+        "maxLength": 64
       }
     },
     "experience_queries": {
       "type": "object",
+      "maxProperties": 128,
       "additionalProperties": {
         "type": "array",
+        "maxItems": 64,
+        "uniqueItems": true,
         "items": {
-          "type": "string"
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "maxLength": 64
         }
       }
     },
     "budgets": {
       "type": "object",
+      "additionalProperties": false,
       "required": [
         "max_l1_checklist_tokens",
         "max_stage_tokens",
@@ -185,16 +248,34 @@
       "properties": {
         "mcp": {
           "type": "array",
+          "maxItems": 64,
           "items": {
             "oneOf": [
-              {"type": "string", "minLength": 1},
+              {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                "minLength": 1,
+                "maxLength": 64
+              },
               {
                 "type": "object",
                 "additionalProperties": false,
-                "required": ["name"],
+                "required": [
+                  "name"
+                ],
                 "properties": {
-                  "name": {"type": "string", "minLength": 1},
-                  "tier": {"enum": ["optional", "hard_for_mcp_auto"]}
+                  "name": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "tier": {
+                    "enum": [
+                      "optional",
+                      "hard_for_mcp_auto"
+                    ]
+                  }
                 }
               }
             ]
@@ -202,24 +283,50 @@
         },
         "tools": {
           "type": "array",
+          "maxItems": 64,
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "stage_ids"],
+            "required": [
+              "name",
+              "stage_ids"
+            ],
             "properties": {
-              "name": {"type": "string", "minLength": 1},
-              "tier": {"enum": ["required", "optional"]},
+              "name": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "tier": {
+                "enum": [
+                  "required",
+                  "optional"
+                ]
+              },
               "stage_ids": {
                 "type": "array",
                 "minItems": 1,
+                "maxItems": 64,
                 "uniqueItems": true,
-                "items": {"type": "string", "minLength": 1}
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                  "minLength": 1,
+                  "maxLength": 64
+                }
               },
               "targets": {
                 "type": "array",
                 "minItems": 1,
+                "maxItems": 64,
                 "uniqueItems": true,
-                "items": {"type": "string", "minLength": 1}
+                "items": {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+                  "minLength": 1,
+                  "maxLength": 64
+                }
               }
             }
           }

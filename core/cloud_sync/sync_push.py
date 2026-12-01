@@ -404,6 +404,15 @@ def push_layer(client, ns, root: Path, layer: str, project_id: str,
     ledger = layer_ledger(ns, root, layer)
     store = ns["SyncStore"](resolve_store_path(ns, root, layer))
     try:
+        # D3：未完成的全量基线替换期间该 scope 的上传一律 fail-closed。
+        # 基线尚未落地就 push 会用即将被替换的本地事实与旧 base_version 写入，
+        # 与 journal 的恢复真相冲突；下一次 pull 先收敛 intent，再正常上传。
+        if store.has_active_resync(account_id, layer, project_id):
+            return {
+                "ok": False, "code": "SYNC_RECOVERY_REQUIRED",
+                "error": (f"{layer} push rejected: [SYNC_RECOVERY_REQUIRED] "
+                          "active resync intent must be recovered by pull"),
+            }
         store.recover_stale_inflight()
         prev = store.get_scope_state(account_id, layer, project_id) or {}
         prepared = _private_v2_records(

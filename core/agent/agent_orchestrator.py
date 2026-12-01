@@ -29,16 +29,6 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Mapping, Sequence
 
 try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows uses msvcrt.
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX uses fcntl.
-    msvcrt = None  # type: ignore[assignment]
-
-try:
     import core.bugx_paths as bugx_paths
 except ImportError:
     from core import bugx_paths
@@ -455,31 +445,15 @@ class AgentOrchestrator:
         with _LOCKS_GUARD:
             thread_lock = _LOCKS.setdefault(self.lock_path, threading.RLock())
         with thread_lock:
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            from core.secure_atomic import file_lock
+
             try:
-                descriptor = os.open(self.lock_path, flags, 0o600)
+                # 临界区只有一次 state 读 + 一次原子写；10s 上界对齐
+                # audit_supervisor._file_lock，且严禁无限阻塞。
+                with file_lock(self.lock_path, shared=False, mode="wait", timeout=10.0):
+                    yield
             except OSError as exc:
-                raise GraphError(f"无法安全打开 graph lock: {exc}") from exc
-            try:
-                if fcntl is not None:
-                    fcntl.flock(descriptor, fcntl.LOCK_EX)
-                elif msvcrt is not None:
-                    if os.fstat(descriptor).st_size == 0:
-                        os.write(descriptor, b"0")
-                    os.lseek(descriptor, 0, os.SEEK_SET)
-                    msvcrt.locking(descriptor, msvcrt.LK_LOCK, 1)
-                else:  # pragma: no cover - unsupported platform.
-                    raise GraphError("当前平台不支持 graph 跨进程锁")
-                yield
-            finally:
-                try:
-                    if fcntl is not None:
-                        fcntl.flock(descriptor, fcntl.LOCK_UN)
-                    elif msvcrt is not None:
-                        os.lseek(descriptor, 0, os.SEEK_SET)
-                        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-                finally:
-                    os.close(descriptor)
+                raise GraphError(f"无法安全获取 graph lock: {exc}") from exc
 
     def _load_unlocked(self) -> dict[str, Any]:
         if self.state_path.is_symlink() or not self.state_path.is_file():

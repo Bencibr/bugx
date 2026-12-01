@@ -38,6 +38,27 @@ try:
 except ImportError:
     _ll = None
 from core.retrieval import knowledge_sources
+from core.governance import untrusted_envelope
+
+
+def _inert_ledger_text(value: object) -> str:
+    """DOC-009/#23：错题/事故卡片是运行态账本回显，装配成 deep-card（会进 prompt /
+    被 MCP 检索出口回显给宿主与 Worker）之前，在生产咽喉点就地中性化其自由文本。
+
+    只降级命令 / 裸文件清单 / 版本 / 指令形态，良性诊断零改写；``neutralize_string``
+    幂等且不加 banner，故与下游 ``knowledge_handlers`` / ``retrieval_handlers`` 的
+    ``wrap_untrusted`` 复框定不叠加变形（防双轨）。这是卡片正文进入宿主上下文前唯一
+    由本模块掌控的出口，确保任何消费者拿到的都是不可复制执行的中性历史数据。
+    """
+    if value is None or value == "":
+        return ""
+    return untrusted_envelope.neutralize_string(str(value))
+
+
+def _inert_ledger_list(values: object) -> list[str]:
+    if not isinstance(values, (list, tuple)):
+        return []
+    return [_inert_ledger_text(v) for v in values]
 
 try:
     from core.governance.token_budget import estimate_tokens
@@ -122,11 +143,11 @@ def _incident_card(item: dict, source: str) -> tuple[dict, bytes]:
         "kind": "incident",
         "incident_id": incident_key,
         "signature": item.get("signature") or item.get("error_signature"),
-        "summary": item.get("summary") or item.get("root_cause") or item.get("title"),
-        "repro_oracle": repro_oracle,
-        "before_snippet": before,
-        "after_snippet": after,
-        "decision": decision,
+        "summary": _inert_ledger_text(item.get("summary") or item.get("root_cause") or item.get("title")),
+        "repro_oracle": _inert_ledger_text(repro_oracle),
+        "before_snippet": _inert_ledger_text(before),
+        "after_snippet": _inert_ledger_text(after),
+        "decision": _inert_ledger_text(decision),
         "diff_ref": item.get("diff_ref") or details.get("diff_ref"),
         "commit_ref": item.get("commit_ref") or details.get("commit_ref"),
         "duration_seconds": item.get("duration_seconds") or item.get("duration"),
@@ -237,14 +258,14 @@ def lesson_context(query: str = "", category: str | None = None,
         card = {
             "pattern_id": lesson_key,
             "category": str(category_value),
-            "title": str(item.get("title") or item.get("name") or lesson_key),
-            "checks": [str(value) for value in probes[:4]],
-            "negative_controls": [str(value) for value in (
+            "title": _inert_ledger_text(item.get("title") or item.get("name") or lesson_key),
+            "checks": _inert_ledger_list(probes[:4]),
+            "negative_controls": _inert_ledger_list(
                 item.get("negative_controls") or item.get("counter_checks") or []
-            )][:3],
-            "evidence": [str(value) for value in (
+            )[:3],
+            "evidence": _inert_ledger_list(
                 item.get("evidence_requirements") or item.get("evidence") or []
-            )][:3],
+            )[:3],
             "match_score": item.get("match_score", 0),
             "knowledge_source": item.get("knowledge_source", "project"),
         }

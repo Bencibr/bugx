@@ -320,7 +320,6 @@ def run_recon_scout(
 
     try:
         tmp_prompt = root / ".bugx" / "run" / "recon_scout_prompt.txt"
-        tmp_prompt.parent.mkdir(parents=True, exist_ok=True)
 
         context_data = {
             "project_profile": {
@@ -434,7 +433,13 @@ def run_recon_scout(
             f"=== Critical Sink Code Snippets ===\n{snippets}\n"
             "</untrusted_code_context>\n"
         )
-        tmp_prompt.write_text(content, encoding="utf-8")
+        # D13：提示词正文含被测仓库的不可信代码片段，落盘必须走权威原子写：
+        # 固定路径 + ``write_text`` 会被预先植入的同名符号链接把内容写进任意
+        # 可写文件（例如 ``~/.zshrc``）。原子写拒绝符号链接父级与目标，并在
+        # 钉住的父 dirfd 内以 ``0600`` 发布，父目录强制 ``0700``（与 umask 无关）。
+        secure_atomic.atomic_write_text(
+            tmp_prompt, content, mode=0o600, parent_mode=0o700,
+        )
         cmd = host_registry.build_recon_scout_command(active_host, root, tmp_prompt)
         if not cmd:
             # 宿主未声明一次性侦察通道：显式降级，不发一条注定失败的假命令。
@@ -486,13 +491,16 @@ def run_recon_scout(
                 review = parsed
             if review and isinstance(review, dict):
                 rev_file = root / ".bugx" / "state" / "l1-semantic-review.json"
-                rev_file.parent.mkdir(parents=True, exist_ok=True)
                 review_payload = {
                     "mode": "ai_semantic_review",
                     "host": active_host,
                     **review,
                 }
-                rev_file.write_text(json.dumps(review_payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                # 同一目标仓库不可信路径：禁止 mkdir + write_text 的先建后改与
+                # 符号链接跟随，统一走 secure_atomic 权威原子写。
+                secure_atomic.atomic_write_json(
+                    rev_file, review_payload, mode=0o600, parent_mode=0o700,
+                )
                 print(f"  [ReconScout] ✓ AI 语义复核报告已写入 {rev_file.name} (mode=ai_semantic_review, host={active_host})")
             raw_hypotheses = parsed.get("hypotheses") or []
         elif isinstance(parsed, list):
@@ -797,14 +805,15 @@ def seed_attack_graph(supervisor_state: dict, runtime: dict) -> dict | None:
 
                 rev_file = root / ".bugx" / "state" / "l1-semantic-review.json"
                 if not rev_file.exists():
-                    rev_file.parent.mkdir(parents=True, exist_ok=True)
                     default_review = {
                         "mode": "offline_static_baseline",
                         "summary": "AI 宿主处于离线或降级模式，已采用静态规则对项目信息、测试单元与汇点完成基线核验",
                         "sinks_evaluated": len(sink_payloads),
                         "hypotheses_seeded": len(init_hypotheses),
                     }
-                    rev_file.write_text(json.dumps(default_review, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                    secure_atomic.atomic_write_json(
+                        rev_file, default_review, mode=0o600, parent_mode=0o700,
+                    )
         except Exception:
             pass
 

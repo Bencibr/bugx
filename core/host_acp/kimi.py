@@ -43,7 +43,7 @@ def _resolve_kimi_executable() -> str | None:
     names = ("kimi.exe", "kimi.cmd", "kimi.bat", "kimi") if os.name == "nt" else ("kimi",)
     for name in names:
         fallback = bin_dir / name
-        if fallback.is_file():
+        if fallback.is_file() and os.access(fallback, os.X_OK):
             return str(fallback)
     return None
 

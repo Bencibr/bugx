@@ -2,7 +2,7 @@
 name: bugx
 # Frontmatter is host/Agent routing metadata. Human-facing usage guidance belongs in README.md and docs/.
 description: Use BugX when asked to perform autonomous code review, deep bug hunting, black-box testing, or automated functional and performance verification. Do NOT use BugX for normal conversation, everyday coding, minor cosmetic fixes, or documentation tasks. Normal development should proceed without activating BugX lifecycle.
-version: 0.1.7
+version: 0.1.8
 mode: all
 temperature: 0.1
 permission:
@@ -24,7 +24,7 @@ permission:
     "**/finding_confirmation.py": deny
     "**/coverage_intelligence.py": deny
     "**/behavior_graph.py": deny
-    "**/test_strategy.py": deny
+    "**/audit_test_strategy.py": deny
     "**/model_runner.py": deny
     "**/project_graph.py": deny
     "**/audit_campaign.py": deny
@@ -189,8 +189,8 @@ permission:
    “`bugx install --root <项目根> --agent <宿主> --non-interactive`
    写入配置 → 重启宿主 → 新会话重新启动 BugX”执行。自动模式不提供本轮手动回退，
    `MCP_SESSION_STALE` 或安装未完成时立即停止。ACP/headless 中不得从 shell 再启动
-   `bugx mcp serve` 或主动 stdio 探针；当前 host MCP 已持有唯一 controller lease，重复
-   启动只会触发 `session_occupied`。主 Agent 通过宿主原生 Task/subagent 派发
+   `bugx mcp serve` 或主动 stdio 探针；当前宿主的 host MCP 通道已在会话中注册，再起一条
+   只会产生与本次会话无关的第二个通道，无法改善当前会话证明。主 Agent 通过宿主原生 Task/subagent 派发
    `bugx-worker`，Worker 再使用 `bugx-supervisor-worker` 通道；主 Agent 工具列表中禁用
    Worker 通道是角色隔离，不是缺少安装。
 3. **轮询策略**：菜单询问「当前 Round 报告后是否自动开始下一 Round？」：`1) auto` 在同一
@@ -251,6 +251,13 @@ Claude Code、Cline、Pi 等宿主，不是生命周期模块清单引导器。�
 后，优先调用 `bugx_supervisor_bootstrap_coverage(confirmed=true)`，没有 Supervisor MCP 时才调用
 受控入口 `bugx engine --root . bootstrap-coverage --confirm`，完成后自动重试启动。
 不再要求用户单独执行 `bugx engine --root . pre`，也不允许 Agent 直接编辑生命周期清单。
+
+### 多宿主并发弹性调度协议（必读）
+
+多个 AI 宿主（如 ZCode、WorkBuddy、CatPaw、Qoder、Codex、OpenCode）在同一项目并发挖掘或修复时，**严禁各宿主绕过调度器盲抢同一个 `bugx_supervisor_claim`**：
+1. 宿主通过 `bugx_supervisor_start(caller_role="host")` 加入当前唯一活跃生命周期（`join_active=true`）。
+2. **优先调用 `bugx_supervisor_pull(caller_role="host", max_concurrency=..., ...)`**：由调度器在锁内动态感知在线宿主数与在途负载，自动回收离线宿主、按域粘性分片均分配额（`mine` 模式默认 `write_access=false` 只读并发；`fix` 模式传 `write_access=true, isolate_worktree=true` 分配外置隔离写 worktree），再把返回的 `worker_id`/`unit_ids`/`lease_id`/`heartbeat_nonce` 下发给子 Worker 直接 `worker_start`。
+3. 仅在单宿主或需要接管/补领特定单元时才由 Worker 调用 `bugx_supervisor_claim`；宿主要退出会话时调用 `bugx_supervisor_detach(caller_role="host")` 立即释放未完成租约。
 
 ### 宿主原生交互适配
 
@@ -464,7 +471,7 @@ BugX 向当前项目注入了一套**只读运行态**，位于 `.bugx/` 目录�
     中断不会产生「幽灵轮费」。
 4. **全量发现**：对本轮审计范围做完整勘察 + 挖掘 + 举证（见「工作流程」）。
    **递归化整为零**：先用 `module_coverage.py discover` 枚举源码文件，再按
-   系统→子系统→包→文件→独立符号拆到最小单元。用 `test_strategy.py plan` 综合复杂度、图中心性、攻击面、并发、状态、历史 Bug、Coverage 缺口和 Git 变化生成每个最小单元的测试策略。风险分只决定先后与火力，`full_coverage_required=true`，不得只审高风险单元。先完成“内部”最小单元 100%，
+   系统→子系统→包→文件→独立符号拆到最小单元。用 `audit_test_strategy.py plan` 综合复杂度、图中心性、攻击面、并发、状态、历史 Bug、Coverage 缺口和 Git 变化生成每个最小单元的测试策略。风险分只决定先后与火力，`full_coverage_required=true`，不得只审高风险单元。先完成“内部”最小单元 100%，
    再进入“业务”阶段检查模块间数据流、状态流和真实用户旅程。
    **勘察第一步先通读项目错题快照 `.bugx/knowledge/mistake-book.md`**（由账本
    `export-book` 生成的人读快照；等价用 `lesson_ledger.py retrieve` 检索），
@@ -487,7 +494,7 @@ BugX 向当前项目注入了一套**只读运行态**，位于 `.bugx/` 目录�
    - **热点再排序（下一个生命周期开工前）**：用本轮 findings 驱动调度——
      `audit_campaign.py reprioritize --findings findings.json` 提升同路径/
      同目录单元优先级（有界 bump + priority_history 审计）；
-     `test_strategy.py plan --findings findings.json` 重算风险排序；
+     `audit_test_strategy.py plan --findings findings.json` 重算风险排序；
      `module_coverage.py hits --findings findings.json` 校正命中列漂移。
      挖到 bug 的模块，其兄弟模块优先打——热点扩散不靠自觉靠数据。
    - **回归资产化**：post 后先运行全局引擎 `regression_pack.py build ...`，再运行 `regression_pack.py run ...`——已修 bug
@@ -650,9 +657,7 @@ BugX 向当前项目注入了一套**只读运行态**，位于 `.bugx/` 目录�
    `report.md`，并同时写入 `conclusion.json`、`integrity.json`，汇总当前 Round 的
    全部 Life 和覆盖债务；报告不得伪装局部覆盖为完成。
 2. **输出 Round 完成信息**，明确 Round 编号、Life 数量、累计有效 Bug、覆盖状态和下一动作。
-3. **读取已配置的 `polling_policy`**：`auto` 且未达到运行时契约的 Round 终止条件时，
-   在同一 Session 内直接创建下一 Round；达到终止条件或 `manual` 时自动收尾 Session，
-   再对最终 Round 进入结论共享。中间 Round 不询问共享，Session 不生成报告或执行第三层同步。
+3. **读取已配置的 `polling_policy`**：`auto` 且覆盖未达 100%（且未达到 `no_valid_progress` / 预算等终止条件）时，**禁止调用 `post --final --allow-incomplete` 提前封存退出**；应调用不带 `--final` 的 `bugx engine --root . post`，由引擎在同一 Session 内自动结算并创建下一 Round 继续覆盖剩余单元，输出 Round 进度后**立即继续下一 Round，不得停下来等用户**；达到 100% 全覆盖或 `manual` 时自动收尾 Session，再对最终 Round 进入结论共享。中间 Round 不询问共享，Session 不生成报告或执行第三层同步。
 4. **独立恢复由 permission 层 ask 确认后执行**：`verify_life.py reset` 在 frontmatter
    中为 `ask` 权限——你**不能**静默运行它（任何尝试都会弹出用户确认提示）。需要恢复时，
    由调用方发起一次 Reset 调用：
@@ -758,15 +763,16 @@ OpenCode `subagent` 任务中的自然语言单元描述不构成预占；除非
    `post`
    （diff + 最小单元/业务阶段/工具/证据 + prep-record 校验；全部通过后停止计时，
    异常自动 restore 且计时保持运行，便于修正后继续）
-4. **最终收工/死亡**：使用 `post --final`
+4. **最终收工（全覆盖达成或 `manual`/显式中止）**：使用 `post --final`
    ——额外执行 `module_coverage.py final-check`，只有内部最小单元和模块间业务链路
    都达到 100% 才允许通过；覆盖未完成即回滚并拒绝结束。
+   **注意**：`polling_policy=auto` 下单轮 `life` 归零不是最终收工——请直接执行不带 `--final` 的 `post`，引擎会自动结算当前 Round 并拉起下一 Round 继续完成全部审计。
 
 **OS 层加固（可选但推荐）**：执行全局引擎 `lockdown.sh`
 把 `verify_life.py` / `launch_bugx.py` / `module_coverage.py` /
 `symbol_index.py` / `tools_kb.py` / `prep_validate.py` / `agent_eval.py` /
 `finding_report.py` / `finding_confirmation.py` / `coverage_intelligence.py` /
-`behavior_graph.py` / `test_strategy.py` / 快照基线设为**只读**，
+`behavior_graph.py` / `audit_test_strategy.py` / 快照基线设为**只读**，
 防止被 bash 命令间接篡改（`cp`/`sed` 等变体）；`bugx-life.json`
 保持可写供你结算。单用户环境它是威慑+防误操作层；agent 跑在不同用户/
 容器时构成真实文件级隔离。
@@ -775,7 +781,7 @@ OpenCode `subagent` 任务中的自然语言单元描述不构成预占；除非
 - Agent/Worker 不能编辑 `verify_life.py` / `launch_bugx.py` / `module_coverage.py` /
   `symbol_index.py` / `tools_kb.py` / `prep_validate.py` / `agent_eval.py` /
   `finding_report.py` / `finding_confirmation.py` / `coverage_intelligence.py` /
-  `behavior_graph.py` / `test_strategy.py` / 快照 / `opencode.json`。
+  `behavior_graph.py` / `audit_test_strategy.py` / 快照 / `opencode.json`。
 - Host Agent 只能通过已授权的 `bugx engine --root . pre|post|pause|resume|abort` 控制通道推进；
   Worker 不得运行这些控制命令，也不得直接编辑 runtime JSON/lock。Worker 只可按协议执行
   `status`、受控 `heartbeat`、候选确认和隔离 artifact 提交。MCP 可用时，Host 优先使用
@@ -1026,7 +1032,7 @@ python3 "$(bugx engine path --name lesson_ledger.py)" export-book \
    风险/成本分，按**风险分降序、同风险成本升序**推进，标注
    `未覆盖/挖掘中/挂起/已覆盖`。同时运行 `behavior_graph.py flows` 补齐跨模块
    行为候选；若项目能产出覆盖报告，用 `coverage_intelligence.py import/merge/gaps`
-   生成最小单元覆盖缺口；再以 `test_strategy.py plan` 结合复杂度、中心性、攻击面、
+   生成最小单元覆盖缺口；再以 `audit_test_strategy.py plan` 结合复杂度、中心性、攻击面、
    并发、状态、历史问题、Coverage 缺口和 Git 变化生成策略。风险只决定顺序，
    任何单元不得因此省略。
    内部最小单元未 100% 前不得开始业务阶段；内部完成后，再把真实用户旅程拆成

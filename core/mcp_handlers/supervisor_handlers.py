@@ -8,9 +8,7 @@ import json
 import logging
 import os
 import re
-import signal
 import shlex
-import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -31,6 +29,11 @@ except ImportError:  # pragma: no cover - core-package fallback
     from core.supervisor.lease_manager import normalize_worker_id
     from core.supervisor.supervisor_models import VALID_COVERAGE_STATES, worker_attempts_exhausted
 
+from core.supervisor.worker_execution import (
+    RECOVERY_REQUIRED_EXIT_CODE,
+    run_bounded,
+)
+
 from .base import (
     McpProtocolError,
     bool_argument,
@@ -48,23 +51,6 @@ from .base import (
 
 _CHECKPOINT_ZERO_TEXT = re.compile(r"[+-]?0+(?:\.0+)?\Z")
 logger = logging.getLogger(__name__)
-
-
-def _refresh_acceptance_receipt_after_rebind(service: Any) -> None:
-    """Keep an already-written receipt aligned with the rebound supervisor state."""
-    from core.launch_phases.post_receipt import refresh_receipt_supervisor_hash
-
-    active = service._scope()
-    try:
-        refresh_receipt_supervisor_hash(
-            active.supervisor,
-            (
-                active.state_root / "acceptance-evidence-receipt.json",
-                active.lifecycle_root / "acceptance-evidence-receipt.json",
-            ),
-        )
-    except Exception as exc:
-        raise McpProtocolError(f"无法刷新验收收据: {exc}") from exc
 
 
 def checkpoint_life_delta(arguments: Mapping[str, object]) -> int | float:
@@ -358,7 +344,11 @@ def handle_supervisor_findings(service: Any, arguments: Mapping[str, object]) ->
 
 
 def handle_supervisor_rebind_target(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
-    """Bind the run to a deliberately rebuilt workspace target fingerprint."""
+    """Bind the run to a deliberately rebuilt workspace target fingerprint.
+
+    重绑只迁移 Supervisor 的目标指纹，不读写任何验收收据：收据是封存时刻的证据
+    （L5-C3 不可篡改），封存后工件再变化由核验器如实报告为漂移，不得靠改写收据抹平。
+    """
     name = "bugx_supervisor_rebind_target"
     service._require_role(arguments, name, "host")
     reason = arguments.get("reason")
@@ -388,8 +378,12 @@ def handle_supervisor_rebind_target(service: Any, arguments: Mapping[str, object
     except audit_supervisor.SupervisorError as exc:
         raise McpProtocolError(str(exc)) from exc
     result = service._status_payload(service.get_supervisor())
-    _refresh_acceptance_receipt_after_rebind(service)
     result["rebound"] = True
+    if result.get("status") == "BUDGET_EXHAUSTED":
+        result["budget_exhausted_hint"] = (
+            "当前 run 仍处于 BUDGET_EXHAUSTED；请在确认继续挖掘后调用 "
+            "bugx_supervisor_reset_budget(caller_role='host', renew_wall_clock=true) 恢复预算再派发 Worker。"
+        )
     return result
 
 
@@ -570,6 +564,52 @@ def _uninitialized_status_payload(service: Any, reason: str = "") -> dict[str, o
     }
 
 
+def _attach_runtime_health(service: Any, payload: dict[str, object]) -> dict[str, object]:
+    """Attach bounded runtime health alerts & engine sync status when actionable."""
+    try:
+        from core.runtime import health_probe
+
+        root = getattr(service, "root", None)
+        if root is not None:
+            alerts = health_probe.collect_runtime_health_alerts(Path(root))
+            if alerts:
+                payload["health_alerts"] = alerts
+    except Exception:
+        pass
+    sync_status = getattr(service, "_engine_sync_status", None)
+    if isinstance(sync_status, Mapping) and sync_status.get("synced"):
+        payload["engine_sync"] = dict(sync_status)
+    return payload
+
+
+def _normalize_coverage_unit_alias(unit_id: str, coverage_map: Mapping[str, object]) -> str:
+    """Resolve bilingual unit prefix aliases (``internal:`` <-> ``内部:``, ``business:`` <-> ``业务:``)."""
+    if unit_id in coverage_map:
+        return unit_id
+    for src_prefix, dst_prefix in (
+        ("internal:", "内部:"),
+        ("内部:", "internal:"),
+        ("business:", "业务:"),
+        ("业务:", "business:"),
+    ):
+        if unit_id.startswith(src_prefix):
+            candidate = dst_prefix + unit_id[len(src_prefix):]
+            if candidate in coverage_map:
+                return candidate
+    return unit_id
+
+
+def _lifecycle_is_terminal(supervisor: Any) -> bool:
+    from core.supervisor import lifecycle_state
+
+    try:
+        return lifecycle_state.is_terminal(
+            lifecycle_state.path_for(supervisor.state_path)
+        )
+    except Exception:
+        return False
+
+
 def handle_supervisor_status(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
     try:
         supervisor = service.get_supervisor()
@@ -578,18 +618,32 @@ def handle_supervisor_status(service: Any, arguments: Mapping[str, object]) -> d
     since_revision = arguments.get("since_revision")
     if since_revision is not None and isinstance(since_revision, int):
         try:
+            snap = getattr(supervisor, "poll_snapshot", None)
+            snap = snap(since_revision) if callable(snap) else None
+            if isinstance(snap, Mapping):
+                terminal = bool(snap.get("lifecycle_terminal"))
+                return {
+                    "revision": snap.get("revision"),
+                    "changed": False,
+                    "status": snap.get("status"),
+                    "next_action": "LIFECYCLE_SEALED" if terminal else "POLL_LATER",
+                    "lifecycle_terminal": terminal,
+                    "root": str(service.root),
+                }
             cur_state = supervisor.status()
             if cur_state.revision == since_revision:
+                terminal = _lifecycle_is_terminal(supervisor)
                 return {
                     "revision": cur_state.revision,
                     "changed": False,
                     "status": cur_state.status.value,
-                    "next_action": "POLL_LATER",
+                    "next_action": "LIFECYCLE_SEALED" if terminal else "POLL_LATER",
+                    "lifecycle_terminal": terminal,
                     "root": str(service.root),
                 }
         except Exception:
             pass
-    return service._status_payload(supervisor)
+    return _attach_runtime_health(service, dict(service._status_payload(supervisor)))
 
 
 def handle_supervisor_gate(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -612,12 +666,24 @@ def handle_supervisor_gate(service: Any, arguments: Mapping[str, object]) -> dic
     since_revision = arguments.get("since_revision")
     if since_revision is not None and isinstance(since_revision, int):
         try:
+            snap = getattr(supervisor, "poll_snapshot", None)
+            snap = snap(since_revision) if callable(snap) else None
+            if isinstance(snap, Mapping):
+                terminal = bool(snap.get("lifecycle_terminal"))
+                return {
+                    "revision": snap.get("revision"),
+                    "changed": False,
+                    "next_action": "LIFECYCLE_SEALED" if terminal else "POLL_LATER",
+                    "lifecycle_terminal": terminal,
+                }
             cur_state = supervisor.status()
             if cur_state.revision == since_revision:
+                terminal = _lifecycle_is_terminal(supervisor)
                 return {
                     "revision": cur_state.revision,
                     "changed": False,
-                    "next_action": "POLL_LATER",
+                    "next_action": "LIFECYCLE_SEALED" if terminal else "POLL_LATER",
+                    "lifecycle_terminal": terminal,
                 }
         except Exception:
             pass
@@ -633,22 +699,68 @@ def handle_supervisor_gate(service: Any, arguments: Mapping[str, object]) -> dic
             "next_action": status.get("next_action", "START_RUN"),
             "root": status.get("root", str(service.root)),
         }
-    return {**gate, "next_action": status["next_action"]}
+    return _attach_runtime_health(service, {**gate, "next_action": status["next_action"]})
+
+
+def _attach_coverage_views(
+    service: Any,
+    payload: dict[str, object],
+    coverage: Mapping[str, object],
+) -> dict[str, object]:
+    """给 coverage 响应附加统一 summary 与共享覆盖原始条数（只读、软降级）。"""
+    from core.supervisor.observability import summarize_coverage
+    from core.supervisor.shared_coverage import shared_coverage_summary
+
+    payload["summary"] = summarize_coverage(coverage)
+    try:
+        state_path = service._scope().supervisor
+    except Exception:
+        state_path = None
+    try:
+        payload["shared_coverage"] = shared_coverage_summary(
+            Path(str(getattr(service, "root", "."))),
+            state_path=state_path,
+            validate=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - 观测面保持 total
+        payload["shared_coverage"] = {"validated": False, "error": str(exc)}
+    return payload
 
 
 def handle_supervisor_coverage(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
     """Read one coverage unit or changes after an event sequence cursor."""
     try:
         state = service.get_supervisor().status()
+    except audit_supervisor.NoRunError as exc:
+        # 已初始化但 run 尚未 start：与 status/gate 使用同一状态分类。
+        # 绝不能把“未开跑”兜底成 INITIALIZE_PROJECT——那会让宿主去重装
+        # 而不是 START_RUN（实测 coverage 与 status 两个门面互相矛盾）。
+        return _attach_coverage_views(
+            service,
+            {
+                "status": "NO_RUN",
+                "initialized": True,
+                "next_action": "START_RUN",
+                "coverage": {},
+                "revision": 0,
+                "root": str(getattr(service, "root", ".")),
+                "detail": f"当前 lifecycle 尚未启动 run，coverage 为空: {exc}",
+            },
+            {},
+        )
     except Exception as exc:
-        return {
-            "status": "UNINITIALIZED",
-            "initialized": False,
-            "next_action": "INITIALIZE_PROJECT",
-            "coverage": {},
-            "revision": 0,
-            "detail": f"项目尚未完成 BugX 工作区初始化: {exc}",
-        }
+        return _attach_coverage_views(
+            service,
+            {
+                "status": "UNINITIALIZED",
+                "initialized": False,
+                "next_action": "INITIALIZE_PROJECT",
+                "coverage": {},
+                "revision": 0,
+                "detail": f"项目尚未完成 BugX 工作区初始化: {exc}",
+            },
+            {},
+        )
     unit_id = arguments.get("unit_id")
     since = arguments.get("since_revision", 0)
     status_filter = arguments.get("status_filter")
@@ -666,43 +778,55 @@ def handle_supervisor_coverage(service: Any, arguments: Mapping[str, object]) ->
         for unit, status in state.coverage.items()
         if status == "blocked" and worker_attempts_exhausted(state, unit)
     }
+
+    def respond(payload: dict[str, object], coverage_map: Mapping[str, object]) -> dict[str, object]:
+        return _attach_coverage_views(service, payload, coverage_map)
+
     if unit_id is not None:
+        unit_id = _normalize_coverage_unit_alias(unit_id, state.coverage)
         if unit_id not in state.coverage:
             raise McpProtocolError(f"未知 coverage unit: {unit_id}")
         if status_filter is None:
-            return {"coverage": {unit_id: state.coverage[unit_id]}, "revision": state.revision}
+            selected = {unit_id: state.coverage[unit_id]}
+            return respond({"coverage": selected, "revision": state.revision}, selected)
         coverage = (
             {unit_id: state.coverage[unit_id]}
             if state.coverage[unit_id] == status_filter
             else {}
         )
-        return {
-            "coverage": coverage,
-            "revision": state.revision,
-            "status_filter": status_filter,
-            "blocked_reasons": {
-                unit: reason
-                for unit, reason in blocked_reasons.items()
-                if unit in coverage
+        return respond(
+            {
+                "coverage": coverage,
+                "revision": state.revision,
+                "status_filter": status_filter,
+                "blocked_reasons": {
+                    unit: reason
+                    for unit, reason in blocked_reasons.items()
+                    if unit in coverage
+                },
             },
-        }
+            coverage,
+        )
     if status_filter is not None:
         coverage = {
             unit: status
             for unit, status in state.coverage.items()
             if status == status_filter
         }
-        return {
-            "coverage": dict(sorted(coverage.items())),
-            "since_revision": since,
-            "revision": state.revision,
-            "status_filter": status_filter,
-            "blocked_reasons": {
-                unit: reason
-                for unit, reason in blocked_reasons.items()
-                if unit in coverage
+        return respond(
+            {
+                "coverage": dict(sorted(coverage.items())),
+                "since_revision": since,
+                "revision": state.revision,
+                "status_filter": status_filter,
+                "blocked_reasons": {
+                    unit: reason
+                    for unit, reason in blocked_reasons.items()
+                    if unit in coverage
+                },
             },
-        }
+            coverage,
+        )
     changed: dict[str, str] = {}
     for event in state.history:
         if not isinstance(event, dict):
@@ -713,16 +837,19 @@ def handle_supervisor_coverage(service: Any, arguments: Mapping[str, object]) ->
         updates = event.get("coverage_updates")
         if isinstance(updates, dict):
             changed.update({str(key): str(value) for key, value in updates.items()})
-    return {
-        "coverage": dict(sorted(changed.items())),
-        "since_revision": since,
-        "revision": state.revision,
-        "blocked_reasons": {
-            unit: reason
-            for unit, reason in blocked_reasons.items()
-            if unit in changed
+    return respond(
+        {
+            "coverage": dict(sorted(changed.items())),
+            "since_revision": since,
+            "revision": state.revision,
+            "blocked_reasons": {
+                unit: reason
+                for unit, reason in blocked_reasons.items()
+                if unit in changed
+            },
         },
-    }
+        changed,
+    )
 
 
 def handle_supervisor_claim(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -772,7 +899,9 @@ def handle_supervisor_claim(service: Any, arguments: Mapping[str, object]) -> di
     process_pid = None
     if raw_pid is not None:
         process_pid = int(number_argument(arguments, "process_pid", 0, integer=True, minimum=1))
-    resource_keys = string_array_argument(arguments, "resource_keys")
+    # resource_keys 在 schema 中是可省略数组；宿主客户端常自动填 []。空数组
+    # 语义等于「不声明资源键」，按未提供处理，避免合法的空列表被误判为非法。
+    resource_keys = optional_string_array_argument(arguments, "resource_keys") or None
     # 缺陷 B（recover_expired=true）：同名单 worker 已终态时，一次调用完成
     # supersede 接手 —— 同一 worker_id 换新租约，继承原 unit_ids/artifact_root，
     # 宿主随后正常走 worker_start（无 PID）+ checkpoint。worker 不存在时退化为
@@ -800,23 +929,114 @@ def handle_supervisor_claim(service: Any, arguments: Mapping[str, object]) -> di
                     f"worker {worker_key} 当前状态为 {existing.state}",
                     code=-32602,
                 )
-    result = dict(serialize_value(supervisor.claim_worker(
-        worker_id,
-        lease_seconds=number_argument(arguments, "lease_seconds", 300.0),
-        unit_ids=unit_ids,
-        resource_keys=resource_keys,
-        expected_revision=arguments.get("expected_revision"),
-        process_pid=process_pid,
-        # claim_sync 仅为 <=3 单元的历史接手包提供隐式 bundle 例外；
-        # 新 claim 仍必须显式 allow_bundle=True 才能批量领取。
-        allow_bundle=allow_bundle,
-        supersede_worker_id=(
+    write_access = arguments.get("write_access")
+    if write_access is not None and not isinstance(write_access, bool):
+        raise McpProtocolError("write_access 必须是布尔值", code=-32602)
+    isolate_worktree = arguments.get("isolate_worktree", False)
+    if not isinstance(isolate_worktree, bool):
+        raise McpProtocolError("isolate_worktree 必须是布尔值", code=-32602)
+    owner_host_id = optional_string(arguments, "owner_host_id") or getattr(service, "host_id", None)
+    claim_kwargs: dict[str, Any] = {
+        "lease_seconds": number_argument(arguments, "lease_seconds", 300.0),
+        "unit_ids": unit_ids,
+        "resource_keys": resource_keys,
+        "expected_revision": arguments.get("expected_revision"),
+        "process_pid": process_pid,
+        "allow_bundle": allow_bundle,
+        "supersede_worker_id": (
             recover_key if recover_key is not None else supersede_worker_id
         ),
-        continue_worker=continue_worker,
-        worker_role=arguments.get("worker_role"),
-        preferred_affinity=arguments.get("preferred_affinity"),
-    )))
+        "continue_worker": continue_worker,
+        "write_access": write_access,
+        "isolate_worktree": isolate_worktree,
+        "owner_host_id": owner_host_id,
+        "worker_role": arguments.get("worker_role"),
+        "preferred_affinity": arguments.get("preferred_affinity"),
+    }
+    try:
+        claim_obj = supervisor.claim_worker(worker_id, **claim_kwargs)
+    except audit_supervisor.RevisionConflict:
+        # Multi-host concurrent claim self-heal: retry once against latest revision
+        # because claim_worker itself enforces unit/resource/lease exclusivity.
+        claim_kwargs["expected_revision"] = None
+        claim_obj = supervisor.claim_worker(worker_id, **claim_kwargs)
+    except audit_supervisor.ClaimRejected as exc:
+        msg = str(exc)
+        if msg.startswith("GLOBAL_AT_CAPACITY"):
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "RETRY_LATER",
+                    "retry_after_ms": 1000,
+                    "error_kind": "global_capacity",
+                },
+            ) from exc
+        if msg.startswith("SETTLEMENT_DRAINING"):
+            # DOC-SETTLE/F3：携带 pause_until（栅栏 deadline），宿主循环直接
+            # 睡眠到该时刻，而不是 retry_after_ms 空转轮询。
+            pause_until = None
+            try:
+                from core.supervisor import settlement_sync as _settlement_sync
+
+                pause_until = (_settlement_sync.settlement_snapshot(
+                    supervisor.status(),
+                ) or {}).get("deadline")
+            except Exception:
+                pause_until = None
+            # 结算排干期拒绝新租约；宿主按 WAIT_SETTLE 退避，
+            # 在途 checkpoint/heartbeat 不受影响。
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "WAIT_SETTLE",
+                    "retry_after_ms": 2000,
+                    "pause_until": pause_until,
+                    "error_kind": "settlement_draining",
+                },
+            ) from exc
+        if "资源组正在被其他 worker 使用" in msg or "项目级文件租约冲突" in msg:
+            suggested_units: list[str] = []
+            try:
+                snap = supervisor.status()
+                raw_claims = getattr(snap, "active_claims", None) or ()
+                claims_iter = raw_claims.values() if isinstance(raw_claims, Mapping) else raw_claims
+                claimed_now = {
+                    u
+                    for c in claims_iter
+                    for u in (getattr(c, "unit_ids", ()) or ())
+                }
+                suggested_units = [
+                    u for u, st in (getattr(snap, "coverage", None) or {}).items()
+                    if st == "pending" and u not in claimed_now
+                ][:5]
+            except Exception:
+                suggested_units = []
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "RETRY_WITH_SUGGESTED_UNITS_OR_ISOLATE_WORKTREE",
+                    "suggested_units": suggested_units,
+                    "isolate_worktree_hint": True,
+                },
+            ) from exc
+        raise
+    except audit_supervisor.SupervisorError as exc:
+        msg = str(exc)
+        if "审计目标已变化" in msg:
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "CALL_REBIND_TARGET",
+                    "tool": "bugx_supervisor_rebind_target",
+                    "hint": "多宿主并发期间发生 Git 提交或目标指纹变更；请调用 bugx_supervisor_rebind_target 保留历史证据并重绑指纹后继续。",
+                },
+            ) from exc
+        raise
+    result = dict(serialize_value(claim_obj))
     if recover_key is not None:
         # 新租约信息（lease_id/lease_expires_at/total_lease_deadline）已在
         # claim 序列化内；recovered_from 标明本次换约接手的旧 worker 身份。
@@ -832,6 +1052,18 @@ def handle_supervisor_claim(service: Any, arguments: Mapping[str, object]) -> di
     # 其原子启动块已被 claim!=started 契约移除）。
     result["epoch"] = result.get("scheduler_epoch", 1)
     result["start_required"] = True
+    # 证据构造真源：checkpoint evidence 契约要求 run_id/target_fingerprint 与
+    # Supervisor 权威值逐字一致。claim 响应此前不含这两个字段，Worker 只能
+    # 再调一次 status 或留空；留空实测被 checkpoint 以 "run_id 无效" 拒绝。
+    # 在 claim 返回内联两个字段，让 Worker 单次响应拿到全部证据标识。
+    try:
+        snapshot = supervisor.status()
+        result["run_id"] = str(getattr(snapshot, "run_id", "") or "")
+        result["target_fingerprint"] = str(
+            getattr(snapshot, "target_fingerprint", "") or ""
+        )
+    except audit_supervisor.SupervisorError:
+        pass  # run 状态读取失败时维持旧行为：字段缺席，Worker 走 status 回退
     return result
 
 
@@ -895,13 +1127,48 @@ def handle_supervisor_worker_start(service: Any, arguments: Mapping[str, object]
                 "以心跳作为活性证据",
                 code=-32602,
             )
-    return dict(serialize_value(supervisor.start_worker(
-        worker_id,
-        provider=provider,
-        execution_id=execution_id,
-        expected_revision=arguments.get("expected_revision"),
-        process_pid=process_pid,
-    )))
+    try:
+        return dict(serialize_value(supervisor.start_worker(
+            worker_id,
+            provider=provider,
+            execution_id=execution_id,
+            expected_revision=arguments.get("expected_revision"),
+            process_pid=process_pid,
+        )))
+    except audit_supervisor.InvalidCheckpoint as exc:
+        msg = str(exc)
+        # DOC-20261130-B：claim→start 两阶段窗口撞上外部 rebind（scheduler_epoch
+        # 前进并释放旧 epoch claim）是固有竞态，fail-closed 语义保留；这里补
+        # 结构化出口，宿主不必靠经验压缩往返。
+        if "worker epoch 已过期" in msg:
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "RECLAIM_EXPIRED",
+                    "retry_after_ms": 500,
+                    "hint": "用 claim 的 recover_expired=true 换约接手（继承原单元与"
+                            " artifact_root）后重新 worker_start",
+                },
+            ) from exc
+        if "审计目标已变化" in msg:
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "CALL_REBIND_TARGET",
+                    "tool": "bugx_supervisor_rebind_target",
+                    "hint": "目标指纹漂移：先 rebind_target 迁移指纹，再重新 claim/worker_start",
+                },
+            ) from exc
+        raise
+
+
+def _worker_nonce_argument(arguments: Mapping[str, object]) -> str:
+    nonce = arguments.get("heartbeat_nonce")
+    if not isinstance(nonce, str) or not nonce.strip() or len(nonce.strip()) > 128:
+        raise McpProtocolError("heartbeat_nonce 必须是 1~128 字符的非空字符串")
+    return nonce.strip()
 
 
 def handle_supervisor_tool_call(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -915,6 +1182,7 @@ def handle_supervisor_tool_call(service: Any, arguments: Mapping[str, object]) -
         worker_id,
         cost_units=number_argument(arguments, "cost_units", 0.0),
         tool_name=arguments.get("tool_name") if isinstance(arguments.get("tool_name"), str) else None,
+        heartbeat_nonce=_worker_nonce_argument(arguments),
         expected_revision=arguments.get("expected_revision"),
     )))
 
@@ -929,7 +1197,7 @@ def handle_supervisor_heartbeat(service: Any, arguments: Mapping[str, object]) -
     return dict(serialize_value(supervisor.heartbeat(
         worker_id,
         lease_seconds=number_argument(arguments, "lease_seconds", 300.0),
-        heartbeat_nonce=optional_string(arguments, "heartbeat_nonce"),
+        heartbeat_nonce=_worker_nonce_argument(arguments),
         expected_revision=arguments.get("expected_revision"),
     )))
 
@@ -983,7 +1251,18 @@ def handle_supervisor_checkpoint(service: Any, arguments: Mapping[str, object]) 
             for unit in (coverage or {})
             if unit in state.coverage
         }
-        return project_state(state, coverage_delta=delta)
+        compact_view = project_state(
+            state, coverage_delta=delta, compact=True, redact_worker_secrets=True,
+        )
+        worker_key = worker_id.strip()
+        if worker_key in state.claims:
+            full_view = project_state(
+                state, coverage_delta=delta, redact_worker_secrets=True,
+            )
+            full_claims = full_view.get("claims")
+            if isinstance(full_claims, Mapping) and worker_key in full_claims:
+                compact_view["claims"] = {worker_key: full_claims[worker_key]}
+        return compact_view
     except audit_supervisor.SupervisorError as exc:
         # DEF-2 残余缺口：checkpoint_pipeline 在 evidence 校验拒绝时把逐项
         # violations + correct_sample + retry_prompt 挂在异常的 evidence_feedback
@@ -1047,7 +1326,7 @@ def handle_supervisor_salvage_checkpoint(service: Any, arguments: Mapping[str, o
             unit: status for unit, status in state.coverage.items()
             if before_coverage.get(unit) != status
         }
-        return project_state(state, coverage_delta=delta)
+        return project_state(state, coverage_delta=delta, redact_worker_secrets=True)
     except audit_supervisor.SupervisorError as exc:
         raise McpProtocolError(str(exc), code=-32602) from exc
 
@@ -1064,6 +1343,7 @@ def handle_supervisor_begin_long_call(service: Any, arguments: Mapping[str, obje
         claim = supervisor.begin_long_call(
             worker_id,
             expected_seconds=number_argument(arguments, "expected_seconds", 0.0),
+            heartbeat_nonce=_worker_nonce_argument(arguments),
             expected_revision=arguments.get("expected_revision"),
         )
     except audit_supervisor.SupervisorError as exc:
@@ -1206,6 +1486,9 @@ def handle_supervisor_finish(service: Any, arguments: Mapping[str, object]) -> d
     detach_on_idle = arguments.get("detach_on_idle", False)
     if not isinstance(detach_on_idle, bool):
         raise McpProtocolError("detach_on_idle 必须是布尔值", code=-32602)
+    drain_timeout_seconds = arguments.get("drain_timeout_seconds")
+    if drain_timeout_seconds is not None and not isinstance(drain_timeout_seconds, (int, float)):
+        raise McpProtocolError("drain_timeout_seconds 必须是数字", code=-32602)
     if coverage_complete is not None and not isinstance(coverage_complete, bool):
         raise McpProtocolError("coverage_complete 必须是布尔值或 null")
     host_id = getattr(service, "host_id", None)
@@ -1214,6 +1497,29 @@ def handle_supervisor_finish(service: Any, arguments: Mapping[str, object]) -> d
     except audit_supervisor.NoRunError:
         barrier = {"blocked_by_peers": False}
     if barrier.get("blocked_by_peers"):
+        # DOC-SETTLE：两阶段结算——带 drain_timeout_seconds 时先成为结算权威
+        # 并拉起栅栏（peer 的 pull/claim 收到 WAIT_SETTLE 停止续领），宿主在
+        # 排干后重试 finish；不带参数保持既有 WAIT_OR_DETACH 行为。
+        if drain_timeout_seconds is not None and host_id:
+            request = supervisor.request_settlement(
+                host_id=str(host_id),
+                drain_timeout_seconds=float(drain_timeout_seconds),
+            )
+            if request.get("status") == "DRAINING":
+                settlement_block = request.get("settlement") or {}
+                return {
+                    "status": "DRAINING",
+                    "host_id": host_id,
+                    "settlement": settlement_block,
+                    "pause_until": settlement_block.get("deadline"),
+                    "peer_claims": barrier.get("peer_claims", []),
+                    "next_action": "RETRY_FINISH_AFTER_DRAIN",
+                    "non_interactive": True,
+                    "hint": (
+                        "结算栅栏已拉起：peer 将停止续领新单元；等 active_claims 排干后"
+                        "重试 bugx_supervisor_finish 完成收口。"
+                    ),
+                }
         detached = False
         if detach_on_idle and host_id:
             supervisor.detach_host(host_id=host_id, reason="idle_before_finish")
@@ -1232,10 +1538,53 @@ def handle_supervisor_finish(service: Any, arguments: Mapping[str, object]) -> d
                 "可等待对端完成由最后一个宿主收尾，或传 detach_on_idle=true / 调用 bugx_supervisor_detach 退场。"
             ),
         }
-    res = project_state(supervisor.finish(
-        coverage_complete=coverage_complete,
-        expected_revision=arguments.get("expected_revision"),
-    ), compact=compact)
+    try:
+        res = project_state(supervisor.finish(
+            coverage_complete=coverage_complete,
+            expected_revision=arguments.get("expected_revision"),
+        ), compact=compact)
+    except audit_supervisor.InvalidCheckpoint as exc:
+        # DOC-20261130-F：MCP 直调 finish 无 CLI post 的 auto-rebind 兜底，
+        # 目标漂移必须给宿主可执行动作（先 rebind 再 finish）。
+        msg = str(exc)
+        if "审计目标已变化" in msg:
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "CALL_REBIND_TARGET",
+                    "tool": "bugx_supervisor_rebind_target",
+                    "hint": "目标漂移：先 rebind_target 迁移指纹（finish 前 peer 排干），"
+                            "再重试 finish",
+                },
+            ) from exc
+        raise
+    except audit_supervisor.InvalidTransition as exc:
+        # DOC-20261130-B：预检（peer barrier）通过后的竞态窗口或队列债务，
+        # 拒绝必须带可执行动作，不能让宿主拿到一行裸文本。
+        msg = str(exc)
+        if "仍有 active worker" in msg:
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "WAIT_SETTLE",
+                    "retry_after_ms": 2000,
+                    "hint": "排干在途 worker 后重试；或带 drain_timeout_seconds 走"
+                            "两阶段结算（peer 收到 WAIT_SETTLE 停止续领），或"
+                            " detach_on_idle=true 退场",
+                },
+            ) from exc
+        if "待合并" in msg or "merge-queue" in msg:
+            raise McpProtocolError(
+                msg,
+                code=-32602,
+                data={
+                    "next_action": "MERGE_PROCESS",
+                    "tool": "bugx_supervisor_merge_process",
+                },
+            ) from exc
+        raise
     _maybe_auto_record_finish_telemetry(res)
     return res
 
@@ -1257,6 +1606,12 @@ def handle_supervisor_pull(service: Any, arguments: Mapping[str, object]) -> dic
     cluster_by_domain = arguments.get("cluster_by_domain", True)
     if not isinstance(cluster_by_domain, bool):
         raise McpProtocolError("cluster_by_domain 必须是布尔值", code=-32602)
+    write_access = arguments.get("write_access")
+    if write_access is not None and not isinstance(write_access, bool):
+        raise McpProtocolError("write_access 必须是布尔值", code=-32602)
+    isolate_worktree = arguments.get("isolate_worktree", False)
+    if not isinstance(isolate_worktree, bool):
+        raise McpProtocolError("isolate_worktree 必须是布尔值", code=-32602)
     try:
         return supervisor.pull_units_for_host(
             host_id=service.host_id,
@@ -1266,9 +1621,103 @@ def handle_supervisor_pull(service: Any, arguments: Mapping[str, object]) -> dic
             host_kind=host_kind,
             preferred_domain=preferred_domain,
             cluster_by_domain=cluster_by_domain,
+            write_access=write_access,
+            isolate_worktree=isolate_worktree,
         )
     except audit_supervisor.SupervisorError as exc:
         raise McpProtocolError(str(exc), code=-32602) from exc
+
+
+def handle_supervisor_merge_enqueue(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
+    """Enqueue a verified fix worktree into the project-level serial merge queue."""
+    name = "bugx_supervisor_merge_enqueue"
+    service._require_role(arguments, name, "host")
+    supervisor = service.get_supervisor()
+    finding_ids = arguments.get("finding_ids") or ()
+    if not isinstance(finding_ids, (list, tuple)):
+        raise McpProtocolError("finding_ids 必须是字符串数组", code=-32602)
+    verify_command = arguments.get("verify_command")
+    if verify_command is not None and not isinstance(verify_command, list):
+        raise McpProtocolError("verify_command 必须是 argv 字符串数组", code=-32602)
+    max_attempts = int(number_argument(arguments, "max_attempts", 3, integer=True, minimum=1, maximum=10))
+    try:
+        return supervisor.enqueue_merge(
+            lease_id=str(arguments.get("lease_id") or ""),
+            worker_id=str(arguments.get("worker_id") or ""),
+            worktree_path=str(arguments.get("worktree_path") or ""),
+            worktree_branch=str(arguments.get("worktree_branch") or ""),
+            base_head=str(arguments.get("base_head") or ""),
+            finding_ids=[str(x) for x in finding_ids],
+            verify_command=verify_command,
+            owner_host_id=getattr(service, "host_id", None),
+            session_id=optional_string(arguments, "session_id"),
+            request_id=optional_string(arguments, "request_id"),
+            max_attempts=max_attempts,
+            artifact_root=optional_string(arguments, "artifact_root"),
+        )
+    except audit_supervisor.SupervisorError as exc:
+        raise McpProtocolError(str(exc), code=-32602) from exc
+
+
+def handle_supervisor_merge_process(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
+    """Process QUEUED merge requests serially under merge.lock."""
+    name = "bugx_supervisor_merge_process"
+    service._require_role(arguments, name, "host")
+    supervisor = service.get_supervisor()
+    hotspots = arguments.get("derived_hotspot_paths")
+    if hotspots is not None and not isinstance(hotspots, list):
+        raise McpProtocolError("derived_hotspot_paths 必须是字符串数组", code=-32602)
+    allow_hotspot = arguments.get("allow_hotspot_direct", False)
+    if not isinstance(allow_hotspot, bool):
+        raise McpProtocolError("allow_hotspot_direct 必须是布尔值", code=-32602)
+    cleanup_wt = arguments.get("cleanup_merged_worktree", True)
+    if not isinstance(cleanup_wt, bool):
+        raise McpProtocolError("cleanup_merged_worktree 必须是布尔值", code=-32602)
+    verify_timeout = float(number_argument(arguments, "verify_timeout_seconds", 120.0, minimum=1, maximum=600))
+    try:
+        return supervisor.process_merge_queue(
+            session_id=optional_string(arguments, "session_id"),
+            integration_branch=optional_string(arguments, "integration_branch"),
+            derived_hotspot_paths=[str(p) for p in hotspots] if hotspots is not None else None,
+            allow_hotspot_direct=allow_hotspot,
+            verify_timeout_seconds=verify_timeout,
+            cleanup_merged_worktree=cleanup_wt,
+        )
+    except audit_supervisor.SupervisorError as exc:
+        raise McpProtocolError(str(exc), code=-32602) from exc
+
+
+def handle_supervisor_merge_status(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
+    name = "bugx_supervisor_merge_status"
+    service._require_role(arguments, name, "host")
+    supervisor = service.get_supervisor()
+    return supervisor.merge_queue_status()
+
+
+def handle_supervisor_merge_land(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
+    name = "bugx_supervisor_merge_land"
+    service._require_role(arguments, name, "host")
+    supervisor = service.get_supervisor()
+    cleanup = arguments.get("cleanup_integration", True)
+    if not isinstance(cleanup, bool):
+        raise McpProtocolError("cleanup_integration 必须是布尔值", code=-32602)
+    try:
+        return supervisor.land_integration_branch(
+            integration_branch=optional_string(arguments, "integration_branch"),
+            cleanup_integration=cleanup,
+        )
+    except audit_supervisor.SupervisorError as exc:
+        raise McpProtocolError(str(exc), code=-32602) from exc
+
+
+def handle_supervisor_file_leases(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
+    name = "bugx_supervisor_file_leases"
+    service._require_role(arguments, name, "host")
+    supervisor = service.get_supervisor()
+    scavenge = arguments.get("scavenge", True)
+    if not isinstance(scavenge, bool):
+        raise McpProtocolError("scavenge 必须是布尔值", code=-32602)
+    return supervisor.project_file_leases(scavenge=scavenge)
 
 
 def handle_supervisor_detach(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -1375,11 +1824,18 @@ def handle_supervisor_run_sandboxed_probe(service: Any, arguments: Mapping[str, 
     claim = state.claims.get(worker_id)
     if claim is None or not claim.active or claim.is_expired() or claim.execution_state != "running":
         raise McpProtocolError("probe 要求已 worker_start 且未过期的 active claim")
+    nonce = _worker_nonce_argument(arguments)
     for field in ("lease_id", "execution_id"):
         if arguments.get(field) != getattr(claim, field):
             raise McpProtocolError(f"probe {field} 与当前 claim 不一致；请使用本次 Task 的身份")
 
-    timeout = number_argument(arguments, "timeout_seconds", 10.0, minimum=0.5, maximum=60.0)
+    raw_timeout = number_argument(arguments, "timeout_seconds", 10.0, minimum=0.5, maximum=86400.0)
+    clamped_from: float | None = None
+    if raw_timeout > 60.0:
+        clamped_from = raw_timeout
+        timeout = 60.0
+    else:
+        timeout = raw_timeout
     root = Path(service.root if hasattr(service, "root") else Path.cwd()).resolve(strict=False)
 
     start_time = time.monotonic()
@@ -1401,47 +1857,75 @@ def handle_supervisor_run_sandboxed_probe(service: Any, arguments: Mapping[str, 
         env.update({str(k): str(v) for k, v in extra_env.items()})
     env["PWD"] = str(root)
 
-    supervisor.record_tool_call(worker_id, tool_name=name)
-    proc = None
+    supervisor.record_tool_call(worker_id, tool_name=name, heartbeat_nonce=nonce)
     stdout, stderr = "", ""
-    exit_code = 0
+    exit_code = 1
+    timed_out = False
+    output_exceeded = False
+    cleanup: dict[str, object] = {
+        "status": "not_observed",
+        "recovery_required": False,
+        "residual_processes": [],
+        "residual_process_groups": [],
+        "errors": ["process execution did not return an observation"],
+    }
     try:
-        proc = subprocess.Popen(
-            cmd_raw,
-            shell=False,
-            cwd=str(root),
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-            env=env,
-        )
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-            exit_code = proc.returncode
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            stdout, stderr = proc.communicate()
-            exit_code = -getattr(signal, "SIGKILL", 9)
-            stderr = (stderr or "") + f"\n[timeout]: Command timed out after {timeout}s and process group was terminated."
+        proc = run_bounded(cmd_raw, cwd=root, env=env, timeout=timeout)
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        exit_code = proc.returncode
+        timed_out = bool(getattr(proc, "timed_out", False))
+        output_exceeded = bool(getattr(proc, "output_exceeded", False))
+        cleanup = dict(getattr(proc, "cleanup", {}) or {})
+        if timed_out:
+            exit_code = 124
+            stderr += (
+                f"\n[timeout]: Command timed out after {timeout}s; the process group "
+                "and every observed escaped group were terminated.\n"
+            )
+        if output_exceeded:
+            stderr += "\n[output-limit]: Command output exceeded the bounded capture limit.\n"
+        if cleanup.get("recovery_required"):
+            if exit_code == 0:
+                exit_code = RECOVERY_REQUIRED_EXIT_CODE
+            stderr += (
+                "\n[recovery-required]: Process cleanup left residuals; "
+                f"details={cleanup.get('residual_processes', [])} "
+                f"groups={cleanup.get('residual_process_groups', [])}.\n"
+            )
     except Exception as exc:
         exit_code = 1
         stderr = f"[error]: {type(exc).__name__}: {exc}"
+        attached_cleanup = getattr(exc, "cleanup", None)
+        if isinstance(attached_cleanup, dict):
+            cleanup = dict(attached_cleanup)
+            if cleanup.get("recovery_required"):
+                exit_code = RECOVERY_REQUIRED_EXIT_CODE
     finally:
         duration_ms = round((time.monotonic() - start_time) * 1000, 2)
 
+    recovery_required = bool(cleanup.get("recovery_required"))
+    cleanup_status = str(cleanup.get("status") or "not_observed")
+    observation_unusable = timed_out or output_exceeded or recovery_required
+    if recovery_required:
+        probe_status = "recovery_required"
+    elif observation_unusable:
+        probe_status = "failed"
+    elif exit_code == 0:
+        probe_status = "success"
+    else:
+        probe_status = "failed"
     result = {
-        "status": "success" if exit_code == 0 else "failed",
+        "status": probe_status,
         "exit_code": exit_code,
         "stdout": (stdout or "")[:100000],
         "stderr": (stderr or "")[:100000],
         "duration_ms": duration_ms,
+        "timed_out": timed_out,
+        "output_exceeded": output_exceeded,
+        "cleanup_status": cleanup_status,
+        "recovery_required": recovery_required,
+        "cleanup": cleanup,
     }
     # Capture execution output once, inside the Supervisor-owned artifact root.
     # The caller still decides coverage after inspecting this result and source.
@@ -1456,26 +1940,30 @@ def handle_supervisor_run_sandboxed_probe(service: Any, arguments: Mapping[str, 
         "target_fingerprint": state.target_fingerprint,
         "timestamp": time.time(),
     }, mode=0o600, parent_mode=0o700)
-    current = supervisor.status()
-    current_claim = current.claims.get(worker_id)
-    if (
-        current_claim is None or not current_claim.active or current_claim.is_expired()
-        or current_claim.execution_state != "running"
-        or current_claim.lease_id != claim.lease_id
-        or current_claim.execution_id != claim.execution_id
-        or current.target_fingerprint != state.target_fingerprint
-    ):
-        raise McpProtocolError("probe 执行期间 claim/目标发生变化；输出已保存，不可用作通过证据")
     artifact_rel = artifact_path.relative_to(root).as_posix()
     digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest()
-    evidence_status = "passed" if exit_code == 0 else "failed"
-    receipt = {
+    evidence_status = "blocked" if observation_unusable else ("passed" if exit_code == 0 else "failed")
+    candidate_receipt = {
         "schema_version": 1, "execution_id": claim.execution_id,
         "worker_id": worker_id, "lease_id": claim.lease_id,
         "command": command, "exit_code": exit_code,
         "artifact_path": artifact_rel, "artifact_sha256": digest,
         "status": evidence_status,
     }
+    try:
+        receipt = supervisor.register_observed_execution_receipt(
+            worker_id,
+            lease_id=claim.lease_id,
+            execution_id=claim.execution_id,
+            receipt=candidate_receipt,
+            artifact_path=artifact_rel,
+            artifact_sha256=digest,
+            target_fingerprint=state.target_fingerprint,
+        )
+    except audit_supervisor.SupervisorError as exc:
+        raise McpProtocolError(
+            "probe 执行期间 claim/目标/工件发生变化；输出已保存，不可用作通过证据"
+        ) from exc
     evidence = {
         "command": command, "exit_code": exit_code,
         "artifact_path": artifact_rel, "artifact_sha256": digest,
@@ -1483,6 +1971,10 @@ def handle_supervisor_run_sandboxed_probe(service: Any, arguments: Mapping[str, 
         "timestamp": time.time(), "worker_id": worker_id,
         "run_id": state.run_id, "round_no": claim.round_no,
         "lease_id": claim.lease_id, "status": evidence_status,
+        # 完整 cleanup 明细写在工件里，由 artifact_sha256 绑定；收据字段集是
+        # 权威契约（_EXECUTION_RECEIPT_FIELDS），不得为探针细节扩字段。
+        "cleanup_status": cleanup_status,
+        "recovery_required": recovery_required,
         "execution_receipt": receipt,
     }
     return {**result, "unit_ids": list(claim.unit_ids), "evidence": evidence}
@@ -1501,9 +1993,29 @@ def handle_supervisor_submit_finding(service: Any, arguments: Mapping[str, objec
     snapshot = supervisor.status()
     claims = getattr(snapshot, "claims", {}) or {}
     claim = claims.get(worker_key)
-    if claim is None or claim.state != "active":
+    if claim is None:
         raise McpProtocolError(
-            f"worker {worker_key} 当前无有效活跃租约 (state={getattr(claim, 'state', 'none')})，拒绝提交",
+            f"worker {worker_key} 当前无有效活跃租约 (state=none)，拒绝提交",
+            code=-32001,
+        )
+    # F-20261129（finding 通道顺序锁）：checkpoint 受理后 claim 转入 submitted，
+    # 原实现一律拒绝，worker 在 checkpoint 后补交的 finding 永远无法入账
+    # （2026-11-28 挖掘会话 6 条候选缺陷全部被此锁挡在账本外）。submitted 且
+    # 同轮、且已有真实 checkpoint 落账的 claim 走 append_verdict 追加通道
+    # （与 judge settle 逐单元 verdict 同构）；其余门禁（epoch/差分证据/意图
+    # 裁决）原样保留。
+    claim_state = getattr(claim, "state", "none")
+    if claim_state == "active":
+        append_verdict = False
+    elif (
+        claim_state == "submitted"
+        and getattr(claim, "round_no", None) == getattr(snapshot, "round_no", None)
+        and getattr(claim, "last_checkpoint_digest", None)
+    ):
+        append_verdict = True
+    else:
+        raise McpProtocolError(
+            f"worker {worker_key} 当前无有效活跃租约 (state={claim_state})，拒绝提交",
             code=-32001,
         )
     epoch = arguments.get("epoch")
@@ -1564,33 +2076,81 @@ def handle_supervisor_submit_finding(service: Any, arguments: Mapping[str, objec
     except Exception:
         pass
 
-    evidence_dict = {
-        fp: {
-            "command": "differential_verification",
-            "exit_code": 0,
-            "artifact_path": str(claim.artifact_root or "evidence.txt"),
-            "artifact_sha256": hashlib.sha256(exploit_resp.encode("utf-8")).hexdigest(),
-            "target_fingerprint": fp,
-            "timestamp": time.time(),
-            "worker_id": worker_key,
-            "run_id": str(getattr(snapshot, "run_id", "run")),
-            "round_no": claim.round_no,
-            "lease_id": claim.lease_id,
-            "status": "passed",
-            "assertion_differential": diff_evidence.get("assertion_differential", ""),
-        }
-    }
-
-    checkpoint_res = supervisor.record_checkpoint(
-        worker_id=worker_key,
-        findings=[finding_dict],
-        coverage={},
-        evidence=evidence_dict,
-        signatures=[],
-        notes={},
-        life_delta=0.0,
-        expected_revision=arguments.get("expected_revision"),
+    # A2（F-20261129）：证据必须落成真实普通文件——checkpoint 证据校验经
+    # confined_regular_file，目录路径必拒（原实现 artifact_path 直接指向
+    # artifact_root 目录，导致该通道从未能完整成功）。
+    artifact_root_rel = str(getattr(claim, "artifact_root", "") or "")
+    if not artifact_root_rel:
+        raise McpProtocolError(
+            "claim 缺少 artifact_root，无法落盘差分证据", code=-32602,
+        )
+    workspace_root = Path(
+        getattr(supervisor, "workspace_root", None)
+        or getattr(service, "root", Path.cwd())
     )
+    evidence_dir = workspace_root / artifact_root_rel
+    try:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        # 证据文件名只允许安全字符。fingerprint 契约是 <file>::<symbol>::<slug>，
+        # 原始前 16 字符可能含 "/"（原实现会写出不存在的嵌套目录并 ENOENT，
+        # 见 finding-bugx-submit-finding-name-），也绝不能把 "../" 带进路径。
+        # 保留可读前缀 + 短哈希防碰撞；原始指纹仍完整写入文件内容。
+        safe_prefix = re.sub(r"[^A-Za-z0-9_.-]", "_", fp)[:16].strip("._-")
+        if not safe_prefix:
+            safe_prefix = hashlib.sha256(fp.encode("utf-8")).hexdigest()[:16]
+        evidence_name = f"finding-evidence-{safe_prefix}.json"
+        evidence_path = evidence_dir / evidence_name
+        evidence_path.write_text(json.dumps({
+            "schema_version": 1,
+            "fingerprint": fp,
+            "worker_id": worker_key,
+            "lease_id": claim.lease_id,
+            "baseline_payload": base_p,
+            "exploit_payload": exploit_p,
+            "baseline_response": base_resp,
+            "exploit_response": exploit_resp,
+            "assertion_differential": diff_evidence.get("assertion_differential", ""),
+            "timestamp": time.time(),
+        }, ensure_ascii=False), encoding="utf-8")
+        os.chmod(evidence_path, 0o600)
+    except OSError as exc:
+        raise McpProtocolError(f"差分证据落盘失败: {exc}", code=-32602) from exc
+    evidence_rel = evidence_path.relative_to(workspace_root).as_posix()
+
+    # findings-only 提交（F-20261129）：coverage 由 worker 自身 checkpoint 已断言，
+    # 此处不重复断言——合成 evidence 无法满足「passed 必须绑定已观测 receipt」
+    # 校验（append 路径下 claim 非 running，register 通道同样关闭），而
+    # evidence 键又必须 ⊆ coverage 键。差分证据以审计文件形式落盘并挂进
+    # finding.evidence（真实 workspace 文件，过摄入侧 path 校验）。
+    claim_units = [str(u) for u in (getattr(claim, "unit_ids", None) or [])]
+    evidence_entries = [e for e in (finding_dict.get("evidence") or [])
+                        if isinstance(e, dict)]
+    evidence_entries.append({"path": evidence_rel, "line": 1})
+    finding_dict["evidence"] = evidence_entries
+    finding_dict["target_units"] = claim_units or [fp]
+    if claim_units:
+        finding_dict.setdefault("unit_id", claim_units[0])
+
+    try:
+        checkpoint_res = supervisor.submit_checkpoint(
+            worker_key,
+            findings=[finding_dict],
+            coverage={},
+            evidence={},
+            signatures=[],
+            notes={},
+            life_delta=0.0,
+            expected_revision=arguments.get("expected_revision"),
+            checkpoint_id=str(
+                arguments.get("checkpoint_id")
+                or f"submit-finding-{fp[:16]}-{claim.lease_id}"
+            ),
+            append_verdict=append_verdict,
+        )
+    except audit_supervisor.SupervisorError as exc:
+        feedback = getattr(exc, "evidence_feedback", None)
+        error_data = {"evidence_feedback": feedback} if isinstance(feedback, dict) and feedback else None
+        raise McpProtocolError(str(exc), code=-32602, data=error_data) from exc
     return {
         "status": "accepted",
         "finding_id": finding_dict["id"],
@@ -1626,6 +2186,11 @@ SUPERVISOR_HANDLERS: dict[str, Any] = {
     "bugx_supervisor_bind_context": handle_supervisor_bind_context,
     "bugx_supervisor_pull": handle_supervisor_pull,
     "bugx_supervisor_detach": handle_supervisor_detach,
+    "bugx_supervisor_merge_enqueue": handle_supervisor_merge_enqueue,
+    "bugx_supervisor_merge_process": handle_supervisor_merge_process,
+    "bugx_supervisor_merge_status": handle_supervisor_merge_status,
+    "bugx_supervisor_merge_land": handle_supervisor_merge_land,
+    "bugx_supervisor_file_leases": handle_supervisor_file_leases,
     "bugx_supervisor_finish": handle_supervisor_finish,
     "bugx_supervisor_fail": handle_supervisor_fail,
     "bugx_supervisor_recover": handle_supervisor_recover,

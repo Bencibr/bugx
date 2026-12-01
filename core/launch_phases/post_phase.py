@@ -273,34 +273,65 @@ def _reconcile_additive_plan_drift() -> dict[str, object]:
     except (OSError, ValueError, AttributeError, RuntimeError) as exc:
         return {"status": "drift", "detail": str(exc)}
     added = sorted(set(getattr(after, "coverage", {}) or {}) - before_units)
-    _refresh_acceptance_receipt_after_rebind()
     return {"status": "rebound", "added_count": len(added), "added": added}
 
 
-def _refresh_acceptance_receipt_after_rebind() -> None:
-    """重绑后刷新已存在的验收收据工件哈希（否则下次自检判哈希漂移）。"""
-    from core.launch_phases.post_receipt import refresh_receipt_supervisor_hash
+def _settlement_drain_stage(timeout: float | None) -> dict[str, object]:
+    """DOC-SETTLE：成为结算权威并等待 active_claims 排干（有界）。"""
+    from core.supervisor import settlement_sync as _settlement_sync
+
+    supervisor = get_supervisor()
+    host_id = f"{os.environ.get('BUGX_HOST', 'cli')}-post-{os.getpid()}"
+    request = supervisor.request_settlement(
+        host_id=host_id, drain_timeout_seconds=timeout,
+    )
+    if request.get("status") == "SETTLE_IN_PROGRESS":
+        return {"status": "settle_in_progress", **request}
+    settlement = request.get("settlement") or {}
+    try:
+        deadline = float(settlement.get("deadline") or 0.0)
+    except (TypeError, ValueError):
+        deadline = 0.0
+    while True:
+        snapshot = supervisor.status()
+        active = getattr(snapshot, "active_claims", None) or {}
+        if not active:
+            return {"status": "drained", "settlement": settlement}
+        now = time.time()
+        if now >= deadline:
+            return {
+                "status": "drain_timeout",
+                "settlement": settlement,
+                "peer_claims": sorted(
+                    str(getattr(claim, "worker_id", "")) for claim in active.values()
+                ),
+            }
+        print(
+            f"[post] drain: 等待 peer 排干 {len(active)} 个在途 claim"
+            f"（栅栏剩余 {max(0, int(deadline - now))}s）"
+        )
+        time.sleep(2.0)
+
+
+def _settle_post_cleanup(success: bool) -> None:
+    """post 退出时释放自己持有的结算栅栏（成功→settled，否则 aborted）。"""
+    from core.supervisor import settlement_sync as _settlement_sync
 
     try:
-        active = bugx_paths.require(resolve_project_root())
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError):
-        return
-    try:
-        refresh_receipt_supervisor_hash(
-            active.supervisor,
-            (
-                active.state_root / "acceptance-evidence-receipt.json",
-                active.lifecycle_root / "acceptance-evidence-receipt.json",
-            ),
+        supervisor = get_supervisor()
+        host_id = f"{os.environ.get('BUGX_HOST', 'cli')}-post-{os.getpid()}"
+        _settlement_sync.release_settlement(
+            supervisor, host_id=host_id, completed=success,
+            reason="post_exit",
         )
-    except (OSError, ValueError):
-        # 收据不存在或不可解析时无需刷新；写入失败不得阻断本轮结算。
+    except Exception:
         pass
 
 
 def post(
     final: bool = False, *, allow_incomplete: bool = False,
     allow_serial: bool = False, dry_run: bool = False,
+    drain: bool = False, drain_timeout: float | None = None,
     _post_attempt_token: object | None = None,
 ) -> int:
     """Own an attempt for direct calls or claim the dispatcher token once."""
@@ -333,8 +364,13 @@ def post(
                 final=final,
                 allow_incomplete=allow_incomplete,
                 allow_serial=allow_serial,
+                drain=drain,
+                drain_timeout=drain_timeout,
             )
         except BaseException as exc:
+            # DOC-SETTLE：异常退出同样要释放自己持有的结算栅栏，避免
+            # deadline 前的悬挂 barrier 卡住 peer 续领。
+            _settle_post_cleanup(False)
             exit_code = 130 if isinstance(exc, KeyboardInterrupt) else 1
             if isinstance(exc, SystemExit):
                 code = exc.code
@@ -343,6 +379,9 @@ def post(
             if owner:
                 post_observability.log_attempt_finished(exit_code)
             raise
+        # DOC-SETTLE：成功→settled；任何失败（含 rc=3 排干超时）→aborted，
+        # peer 恢复领单，共享产物未被改动。
+        _settle_post_cleanup(result == 0)
         if owner:
             post_observability.log_attempt_finished(result)
         return result
@@ -433,6 +472,7 @@ def _recovery_closeout_exemption_violation(
 def _post_impl(
     final: bool = False, *, allow_incomplete: bool = False,
     allow_serial: bool = False,
+    drain: bool = False, drain_timeout: float | None = None,
 ) -> int:
     # DES-06：``run_module_coverage`` 已下沉到共享层；``_round_result`` /
     # ``_record_polling_round`` / ``_continue_small_lifecycle`` / ``_continue_after_death``
@@ -484,6 +524,19 @@ def _post_impl(
     _begin_post_gate("lifecycle_open")
     if active_runtime.get("lifecycle_terminal"):
         return _fail_post("当前 Round 已结算，不能重复 post")
+    if (
+        final
+        and allow_incomplete
+        and active_runtime.get("polling_policy") == "auto"
+        and active_runtime.get("state") != "aborted"
+        and not active_runtime.get("lifecycle_stop_reason")
+    ):
+        return _fail_post(
+            "polling_policy=auto 下覆盖尚未完成，禁止用 `post --final --allow-incomplete` 提前封存退出；"
+            "请改用不带 `--final` 的 `bugx engine --root . post` 自动结算并开启下一 Round"
+            "（若确需人工中止，请先执行 `polling manual` 或 `abort`）。",
+            gate="lifecycle_open",
+        )
     _finish_post_gate("ok")
     serial_authorized = False
 
@@ -652,6 +705,24 @@ def _post_impl(
                 gate_status="error",
             )
         _finish_post_gate("ok")
+    # DOC-SETTLE：两阶段结算排干。--drain 时先成为结算权威并拉起栅栏
+    # （peer 的 pull/claim 收到 WAIT_SETTLE 停止续领），等 active_claims
+    # 排干后再走并发门禁；超时不回滚、以 rc=3 结构化退出（退出前释放栅栏）。
+    if drain:
+        _begin_post_gate("settlement_drain")
+        drain_result = _settlement_drain_stage(drain_timeout)
+        if drain_result.get("status") != "drained":
+            _finish_post_gate("wait")
+            print(
+                "[post] ⚠ 结算排干未完成："
+                + json.dumps(drain_result, ensure_ascii=False, sort_keys=True)
+            )
+            print(
+                "→ 保持/释放结算栅栏并由 peer 排干后重试；本轮不结算、不回滚"
+                "（共享产物未改动，无假收口）。"
+            )
+            return 3
+        _finish_post_gate("ok")
     _begin_post_gate("supervisor_parallel")
     try:
         gate_ok, gate = check_supervisor_gate()
@@ -780,6 +851,7 @@ def _post_impl(
         credited, lines, _gate_note = gate_confirmed_findings(
             active_runtime, findings_snapshot, snapshot_captured=True,
             allow_incomplete=allow_incomplete,
+            supervisor=get_supervisor(),
         )
         if credited is None:
             # DOC-195: 真实根因透传，拒绝将确认门禁或运行绑定失败折叠丢弃
@@ -945,7 +1017,25 @@ def _post_impl(
                     "  建议对已修复问题补充 修前/修后/决策链/commit，"
                     "避免同类问题下次从零排查。"
                 )
-        runtime = _record_polling_round(round_result)
+        _cov_units: list[str] = []
+        _fixed_count = 0
+        try:
+            _sup_st = get_supervisor().status()
+            _cov_units = [
+                u for u, s in (getattr(_sup_st, "coverage", {}) or {}).items()
+                if s == "covered"
+            ]
+            _fixed_count = sum(
+                1 for f in (getattr(_sup_st, "findings", []) or [])
+                if isinstance(f, dict) and f.get("fix_status") == "fixed"
+            )
+        except Exception:
+            pass
+        runtime = _record_polling_round(
+            round_result,
+            covered_units=_cov_units,
+            fixed_count=_fixed_count,
+        )
         draft_path = _write_fix_review_draft(runtime, round_result)
         needs_stop_reason = final and not runtime.get("lifecycle_stop_reason")
         if draft_path is not None or needs_stop_reason:
@@ -1030,9 +1120,15 @@ def _post_impl(
                 "即使 life 仍大于 0，也必须生成 Round 报告并停止。"
             )
         _begin_post_gate("lifecycle_finalize")
+        seal_outcome = "INCOMPLETE" if (final and allow_incomplete) else "COMPLETE"
+        seal_stop = runtime.get("lifecycle_stop_reason") or (
+            "coverage_incomplete" if allow_incomplete else "coverage_target_completed"
+        )
         try:
             lifecycle = _complete_lifecycle(
-                write_lifecycle_report(_lifecycle_report_state(runtime))
+                write_lifecycle_report(_lifecycle_report_state(runtime)),
+                outcome=seal_outcome,
+                stop_reason=seal_stop,
             )
         except (OSError, ValueError) as exc:
             return _fail_post(
@@ -1063,15 +1159,17 @@ def _post_impl(
         # DOC-154: 原子生成标准化验收凭证收据 (第 6 完成门)，必须在所有 runtime/todo 写入完成后计算哈希
         _begin_post_gate("acceptance_receipt")
         receipt_path = _write_acceptance_receipt(runtime, outcome=outcome)
-        if outcome == "COMPLETE":
-            if not receipt_path or not receipt_path.is_file():
-                return _fail_post("验收收据生成失败，拒绝以 COMPLETE 声明收官", gate="acceptance_receipt")
+        if outcome == "COMPLETE" and (not receipt_path or not receipt_path.is_file()):
+            return _fail_post("验收收据生成失败，拒绝以 COMPLETE 声明收官", gate="acceptance_receipt")
+        if receipt_path:
             verification = verify_acceptance_receipt(receipt_path)
             if not verification.get("verified"):
                 return _fail_post(
                     f"验收收据反向自检失败: {verification.get('reason')}",
                     gate="acceptance_receipt",
                 )
+        elif outcome != "COMPLETE":
+            print("[post] 验收收据未生成；终态保持非 COMPLETE，六工件完整性未获验收")
         _finish_post_gate("ok")
         return 0
     if isinstance(life, int) and life > 0:
@@ -1101,11 +1199,21 @@ def _post_impl(
             environment=detect_startup_environment(),
         )
     elif isinstance(life, int):
-        print("✝ Life life≤0：当前 Round 完成，开始生成 Round 报告。")
+        is_auto_policy = runtime.get("polling_policy") == "auto"
+        if not is_auto_policy:
+            print("✝ Life life≤0：当前 Round 完成，开始生成 Round 报告。")
+        else:
+            print("↻ 当前 Round 结算完成（life≤0），正在归档本轮并检查是否自动续轮。")
         _begin_post_gate("lifecycle_finalize")
+        seal_stop = runtime.get("lifecycle_stop_reason") or "life_exhausted"
+        seal_outcome = str(runtime.get("lifecycle_outcome") or "").upper() or (
+            "INCOMPLETE" if runtime.get("lifecycle_stop_reason") else "COMPLETE"
+        )
         try:
             lifecycle = _complete_lifecycle(
-                write_lifecycle_report(_lifecycle_report_state(runtime))
+                write_lifecycle_report(_lifecycle_report_state(runtime)),
+                outcome=seal_outcome,
+                stop_reason=seal_stop,
             )
         except (OSError, ValueError) as exc:
             return _fail_post(
@@ -1113,15 +1221,16 @@ def _post_impl(
                 gate_status="error",
             )
         _finish_post_gate("ok")
-        print(
-            f"✓ Round {lifecycle.get('lifecycle_no', '?')} 测试报告已生成："
-            f"{lifecycle.get('lifecycle_last_report')}"
-        )
-        print(
-            f"  Round 累计有效 Bug："
-            f"{lifecycle.get('lifecycle_credited_total', 0)} 条；"
-            f"Life：{lifecycle.get('lifecycle_cycles_completed', 0)} 个。"
-        )
+        if not is_auto_policy:
+            print(
+                f"✓ Round {lifecycle.get('lifecycle_no', '?')} 测试报告已生成："
+                f"{lifecycle.get('lifecycle_last_report')}"
+            )
+            print(
+                f"  Round 累计有效 Bug："
+                f"{lifecycle.get('lifecycle_credited_total', 0)} 条；"
+                f"Life：{lifecycle.get('lifecycle_cycles_completed', 0)} 个。"
+            )
         refresh_audit_todo(lifecycle, "round-completed")
         refresh_startup_todo(
             "report",
@@ -1137,7 +1246,17 @@ def _post_impl(
         else:
             _finish_post_gate("blocked")
         if transition == "continued":
-            print("↻ 已启用自动续轮：当前 Round 完成，下一 Round 已启动。")
+            next_rt = load_runtime()
+            print(
+                f"↻ 已启用自动续轮：Round {lifecycle.get('lifecycle_no', '?')} 已归档，"
+                f"Round {next_rt.get('lifecycle_no', '?')}（{next_rt.get('lifecycle_id', '?')}）已启动；"
+                "请立即继续执行下一 Round 完成全部覆盖，不得在此停止或等待用户输入。"
+            )
+            print(
+                f"next_action=CONTINUE_NEXT_ROUND "
+                f"next_lifecycle_id={next_rt.get('lifecycle_id', '')} "
+                f"next_run_id={next_rt.get('run_id', '')}"
+            )
             refresh_startup_todo(
                 "mining",
                 reason="已按 auto 策略启动下一 Round，继续漏洞挖掘",
@@ -1201,15 +1320,19 @@ def _post_impl(
                 runtime,
                 outcome=receipt_outcome,
             )
-            if receipt_outcome in ("COMPLETE", "COMPLETE_WITH_FINDINGS"):
-                if not receipt_path or not receipt_path.is_file():
-                    return _fail_post("验收收据生成失败，拒绝以 COMPLETE 声明收官", gate="acceptance_receipt")
+            if receipt_outcome in ("COMPLETE", "COMPLETE_WITH_FINDINGS") and (
+                not receipt_path or not receipt_path.is_file()
+            ):
+                return _fail_post("验收收据生成失败，拒绝以 COMPLETE 声明收官", gate="acceptance_receipt")
+            if receipt_path:
                 verification = verify_acceptance_receipt(receipt_path)
                 if not verification.get("verified"):
                     return _fail_post(
                         f"验收收据反向自检失败: {verification.get('reason')}",
                         gate="acceptance_receipt",
                     )
+            elif receipt_outcome == "BLOCKED":
+                print("[post] 验收收据未生成；终态保持 BLOCKED，六工件完整性未获验收")
             _finish_post_gate("ok")
     if exit_code:
         set_last_post_failure(

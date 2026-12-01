@@ -200,10 +200,15 @@ def write_lifecycle_report(state: dict) -> str:
     cumulative_findings = sum(int(h.get("findings_total", 0) or 0) for h in history) + total_findings
     cumulative_credited = sum(int(h.get("credited_total", 0) or 0) for h in history) + credited
     cumulative_fraud = sum(int(h.get("fraud_total", 0) or 0) for h in history) + fraud
-    # 覆盖维度（占位：真实维度由 coverage_status 驱动，此处至少保证结构化字段存在）
+    # 覆盖维度：口径与 status/coverage 统一（summarize_coverage 单一真源）。
+    from core.supervisor.observability import summarize_coverage
+
     coverage = state.get("coverage") or {}
-    covered_cnt = sum(1 for v in coverage.values() if v in {"covered", "covered_with_findings", "covered_no_finding"}) if coverage else 0
-    pending_cnt = len(coverage) - covered_cnt if coverage else 0
+    coverage_summary = summarize_coverage(coverage)
+    covered_cnt = int(coverage_summary["covered"])
+    terminal_cnt = int(coverage_summary["terminal"])
+    processed_cnt = int(coverage_summary["processed"])
+    pending_cnt = int(coverage_summary["pending"])
     # 同步状态（Life 项目级、Round 全局级）；没有边界记录时才回退到
     # 旧的总状态，避免把一次 project 同步误报为 global 已完成。
     boundaries = state.get("sync_boundaries") or {}
@@ -251,7 +256,7 @@ def write_lifecycle_report(state: dict) -> str:
         "### 结构化摘要（DOC-011 §10.2）",
         f"- session_id: `{session_id}` | round_id: `{round_id}` | round_no: `{round_no}` | previous_round_id: `{previous_round_id or 'null'}` | final_round_candidate: `{str(final_round_candidate).lower()}`",
         f"- 增量: findings={total_findings} credited={credited} fraud={fraud} | 累计: findings={cumulative_findings} credited={cumulative_credited} fraud={cumulative_fraud}",
-        f"- 覆盖: 单元总数 {len(coverage)} 已覆盖 {covered_cnt} 待处理 {pending_cnt} | 声明维度: 清单/静态/业务链路/动态/证据/修复验证/风险",
+        f"- 覆盖: 单元总数 {coverage_summary['total']} 已挖掘(covered) {covered_cnt} 已处理(processed) {processed_cnt} 终态 {terminal_cnt} 待处理 {pending_cnt} | 声明维度: 清单/静态/业务链路/动态/证据/修复验证/风险",
         f"- 覆盖债务: pending={pending_cnt} | 停止推荐: {state.get('lifecycle_stop_reason') or 'none'}",
         f"- 同步: Life项目级 {sync_project} | Round全局级 {sync_global} | receipt/outbox 见 lifecycle/sync",
         f"- 共享初始态: `{share_initial}` | 实际共享选择、receipt 与 outbox 属于独立共享操作，不回写已封存报告",
@@ -345,8 +350,10 @@ def write_lifecycle_report(state: dict) -> str:
             "fraud": cumulative_fraud,
         },
         "coverage": {
-            "total_units": len(coverage),
+            "total_units": int(coverage_summary["total"]),
             "covered": covered_cnt,
+            "terminal": terminal_cnt,
+            "processed": processed_cnt,
             "pending": pending_cnt,
         },
         "sync": {

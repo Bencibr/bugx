@@ -488,11 +488,11 @@ def handle_test_verify(service: Any, arguments: Mapping[str, object]) -> dict[st
         raise McpProtocolError(f"test_target 过长（>{MAX_COMMAND_LENGTH}）", code=-32602)
     if re.search(r"\brm\s+-rf\s+[/~]", test_target):
         raise McpProtocolError("test_target 包含高危全盘删除指令", code=-32602)
-    from core.planning import test_capability_verifier
+    from core.planning import suite_capability_verifier
     # 协议层先做入口白名单校验：只有 Python 解释器可以作为测试入口，
     # ``sh -c ...`` 一类可执行名在这里就被拒绝（返回 -32602 而非执行失败）。
     try:
-        normalized_target = test_capability_verifier.normalize_test_command(test_target)
+        normalized_target = suite_capability_verifier.normalize_test_command(test_target)
     except ValueError as exc:
         raise McpProtocolError(str(exc), code=-32602) from exc
     target_file = (service.root / target_path_str).resolve()
@@ -517,7 +517,7 @@ def handle_test_verify(service: Any, arguments: Mapping[str, object]) -> dict[st
             raise McpProtocolError("operators 必须是列表", code=-32602)
         operators = [str(op) for op in operators]
     try:
-        summary = test_capability_verifier.verify_test_capability(
+        summary = suite_capability_verifier.verify_test_capability(
             target_path=target_file,
             test_target=normalized_target,
             max_mutants=max_mutants,
@@ -553,9 +553,9 @@ def handle_test_mutate(service: Any, arguments: Mapping[str, object]) -> dict[st
         if not isinstance(operators, list):
             raise McpProtocolError("operators 必须是列表", code=-32602)
         operators = [str(op) for op in operators]
-    from core.planning import test_capability_verifier
+    from core.planning import suite_capability_verifier
     try:
-        mutator = test_capability_verifier.SemanticMutator(target_file)
+        mutator = suite_capability_verifier.SemanticMutator(target_file)
         mutants = mutator.generate_mutants(max_mutants=max_mutants, operators=operators)
         return {
             "status": "ok",

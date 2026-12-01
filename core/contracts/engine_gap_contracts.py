@@ -2,7 +2,7 @@
 """DOC-114 的小型运行契约：证据、候选去重、harness、oracle 与测试资产。
 
 只使用标准库。这里不启动服务、不执行命令；它只生成/校验受控元数据，真正的
-执行仍由已有 Supervisor 和 test_capability_verifier 负责。
+执行仍由已有 Supervisor 和 suite_capability_verifier 负责。
 """
 
 from __future__ import annotations

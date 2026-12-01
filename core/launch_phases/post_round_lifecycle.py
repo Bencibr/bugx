@@ -12,6 +12,7 @@ import time
 import uuid
 from contextvars import ContextVar
 from pathlib import Path
+from collections.abc import Iterable
 from typing import Any
 
 from core.launch_phases.common import (
@@ -238,8 +239,13 @@ def runtime_transaction(sync_active: dict | None = None):
             sync_active.update(state)
 
 
-def record_polling_round(result: dict) -> dict:
-    """记录一个 Life，并把发现累计到当前 Round。"""
+def record_polling_round(
+    result: dict,
+    *,
+    covered_units: Iterable[str] | None = None,
+    fixed_count: int = 0,
+) -> dict:
+    """记录一个 Life，并把发现与净覆盖推进累计到当前 Round。"""
     stop_fn = _get_pp_attr("_lifecycle_stop_reason", lifecycle_stop_reason)
     load_fn = _get_pp_attr("load_runtime", load_runtime)
     save_fn = _get_pp_attr("save_runtime", save_runtime)
@@ -275,8 +281,14 @@ def record_polling_round(result: dict) -> dict:
         state["lifecycle_fraud_total"] += int(result.get("fraud", 0))
         state["lifecycle_last_life"] = result.get("life_after")
         credited = int(result.get("credited", 0))
+        seen = {str(u) for u in (state.get("polling_covered_units_seen") or ()) if str(u)}
+        current_covered = {str(u) for u in (covered_units or ()) if str(u)}
+        new_covered = current_covered - seen
+        if new_covered:
+            state["polling_covered_units_seen"] = sorted(seen | new_covered)
+        has_progress = (credited > 0) or bool(new_covered) or (int(fixed_count or 0) > 0)
         state["lifecycle_no_progress_cycles"] = (
-            0 if credited > 0
+            0 if has_progress
             else int(state.get("lifecycle_no_progress_cycles", 0)) + 1
         )
         state["lifecycle_stop_reason"] = (
@@ -687,6 +699,9 @@ def continue_after_death() -> str:
         stop_fn(stop_reason)
         return f"stopped-{stop_reason}"
 
+    cov_complete = False
+    covered_units: set[str] = set()
+    round_fixed = 0
     sup = None
     try:
         sup_fn = _get_pp_attr("_supervisor", _get_pp_attr("get_supervisor", get_supervisor))
@@ -706,6 +721,15 @@ def continue_after_death() -> str:
                 cov_complete = bool(getattr(sup.status(), "coverage_complete", False))
 
             st = sup.status()
+            covered_units = {
+                str(u)
+                for u, s in (getattr(st, "coverage", {}) or {}).items()
+                if s == "covered" and str(u)
+            }
+            round_fixed = sum(
+                1 for f in (getattr(st, "findings", []) or [])
+                if isinstance(f, dict) and f.get("fix_status") == "fixed"
+            )
             fc = _get_pp_attr("finding_confirmation", finding_confirmation)
             root_fn = _get_pp_attr("resolve_project_root", resolve_project_root)
             open_findings = fc.open_findings(
@@ -736,12 +760,47 @@ def continue_after_death() -> str:
                 event_fn(state, "warning", time.time(), f"supervisor_status_failed: {exc}")
                 save_fn(state)
 
+    # P1'/P2': Polling 级连续零进展统计（绑定 lifecycle_id 幂等去重，仅计入首次覆盖单元/有效发现/已修复）。
+    current_lifecycle_id = state.get("lifecycle_id")
+    with lock_fn():
+        state = load_fn()
+        if current_lifecycle_id is None or state.get("polling_last_settled_lifecycle_id") != current_lifecycle_id:
+            seen_units = {str(u) for u in (state.get("polling_covered_units_seen") or ()) if str(u)}
+            new_covered = covered_units - seen_units
+            if new_covered:
+                state["polling_covered_units_seen"] = sorted(seen_units | new_covered)
+            round_had_progress = (
+                int(state.get("lifecycle_credited_total", 0) or 0) > 0
+                or bool(new_covered)
+                or round_fixed > 0
+            )
+            state["polling_no_progress_rounds"] = (
+                0 if round_had_progress
+                else int(state.get("polling_no_progress_rounds", 0) or 0) + 1
+            )
+            if current_lifecycle_id is not None:
+                state["polling_last_settled_lifecycle_id"] = current_lifecycle_id
+            save_fn(state)
+
     is_daemon = bool(state.get("daemon") or os.environ.get("BUGX_DAEMON") == "1")
-    if not is_daemon and not autonomous:
+    if not is_daemon and not autonomous and cov_complete:
         if (state.get("lifecycle_auto_started")
                 and state.get("lifecycle_credited_total", 0) == 0):
             stop_fn("auto_lifecycle_zero_findings")
             return "stopped-zero-findings"
+
+    max_no_prog_rounds = _get_pp_attr("LIFECYCLE_MAX_NO_PROGRESS_CYCLES", LIFECYCLE_MAX_NO_PROGRESS_CYCLES)
+    if (
+        not cov_complete
+        and int(state.get("polling_no_progress_rounds", 0) or 0) >= int(max_no_prog_rounds)
+    ):
+        stop_fn("no_valid_progress")
+        return "stopped-no_valid_progress"
+
+    max_polling_rounds = _get_pp_attr("LIFECYCLE_MAX_SMALL_CYCLES", LIFECYCLE_MAX_SMALL_CYCLES)
+    if int(state.get("lifecycle_no", 0) or 0) >= int(max_polling_rounds):
+        stop_fn("max_small_lifecycle_cycles")
+        return "stopped-max_small_lifecycle_cycles"
 
     try:
         from core.runtime.interaction import try_get_preset_runtime_config

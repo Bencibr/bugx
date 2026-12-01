@@ -6,19 +6,21 @@
 
 from __future__ import annotations
 
-import hashlib
-import html
 import http.server
+import ipaddress
 import json
-import sys
+import re
+import secrets
+import socket
 import socketserver
+import sys
 import tempfile
 import threading
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Optional
-from urllib.parse import parse_qs, urlparse
+from typing import Any, Optional, Sequence
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from .formal_report_builder import FormalExecutiveReportBuilder
 from .models import ProjectConfig, ProjectWorkspaceInfo, ReportDataBundle
@@ -178,17 +180,9 @@ class _ProjectRegistry:
                 auto_heal=True,
             ),
         )
-        from datetime import datetime, timezone
-        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        self._sync_logs.append({
-            "timestamp": now_str,
-            "project_id": "bugx-core",
-            "action": "SYNC_BIDIRECTIONAL",
-            "status": "SUCCESS",
-            "files_synced": 42,
-            "receipt_sha256": "8a7c29b01f3e71d4",
-            "message": "本地变更与云端知识飞轮对齐完成，0 冲突",
-        })
+        # 同步回执属审计证据，禁止以字面量预置：此处曾硬编码一条伪装成
+        # "双向同步成功、42 个文件、零冲突"的记录并带伪造摘要，被看板 recent_logs
+        # 直接渲染给用户。条目只允许由真实发生的同步动作经 _record_sync_log 追加。
 
     def list_projects(self) -> list[dict[str, Any]]:
         return [p.to_dict() for p in self._projects.values()]
@@ -240,32 +234,34 @@ class _ProjectRegistry:
             return None
         from datetime import datetime, timezone
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        p.last_sync = "刚刚 (Just now)"
-        p.status = "SYNCED"
-        seal = hashlib.sha256(f"{project_id}:{now_str}".encode("utf-8")).hexdigest()[:16]
         receipt = {
             "project_id": project_id,
-            "status": "ok",
-            "synced": True,
+            "status": "error",
+            "synced": False,
             "sync_time": now_str,
-            "receipt_sha256": seal,
-            "files_scanned": p.surfaces,
-            "local_watcher_active": p.config.local_watcher,
-            "cloud_synced": p.config.cloud_sync,
-            "message": f"项目 {p.name} 本地与云端知识飞轮同步成功！",
+            "message": f"项目 {p.name} 未配置真实 CloudClient，未执行远端同步。",
         }
+        self._record_sync_log("SYNC_TRIGGER", receipt)
+        return receipt
+
+    def _record_sync_log(self, action: str, receipt: dict[str, Any]) -> None:
+        """把真实发生的同步结果追加进看板账本（回执由载荷自算，不落字面量）。"""
+        import hashlib
+        import json
+
         self._sync_logs.insert(0, {
-            "timestamp": now_str,
-            "project_id": project_id,
-            "action": "SYNC_TRIGGER",
-            "status": "SUCCESS",
-            "files_synced": p.surfaces,
-            "receipt_sha256": seal,
-            "message": receipt["message"],
+            "timestamp": str(receipt.get("sync_time") or ""),
+            "project_id": str(receipt.get("project_id") or ""),
+            "action": action,
+            "status": str(receipt.get("status") or "error").upper(),
+            "synced": bool(receipt.get("synced")),
+            "receipt_sha256": hashlib.sha256(
+                json.dumps(receipt, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest(),
+            "message": str(receipt.get("message") or ""),
         })
         if len(self._sync_logs) > 50:
-            self._sync_logs = self._sync_logs[:50]
-        return receipt
+            del self._sync_logs[50:]
 
     def add_project(self, name: str, path_str: str, languages: Optional[list[str]] = None) -> ProjectWorkspaceInfo:
         import re
@@ -301,10 +297,6 @@ class _ProjectRegistry:
         }
 
 
-_PROJECT_REGISTRY = _ProjectRegistry()
-
-
-
 try:
     import core.report_engine.workbench_assets as _wba
     import core.report_engine.projects_assets as _pja
@@ -321,25 +313,445 @@ _PROJECTS_JS = _pja._PROJECTS_JS
 _SYNC_CSS = _pja._SYNC_CSS
 
 
-class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
-    """双轨报告、项目控制台与 Security Workbench API 请求处理器。"""
+_MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
+_AUTH_COOKIE_NAME = "bugx_token"
+_TOKEN_PATTERN = re.compile(r"^[!-~]{16,255}$")
+_CONTENT_LENGTH_PATTERN = re.compile(r"[0-9]{1,10}")
+_BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_REJECTION_STATUS_TEXT = {
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    408: "Request Timeout",
+    413: "Content Too Large",
+}
 
+
+class RequestRejected(RuntimeError):
+    """Fail-closed HTTP rejection raised by the pre-dispatch security gate."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(f"{status}: {message}")
+        self.status = status
+        self.message = message
+
+
+def _single_header(headers: Any, name: str) -> Optional[str]:
+    """Return one header value; duplicates are an attack surface, not a merge."""
+    try:
+        values = headers.get_all(name, [])
+    except AttributeError:
+        values = [headers.get(name)] if headers.get(name) is not None else []
+    if len(values) > 1:
+        raise RequestRejected(400, f"Duplicate {name} header")
+    if not values:
+        return None
+    return values[0]
+
+
+def _normalise_hostname(value: str) -> str:
+    """Canonicalise a hostname/IP so Host and Origin compare on identical tokens."""
+    if not value or any(ord(char) < 33 or char.isspace() for char in value):
+        raise ValueError("invalid hostname")
+    if "%" in value:
+        raise ValueError("scoped IPv6 zone ids are not supported")
+    try:
+        return ipaddress.ip_address(value).compressed
+    except ValueError:
+        pass
+    try:
+        return value.encode("idna").decode("ascii").casefold().rstrip(".")
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("invalid hostname") from exc
+
+
+def _parse_authority(authority: str, *, default_port: int) -> tuple[str, int]:
+    """Split ``host[:port]`` into a canonical hostname and explicit port flag."""
+    if (
+        not authority
+        or authority.endswith(":")
+        or any(char in authority for char in "/?#@,\\")
+        or any(char.isspace() for char in authority)
+    ):
+        raise ValueError("invalid authority")
+    try:
+        parsed = urlsplit("//" + authority)
+        if parsed.path or parsed.query or parsed.fragment or not parsed.hostname:
+            raise ValueError("invalid authority")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("authority credentials are not allowed")
+        hostname = _normalise_hostname(parsed.hostname)
+        explicit_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("invalid authority") from exc
+    if explicit_port is None:
+        return hostname, default_port
+    if not 1 <= explicit_port <= 65535:
+        raise ValueError("invalid port")
+    return hostname, explicit_port
+
+
+def _parse_origin(value: str) -> tuple[str, str, int]:
+    """Parse an ``Origin``/base URL into ``(scheme, hostname, port)`` exactly."""
+    try:
+        parsed = urlsplit(value.strip())
+        scheme = parsed.scheme.casefold()
+        if scheme not in {"http", "https"}:
+            raise ValueError("unsupported scheme")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError("credentials are not allowed")
+        if parsed.path not in {"", "/"} or parsed.query or parsed.fragment:
+            raise ValueError("origin must not carry a path, query or fragment")
+        hostname, port = _parse_authority(
+            parsed.netloc, default_port=443 if scheme == "https" else 80,
+        )
+        return scheme, hostname, port
+    except ValueError as exc:
+        raise ValueError(f"invalid origin {value!r}: {exc}") from exc
+
+
+def _format_origin(origin: tuple[str, str, int]) -> str:
+    scheme, hostname, port = origin
+    default_port = 443 if scheme == "https" else 80
+    host = f"[{hostname}]" if ":" in hostname else hostname
+    suffix = "" if port == default_port else f":{port}"
+    return f"{scheme}://{host}{suffix}"
+
+
+def _is_loopback_host(host: str) -> bool:
+    candidate = host.strip().strip("[]").casefold().rstrip(".")
+    if candidate == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(candidate).is_loopback
+    except ValueError:
+        return False
+
+
+class ReportSecurityContext:
+    """One server instance's authentication and browser-request policy.
+
+    The capability token is minted here, before the socket starts listening, and
+    never leaves the process except through the CLI URL fragment and the
+    bootstrap ``Set-Cookie``. Instances are per-server on purpose: two report
+    servers running in one process must not share a token or an origin policy.
+    """
+
+    def __init__(
+        self,
+        host: str,
+        allowed_origins: Optional[Sequence[str]] = None,
+        *,
+        request_timeout: float = 30.0,
+    ) -> None:
+        if not host or any(char.isspace() or char in "/?#@%" for char in host):
+            raise ValueError(f"invalid report server host: {host!r}")
+        self.bind_host = host
+        self.loopback = _is_loopback_host(host)
+        try:
+            self.explicit_origins = tuple(
+                _parse_origin(value) for value in (allowed_origins or ())
+            )
+        except ValueError as exc:
+            raise ValueError(str(exc)) from exc
+        if not self.loopback and not self.explicit_origins:
+            raise ValueError(
+                "refusing to listen on non-loopback host "
+                f"{host!r} without an explicit --origin allow-list"
+            )
+        self.token = secrets.token_urlsafe(32)
+        if not _TOKEN_PATTERN.fullmatch(self.token):
+            raise ValueError("generated capability token is not cookie-safe")
+        self.request_timeout = float(request_timeout)
+        self.allowed_origins: set[tuple[str, str, int]] = set()
+        self.allowed_hosts: set[tuple[str, int]] = set()
+        self.public_base_url = ""
+        self.bound_port: Optional[int] = None
+
+    def bind(self, port: int) -> None:
+        """Finalise host/origin allow-lists once the real listening port is known."""
+        if not 1 <= int(port) <= 65535:
+            raise ValueError("invalid listening port")
+        self.bound_port = int(port)
+        if self.loopback:
+            self.allowed_origins = {
+                ("http", "127.0.0.1", self.bound_port),
+                ("http", "localhost", self.bound_port),
+                ("http", "::1", self.bound_port),
+            }
+        self.allowed_origins.update(self.explicit_origins)
+        self.allowed_hosts = {
+            (hostname, origin_port) for _, hostname, origin_port in self.allowed_origins
+        }
+        try:
+            bind_ip = ipaddress.ip_address(self.bind_host.strip().strip("[]"))
+        except ValueError:
+            bind_ip = None
+        if bind_ip is not None and not bind_ip.is_unspecified:
+            self.allowed_hosts.add((bind_ip.compressed, self.bound_port))
+        elif self.bind_host.strip().strip("[]").casefold() == "localhost":
+            self.allowed_hosts.update({
+                ("localhost", self.bound_port),
+                ("127.0.0.1", self.bound_port),
+                ("::1", self.bound_port),
+            })
+        bind_name = self.bind_host.strip().strip("[]").casefold().rstrip(".")
+        if self.loopback:
+            # loopback 监听时，操作者真正可达的地址就是绑定地址；``--origin``
+            # 只作为浏览器侧的 Origin 白名单，不会把入口 URL 指到不可达的域名。
+            if bind_name == "localhost":
+                public_origin: tuple[str, str, int] = ("http", "localhost", self.bound_port)
+            else:
+                try:
+                    public_host = ipaddress.ip_address(bind_name).compressed
+                except ValueError:
+                    public_host = "127.0.0.1"
+                public_origin = ("http", public_host, self.bound_port)
+        else:
+            public_origin = self.explicit_origins[0]
+        self.public_base_url = _format_origin(public_origin)
+
+    # -- policy decisions ---------------------------------------------------
+    def check_host(self, host_header: Optional[str]) -> None:
+        """DNS-rebinding guard: the authority must be one this server answers as."""
+        if host_header is None:
+            raise RequestRejected(400, "Host header is required")
+        try:
+            implicit = ":" not in host_header.rsplit("]", 1)[-1]
+            hostname, port = _parse_authority(host_header, default_port=80)
+        except ValueError as exc:
+            raise RequestRejected(400, "Invalid Host header") from exc
+        candidates = {(hostname, port)}
+        if implicit:
+            # ``Host: example`` carries no port; the canonical port is the origin
+            # default for its scheme, matching how Origin values are normalised.
+            candidates |= {(hostname, 80), (hostname, 443)}
+        if not candidates & self.allowed_hosts:
+            raise RequestRejected(403, "Host is not allowed")
+
+    def check_origin(self, origin_header: Optional[str]) -> Optional[tuple[str, str, int]]:
+        """Exact scheme/host/port Origin match; absence is decided by the caller."""
+        if origin_header is None:
+            return None
+        try:
+            origin = _parse_origin(origin_header)
+        except ValueError as exc:
+            raise RequestRejected(403, "Origin is not allowed") from exc
+        if origin not in self.allowed_origins:
+            raise RequestRejected(403, "Origin is not allowed")
+        return origin
+
+    def match_credential(self, candidate: str) -> bool:
+        return bool(candidate) and secrets.compare_digest(candidate, self.token)
+
+    def session_cookie(self, *, secure: bool) -> str:
+        cookie = (
+            f"{_AUTH_COOKIE_NAME}={self.token}; Path=/; HttpOnly; SameSite=Strict"
+        )
+        return f"{cookie}; Secure" if secure else cookie
+
+    def browser_url(self, path: str = "/") -> str:
+        """URL handed to the operator: fragment only, never a query parameter."""
+        if not path.startswith("/"):
+            path = "/" + path
+        return f"{self.public_base_url}{path}#bugx_token={self.token}"
+
+
+class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
+    """双轨报告、项目控制台与 Security Workbench API 请求处理器。
+
+    安全边界集中在 ``parse_request`` 这一个 pre-dispatch 入口：Host/Origin 校验、
+    凭据匹配、4 MiB 请求体预算与截断检测全部在路由分发之前完成。新增任何
+    ``do_*`` 方法或 WebUI 路由都自动被门禁覆盖，无需重复写 if。
+    """
+
+    security_context: ReportSecurityContext
     bundle: ReportDataBundle
     formal_html: str
     visual_html: str
-    registry: _ProjectRegistry = _PROJECT_REGISTRY
-    webui_handler: Optional[Any] = None
+    registry: _ProjectRegistry
+    webui_handler: Optional[Any]
+
+    # 服务器身份不暴露 Python/HTTP 库版本。
+    server_version = "BugX"
+    sys_version = ""
 
     def setup(self) -> None:
         super().setup()
-        if _DualTrackHTTPHandler.webui_handler is None:
-            # 惰性解析：此刻 ``core.webui`` 早已初始化完毕（见文件头注释的环）。
-            handler_cls = _resolve_webui_handler()
-            if handler_cls is not None:
-                _DualTrackHTTPHandler.webui_handler = handler_cls(
-                    current_workspace=Path.cwd(),
+        self.connection.settimeout(self.server.security_context.request_timeout)
+        self.security_context = self.server.security_context
+        self.bundle = self.server.bundle
+        self.formal_html = self.server.formal_html
+        self.visual_html = self.server.visual_html
+        self.registry = self.server.registry
+        # ``core.webui`` 存在导入环，因此服务器构造时才惰性解析 handler；
+        # 解析失败只会让 WebUI 路由 404，安全门禁仍然完整生效。
+        self.webui_handler = self.server.webui_handler
+        self._cached_body = b""
+        self._request_origin: Optional[tuple[str, str, int]] = None
+        self._auth_method: Optional[str] = None
+        self._validated = False
+
+    # ------------------------------------------------------------------ gate
+    def _is_public(self) -> bool:
+        """Minimal anonymous surface: liveness probe and the secret-free shell."""
+        if self.command != "GET":
+            return False
+        try:
+            parsed = urlsplit(self.path)
+        except ValueError as exc:
+            raise RequestRejected(400, "Invalid request target") from exc
+        if parsed.path == "/api/health":
+            return True
+        # 报告投影（?view=...）与 /workbench、/formal 等一律属于敏感 HTML。
+        if any(parse_qs(parsed.query, keep_blank_values=True).get("view", [])):
+            return False
+        if self.webui_handler is None:
+            return False
+        try:
+            return bool(self.webui_handler.is_public_static_request(self.path))
+        except Exception:
+            return False
+
+    def _credential_candidates(self) -> list[tuple[str, str]]:
+        """Collect header/bearer/cookie credentials only; query tokens never count."""
+        candidates: list[tuple[str, str]] = []
+        authorization = _single_header(self.headers, "Authorization")
+        if authorization is not None:
+            scheme, separator, value = authorization.partition(" ")
+            if (
+                not separator
+                or scheme.casefold() != "bearer"
+                or not value
+                or any(char.isspace() for char in value)
+            ):
+                raise RequestRejected(400, "Invalid Authorization header")
+            candidates.append(("header", value.strip()))
+
+        header_token = _single_header(self.headers, "X-BugX-Token")
+        if header_token is not None:
+            candidates.append(("header", header_token.strip()))
+
+        for raw_cookie in self.headers.get_all("Cookie", []):
+            for part in raw_cookie.split(";"):
+                name, separator, value = part.strip().partition("=")
+                if name != _AUTH_COOKIE_NAME:
+                    continue
+                if not separator:
+                    raise RequestRejected(400, "Invalid authentication cookie")
+                candidates.append(("cookie", value.strip()))
+        return candidates
+
+    def _validate_request(self) -> None:
+        """Single pre-dispatch guard for every request on this server."""
+        if self._validated:
+            return
+        if self.command == "CONNECT":
+            raise RequestRejected(405, "CONNECT is not supported")
+
+        try:
+            parsed_target = urlsplit(self.path)
+        except ValueError as exc:
+            raise RequestRejected(400, "Invalid request target") from exc
+        if parsed_target.scheme or parsed_target.netloc or not parsed_target.path.startswith("/"):
+            raise RequestRejected(400, "Absolute request targets are not supported")
+
+        self.security_context.check_host(_single_header(self.headers, "Host"))
+        self._request_origin = self.security_context.check_origin(
+            _single_header(self.headers, "Origin")
+        )
+
+        if _single_header(self.headers, "Transfer-Encoding") is not None:
+            raise RequestRejected(400, "Transfer-Encoding is not supported")
+        length_header = _single_header(self.headers, "Content-Length")
+        if length_header is None:
+            content_length = 0
+        elif _CONTENT_LENGTH_PATTERN.fullmatch(length_header) is None:
+            raise RequestRejected(400, "Invalid Content-Length")
+        else:
+            content_length = int(length_header)
+        if content_length > _MAX_REQUEST_BODY_BYTES:
+            raise RequestRejected(413, "Request body exceeds the 4 MiB limit")
+        if self.command not in _BODY_METHODS and content_length:
+            raise RequestRejected(400, "Request body is not allowed for this method")
+        self._content_length = content_length
+
+        if not self._is_public():
+            candidates = self._credential_candidates()
+            distinct = {value for _, value in candidates}
+            if len(distinct) > 1:
+                raise RequestRejected(400, "Conflicting authentication credentials")
+            credential = distinct.pop() if distinct else ""
+            if credential and not _TOKEN_PATTERN.fullmatch(credential):
+                raise RequestRejected(401, "Authentication required")
+            if not self.security_context.match_credential(credential):
+                raise RequestRejected(401, "Authentication required")
+            self._auth_method = candidates[0][0]
+            if (
+                self.command in _BODY_METHODS
+                and self._auth_method == "cookie"
+                and self._request_origin is None
+            ):
+                raise RequestRejected(
+                    403, "Origin header is required for cookie-authenticated writes"
                 )
-        self.webui_handler = _DualTrackHTTPHandler.webui_handler
+
+        self._validated = True
+
+    def _reject(self, exc: RequestRejected) -> None:
+        self.close_connection = True
+        payload = json.dumps(
+            {"status": "error", "error": exc.message}, ensure_ascii=False
+        ).encode("utf-8")
+        try:
+            self.send_response(exc.status, _REJECTION_STATUS_TEXT.get(exc.status, "Forbidden"))
+            self.send_header("Connection", "close")
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+    def handle_expect_100(self) -> bool:
+        try:
+            self._validate_request()
+        except RequestRejected as exc:
+            self._reject(exc)
+            return False
+        self.send_response_only(100)
+        self.end_headers()
+        return True
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        try:
+            self._validate_request()
+            length = getattr(self, "_content_length", 0)
+            if not length:
+                self._cached_body = b""
+                return True
+            body = bytearray()
+            while len(body) < length:
+                chunk = self.rfile.read(min(65536, length - len(body)))
+                if not chunk:
+                    raise RequestRejected(400, "Truncated request body")
+                body.extend(chunk)
+                if len(body) > _MAX_REQUEST_BODY_BYTES:
+                    raise RequestRejected(413, "Request body exceeds the 4 MiB limit")
+            self._cached_body = bytes(body)
+            return True
+        except RequestRejected as exc:
+            self._reject(exc)
+            return False
+        except (TimeoutError, socket.timeout):
+            self._reject(RequestRejected(408, "Request body timed out"))
+            return False
+        except (OSError, ValueError):
+            self._reject(RequestRejected(400, "Invalid request body"))
+            return False
 
     def log_message(self, format: str, *args: Any) -> None:
         """抑制默认控制台访问日志刷屏。"""
@@ -377,15 +789,15 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
         self._send_json({"status": "error", "error": message}, status=status)
 
     def _read_json_body(self) -> dict[str, Any]:
+        """Decode the body already bounded and read by the pre-dispatch gate."""
         try:
-            if hasattr(self, "_cached_body") and self._cached_body is not None:
-                raw = self._cached_body
-            else:
-                content_length = int(self.headers.get("Content-Length", 0))
-                if content_length <= 0:
-                    return {}
-                raw = self.rfile.read(content_length)
-            return json.loads(raw.decode("utf-8"))
+            raw = self._cached_body
+            if not raw:
+                return {}
+            payload = json.loads(raw.decode("utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("JSON body must be an object")
+            return payload
         except Exception as exc:
             raise ValueError(f"Invalid JSON request body: {exc}") from exc
 
@@ -543,13 +955,24 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
+        # 认证引导：唯一的 HttpOnly Cookie 签发点。门禁已保证携带了有效凭据，
+        # 只有 header/bearer 方式才会真正下发 Cookie；Cookie->Cookie 不再续期。
+        if path == "/auth/bootstrap":
+            secure = bool(self._request_origin and self._request_origin[0] == "https")
+            if self._auth_method == "header":
+                self.send_response(200)
+                self.send_header("Set-Cookie", self.security_context.session_cookie(secure=secure))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_json({"status": "ok", "authenticated": True})
+            return
+
         # 0. Check WebUI API endpoints first (/live/message, /live/stop, /live/mcp/trust)
         if self.webui_handler:
             try:
-                content_length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(content_length) if content_length > 0 else b""
-                self._cached_body = body
-                if self.webui_handler.handle_api_post(self.path, self, body):
+                if self.webui_handler.handle_api_post(self.path, self, self._cached_body):
                     return
             except Exception as exc:
                 # F-RSI-20261115-231：内部错误不得伪装成 404（REST 语义失真）
@@ -617,9 +1040,7 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
     def do_PATCH(self) -> None:
         if self.webui_handler:
             try:
-                content_length = int(self.headers.get("Content-Length", 0))
-                body = self.rfile.read(content_length) if content_length > 0 else b""
-                if self.webui_handler.handle_api_patch(self.path, self, body):
+                if self.webui_handler.handle_api_patch(self.path, self, self._cached_body):
                     return
             except Exception as exc:
                 # F-RSI-20261115-231：内部错误不得伪装成 404（REST 语义失真）
@@ -629,10 +1050,11 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
         self._send_api_error(404, "Endpoint not found")
 
     def do_OPTIONS(self) -> None:
+        # Same-origin only: no Access-Control-* is ever granted, so a cross-site
+        # preflight fails in the browser while this stays a no-argument reply.
         self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self) -> None:
@@ -657,15 +1079,8 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json(
-                {
-                    "status": "ok",
-                    "healthy": True,
-                    "service": "bugx-report-engine",
-                    "report_id": self.bundle.report_id,
-                    "findings": len(self.bundle.findings),
-                }
-            )
+            # 唯一公开的探测面：不得泄露 report_id、Finding 数量或任何项目元数据。
+            self._send_json({"status": "ok", "healthy": True})
             return
 
         if path == "/api/projects":
@@ -774,11 +1189,18 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
             if self.webui_handler and self.webui_handler.handle_static("index.html", self):
                 return
 
+        # 公开壳面（health / SPA shell / 静态资源）在壳缺失时必须 404，
+        # 绝不能退化成带 Finding 元数据的 hub 页；hub 只对已认证请求渲染。
+        if self._is_public():
+            self._send_api_error(404, "Static resource not found")
+            return
+
         # Fallback to dual-track hub shell
         hub_html = self._render_hub_shell()
         content = hub_html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
         self.wfile.write(content)
@@ -796,17 +1218,24 @@ def start_report_server(
     host: str = "127.0.0.1",
     port: int = 8080,
     run_once: bool = False,
+    allowed_origins: Optional[Sequence[str]] = None,
 ) -> tuple[socketserver.TCPServer, threading.Thread]:
-    """启动轻量后台报告 Web 服务器。"""
+    """启动带逐实例认证与浏览器请求策略的轻量后台报告 Web 服务器。
+
+    返回的 server 暴露 ``security_context`` 与 ``browser_url()``；调用方只应把
+    ``browser_url()``（fragment 形式）交给操作者，绝不能拼接 query token。
+    """
+    # 1) 先建安全上下文：token 在监听 socket 创建之前生成，非 loopback 无 origin
+    #    策略时直接抛错，不留下任何半开监听。
+    security_context = ReportSecurityContext(host, allowed_origins)
     formal_html = FormalExecutiveReportBuilder(bundle).render_html()
     visual_html = VisualDeliveryReportBuilder(bundle).render_html()
 
+    handler_cls = _resolve_webui_handler()
+    webui_handler = handler_cls(current_workspace=Path.cwd()) if handler_cls is not None else None
+
     class CustomHandler(_DualTrackHTTPHandler):
         pass
-
-    CustomHandler.bundle = bundle
-    CustomHandler.formal_html = formal_html
-    CustomHandler.visual_html = visual_html
 
     # Allow port reuse
     socketserver.TCPServer.allow_reuse_address = True
@@ -816,13 +1245,24 @@ def start_report_server(
 
         报告服务同时提供 HTML 页面与 JSON API；单线程 `TCPServer` 会让一个慢连接
         （浏览器 keep-alive、未读完的响应）阻塞后续所有请求——实测表现为客户端
-        `urlopen(..., timeout=5)` 直接超时（tests/test_webui_studio 抖动根因）。
+        `urlopen(..., timeout=5)` 直接超时。
         """
 
         allow_reuse_address = True
         daemon_threads = True
 
+        def browser_url(self, path: str = "/") -> str:
+            return self.security_context.browser_url(path)
+
     server = _ThreadingReportServer((host, port), CustomHandler)
+    # 2) 实例属性（绝不写类属性）：两个并发服务器各有 bundle/registry/token。
+    server.security_context = security_context
+    server.bundle = bundle
+    server.formal_html = formal_html
+    server.visual_html = visual_html
+    server.registry = _ProjectRegistry()
+    server.webui_handler = webui_handler
+    security_context.bind(int(server.server_address[1]))
 
     if run_once:
         thread = threading.Thread(target=server.handle_request, daemon=True)

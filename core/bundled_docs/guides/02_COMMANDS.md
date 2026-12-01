@@ -114,7 +114,7 @@ help 接受可变数量的 COMMAND 词；completion 的值只有 bash、zsh、fi
     bugx guide <QUERY> [--root ROOT] [--limit N]
                [--version VERSION] [--offline] [--json]
 
-通过 `bugx-docs` 双作用域检索引擎查询 BugX 官方操作文档（`bugx:official`）与当前项目自有文档（`project:<id>`）。默认在 1.5s 有界超时内检查服务端官方清单热更新（若启用），传入 `--offline` 或设置 `BUGX_DOCS_OFFLINE=1` / `cloud.docs_remote_enabled=false` 时严格零出网，仅使用 `~/.bugx/cache/docs/` 已验签缓存与随包 `core/bundled_docs/` 离线基线（即使在只读目标目录也可正常检索）。
+通过 `bugx-cloud` 双作用域检索引擎查询 BugX 官方操作文档（`bugx:official`）与当前项目自有文档（`project:<id>`）。默认在 1.5s 有界超时内检查服务端官方清单热更新（若启用），传入 `--offline` 或设置 `BUGX_DOCS_OFFLINE=1` / `cloud.docs_remote_enabled=false` 时严格零出网，仅使用 `~/.bugx/cache/docs/` 已验签缓存与随包 `core/bundled_docs/` 离线基线（即使在只读目标目录也可正常检索）。
 
 ### 4.2 init [W]
 
@@ -148,8 +148,8 @@ help 接受可变数量的 COMMAND 词；completion 的值只有 bash、zsh、fi
                   [--docs-transport {stdio,remote}] [--docs-remote-url URL]
                   [--locale LOCALE] [--json]
 
---agent 可重复；当前安装/检测值为 agnescode、antigravity、chatgpt、claude、cline、codex、dsh、funide、kimi、minimax、opencode、pi、qoder、trea、workbuddy、zcode。默认以本地 `stdio` 模式注册 `bugx-supervisor` 与 `bugx-supervisor-worker`；`bugx-docs` 采用「远程优先（Remote-First）」模式默认直连官方只读云端 HTTP MCP 端点，无法联网或传入 `--docs-transport stdio` / `BUGX_DOCS_OFFLINE=1` 时自动无感降级为本地 `stdio` 模式及离线基线。不指定 --agent 时不要假设会配置所有 Host。--allow-missing 允许缺失可选资产时继续，但不改变核心依赖或 Host MCP 的 ready/ACP 状态。
-安装事务支持双模式：在用户主目录（`~`）未传 `--root` 时进入**用户全局模式**，仅部署共享引擎（`~/.bugx/core`）、全局知识库、必需核心依赖（`codebase-memory-mcp` 与 `tree-sitter-language-pack`，直接安装校验且绝不降级放行）以及用户级宿主资产（DSH 全局 `cordis.patch.yml` 使用无 `--root` 动态参数），不向主目录写入项目状态或删除 `~/.bugx/core`；进入项目仓库执行或显式传 `--root <项目目录>` 时绑定项目运行态并写入项目级 MCP 绑定与 `.bugx/hosts.json`。可选能力（`playwright`、`postmcp`、`codindex`、UI/效率工具、`MCP 离线 runtime`）延迟至实际项目审计 `pre` 阶段按需启用。
+--agent 可重复；当前安装/检测值为 agnescode、antigravity、chatgpt、claude、cline、codex、dsh、funide、kimi、minimax、opencode、pi、qoder、trea、workbuddy、zcode。默认以本地 `stdio` 模式注册 `bugx-supervisor` 与 `bugx-supervisor-worker`；`bugx-cloud`（自动迁移旧 `bugx-docs`）采用「远程优先（Remote-First）」模式默认直连云端只读 HTTP MCP 端点（`/api/v1/mcp/cloud`），无法联网或传入 `--docs-transport stdio` / `BUGX_DOCS_OFFLINE=1` 时自动无感降级为本地 `stdio` 模式及离线基线。不指定 --agent 时不要假设会配置所有 Host。--allow-missing 允许缺失可选资产时继续，但不改变核心依赖或 Host MCP 的 ready/ACP 状态。
+安装事务支持双模式：在用户主目录（`~`）未传 `--root` 时进入**用户全局模式**，仅部署共享引擎（`~/.bugx/core`）、全局知识库、必需核心依赖（`codebase-memory-mcp` 与 `tree-sitter-language-pack`，直接安装校验且绝不降级放行）以及用户级宿主资产（DSH 全局 `cordis.patch.yml` 使用无 `--root` 动态参数），不向主目录写入项目状态或删除 `~/.bugx/core`；进入项目仓库执行或显式传 `--root <项目目录>` 时绑定项目运行态并写入项目级 MCP 绑定与 `.bugx/hosts.json`，同时自动按项目技术栈规划并安装匹配的可选 MCP（`codindex`、`postmcp`、`playwright` 等，云端 `plan_project_mcps` 优先并回退本地 `capability_planner`）。
 
 ### 4.6 reset [W][D]
 
@@ -186,6 +186,7 @@ help 接受可变数量的 COMMAND 词；completion 的值只有 bash、zsh、fi
                  [--agent AGENT ...] [--strict] [--ai]
 
 - target 可选 all（默认）或 mcp-runtime。
+- 项目常规诊断默认检查当前可识别的宿主。用 `--agent all` 检查所有已登记的宿主，或用 `--agent NAME` 只检查指定宿主。全局诊断、仅安装诊断和未指定宿主的修复仍覆盖所有已登记的宿主。
 - 在用户主目录（`~`）未传 `--root` 运行时进入用户全局模式诊断（跳过工作树、项目错题账本等仅项目指标；`--repair` 时清理误留在 `~/.bugx/` 中的伪项目文件而保留全局引擎与 `global.sqlite3`）。
 - 必需门禁（缺失或未就绪退出码非 0，绝不降级）：全局引擎完整性、版本一致性、副本一致性、`codebase-memory 代码图谱`、`Tree-sitter 语法解析引擎`、已安装宿主完整适配包与 `<Host> MCP 配置`，以及项目模式下的 `.bugx/` 初始化和错题集账本；可选项目扩展（未创建的 `MCP 离线 runtime`、未安装的额外效率加速、`UI 视觉与浏览器挖掘环境`）默认延迟至实际审计阶段，不触发默认诊断告警，仅在 `--strict`（或半损坏 runtime 存在时）作为严格检查项。
 - `--installation-only` 检查安装层与核心依赖（跳过项目运行态与项目建索引）。
@@ -196,13 +197,13 @@ help 接受可变数量的 COMMAND 词；completion 的值只有 bash、zsh、fi
 
 ### 5.1 mcp serve、schema、prune、spy
 
-    bugx mcp serve [--root ROOT] [--role {host,worker}] [--takeover]
+    bugx mcp serve [--root ROOT] [--role {host,worker}]
     bugx mcp schema [--role {host,worker}]
     bugx mcp prune [--root ROOT] [--older-than SECONDS] [--yes]
     bugx mcp spy [--root ROOT] [--log LOG] [spy_cmd ...]
 
 - serve 的 --role 默认 host；这是本地 MCP stdio 服务，不会自动创建 .bugx/。
-- --takeover 允许接管已有服务时改变本地运行状态，先确认 lease/进程。
+- 同一项目允许多个 host 通道并发注册（`<state>/hosts.json`），不存在"接管别的宿主"这一动作。
 - prune 的 --older-than 默认 1800.0 秒；实际清理需要 --yes。
 - spy 透传 spy_cmd，并可写 --log；MCP wire log 可能包含敏感路径和参数，默认按私密 artifact 处理。
 
@@ -219,10 +220,10 @@ help 接受可变数量的 COMMAND 词；completion 的值只有 bash、zsh、fi
                         [--db DB] [--project-id ID] [--version VERSION]
                         [--force] [--offline] [--remote-url URL]
 
-`bugx-docs` 采用双作用域隔离架构（与结构化错题账本 `lesson-ledger` 正交分离，绝不混库）：
+`bugx-cloud` 采用双作用域隔离架构（与结构化错题账本 `lesson-ledger` 正交分离，绝不混库）：
 - `bugx:official`：优先挂载全局内容寻址不可变缓存 `~/.bugx/cache/docs/<contract_version>/<sha256>.sqlite3`（经 SHA-256 + `PRAGMA quick_check` 校验后原子切换 `current.json` 并清理旧包），离线或未建缓存时毫秒降级至随包基线 `core/bundled_docs/`；
 - `project:<id>`：仅索引当前项目 Markdown 到 `<ROOT>/.bugx/knowledge/docs.sqlite3`（严格本地隔离，绝不上云）。
-- `--mode hybrid`（默认）在 `tools/list` 时轻量同步官档并挂载双作用域；`local-only` 禁止出网；`remote-only` 将官档查询透传至 `--remote-url`（或云端默认端点）。对外暴露 `resolve_library`、`search_docs`、`list_sections`、`fetch_doc` 四工具（基于 `document_sections` + `sections_fts tokenize='trigram'` 章节切片检索）。`--db` 默认 `.bugx/knowledge/docs.sqlite3`；`index`/`sync` 会写本地索引，不是只读预览。
+- `--mode hybrid`（默认）在 `tools/list` 时轻量同步官档并挂载双作用域；`local-only` 禁止出网；`remote-only` 将官档查询透传至 `--remote-url`（或云端默认端点 `/api/v1/mcp/cloud`）。对外暴露 `resolve_library`、`search_docs`、`list_sections`、`fetch_doc`（基于 `document_sections` + `sections_fts tokenize='trigram'` 章节切片检索）及 `plan_project_mcps`（云端优先的项目级 MCP 规划推荐）。`--db` 默认 `.bugx/knowledge/docs.sqlite3`；`index`/`sync` 会写本地索引，不是只读预览。
 
 ### 5.3 capability
 
@@ -523,7 +524,7 @@ status 在未初始化项目上可以执行有限的只读检查；其他动作�
 |---|---|---|
 | `fix-review` | `fix-review [--ci-detect] [--input JSON] [--duration-seconds N] [--round N] [--signature S] [--summary S] [--context S] [--before S] [--after S] [--diff-ref REF] [--commit-ref REF] [--decision D] [--lifecycle-id ID] [--pattern-id ID] [--finding-fingerprint FP] [--json]` | `--ci-detect` 单独使用时是只读 CI 诊断；普通路径会写入 lesson/incident/runtime 记录。 |
 | `judge` | `judge [COUNT] [--all] [--settle DIR] [--settle-dir DIR]`；数字 `COUNT` 默认 `8` | 进入裁决/结算处理；`--all`、`--settle` 会扩大待处理范围或写入结算结果。 |
-| `findings-confirm` | `findings-confirm [RECIPE] [--recipe RECIPE] [--all-pending] [--reject FP:CLASS:REASON ...] [--from-verdicts]` | 进入 Finding 确认；`--reject` 可重复；不是“打印候选”或“模型判断”即完成。 |
+| `findings-confirm` | `findings-confirm [RECIPE] [--recipe RECIPE] [--all-pending] [--reject FP:CLASS:REASON ...] [--defer FP:REASON ...] [--from-verdicts]` | 进入 Finding 确认；`--reject`/`--defer` 可重复；`--defer` 把未终态候选顺延到下一轮（不计命、不阻塞当轮结算，默认 7 天失效，终态候选拒绝顺延）；不是“打印候选”或“模型判断”即完成。 |
 | `revalidate-candidates` | `revalidate-candidates [--root DIR] [--dry-run] [--json] [--auto-install-deps] [--deps-lock PATH]` | 只生成候选重新验证提案，不自动确认 Finding；非 `--dry-run` 可能写入 `.bugx/state/revalidation-report.json`；依赖安装必须有明确授权和 lock。 |
 | `prompt` | `prompt [--stage {l0,gate,explore,mutate,repair}]` | 只生成阶段提示；没有工具调用、checkpoint 或 receipt，不得当成审计执行。 |
 | `daemon` | `daemon start [--root DIR] [--foreground] [--max-wall-time SEC] [--interval SEC]`; `daemon stop [--root DIR] [--force]`; `daemon status [--root DIR] [--json]`; `daemon attach [--root DIR]` | engine 转发的 `daemon attach` 不接受顶层 `bugx daemon attach` 的 `--lines/-n`；两者不能混用。start/stop 会改变守护进程状态。 |
@@ -687,9 +688,9 @@ start 的 max wall time 默认 14400.0 秒，interval 默认 5.0 秒；attach �
 
 supervisor_action 为：
 
-install、status、rpc、reset-budget、recover、rebind-target、gate、repair-fence、findings、next-round、finish。
+install、status、rpc、hosts、reset-budget、recover、rebind-target、gate、repair-fence、findings、next-round、finish。
 
-`install` 和 `status` 只接受 `--root`。查看动作帮助可用 `bugx help supervisor install` 或 `bugx supervisor install --help`。`rpc` 的实际参数为：
+`install` 和 `status` 只接受 `--root`。查看动作帮助可用 `bugx help supervisor install` 或 `bugx supervisor install --help`。`hosts` 输出多宿主实况视图（`--json` 机器可读；`--prune` 顺带物理清除离线超保留期的僵尸注册条目）；claim/心跳路径会自动注册宿主并把在途单元按 owner 聚合，供两个以上宿主对齐「谁在挖什么」。`rpc` 的实际参数为：
 
     bugx supervisor rpc --root ROOT [--role {host,worker}]
                          [--tool TOOL --args JSON]
@@ -734,6 +735,7 @@ plugin_action 为 list、status、install、uninstall、zcode。--remove、--for
 - 服务端必须返回合法的 `release_id`、`artifact_kind`、版本、SHA-256 和可用制品。旧的、只有 `SystemSetting` 而没有 `release_id` 的发布信息可以被读取，但实际安装会停止。
 - pip 安装使用当前 Python 的 `python -m pip`；npm wrapper 使用 `npm install --global`。下载包先写入临时目录，npm tarball 还会检查 `package/package.json` 的 `name=bugx-cli` 和版本。
 - 更新会联网下载，修改用户级全局 CLI；随后刷新 `~/.bugx/core`、已登记 Host 入口，并对指定 `--root` 执行 `doctor --installation-only`。它不执行目标项目审计代码，但可能刷新宿主配置。
+- 已安装的 `pip`/`npm` CLI 会在启动等操作前按 1 小时缓存检查更新，并在适用时对齐全局引擎和受管宿主配置。可用 `BUGX_DISABLE_AUTO_UPDATE=1` 或 `auto_update: false` 关闭自动升级。日志、Doctor、状态和交互信箱查询跳过入口自动升级与同步。
 - `--force` 允许同版本重装；`--allow-downgrade` 只允许服务端明确返回低版本时安装，不能把它当作失败回滚；`--repair-assets` 是缺失安装资源恢复路径，不等价于版本更新。
 
 成功判定必须同时满足：安装器成功、安装后版本与服务端版本一致、全局引擎 integrity 通过、Host 刷新成功（如有已登记 Host）、installation-only doctor 成功，并且 `~/.bugx/update/receipts/<operation_id>.json` 的 `final_state` 为 `COMPLETE`。只有 CLI 返回 0、pip/npm 输出成功、或服务端返回有更新，都不能单独证明完整更新成功。
@@ -789,13 +791,13 @@ plugin_action 为 list、status、install、uninstall、zcode。--remove、--for
     bugx project rebind [--root ROOT] [--migrate] [--json]
     bugx project settings [TARGET] [--root ROOT]
                           [--set-cloud-sync {on,off}]
-                          [--set-review {auto,interactive,off}]
-                          [--set-polling {auto,manual,off}]
-                          [--set-auto-fix {on,off,confirm}]
-                          [--set-commit {round,task,off}] [--json]
+                          [--set-review {mcp-auto,manual}]
+                          [--set-polling {auto,manual}]
+                          [--set-auto-fix {auto,log-only}]
+                          [--set-commit {life,round,manual,none}] [--json]
     bugx project [--root ROOT] [--json]
 
-裸 project 默认执行 analyze；`project sync` 不是 `cloud sync` 的别名，它只上传紧凑项目画像/代码指标，并写项目云绑定；成功 JSON 应包含 `status=ok`、`project_id`、`synced=true`。`rebind --migrate` 迁移项目身份/状态；settings 的每个 --set-* 选项写项目设置。--root 默认按命令解析到当前项目。
+裸 project 默认执行 analyze；`project sync` 不是 `cloud sync` 的别名，它只上传紧凑项目画像/代码指标，并写项目云绑定；成功 JSON 应包含 `status=ok`、`project_id`、`synced=true`。`rebind --migrate` 迁移项目身份/状态；settings 的每个 --set-* 选项写项目设置；四个启动策略的值域与 `bugx engine pre` 读侧同源（`core/runtime/startup_policies.py`），写入前归一为规范值，非法值在写入侧直接拒绝并给出重置命令。--root 默认按命令解析到当前项目。
 
 `project show` 只读取缓存。没有可用缓存时返回 `not_found`，可单独运行 `project analyze` 生成。项目选项可写在动作前后，重复指定 `--root` 会报错。
 
@@ -858,11 +860,11 @@ verify 的 max-mutants 默认 30、timeout 默认 2.0 秒；mutate 也默认 max
 
     bugx interaction list [--root ROOT] [--json] [--all]
     bugx interaction show QUESTION_ID [--root ROOT] [--json]
-    bugx interaction answer QUESTION_ID --value VALUE [--root ROOT] [--json]
-    bugx interaction cancel QUESTION_ID [--root ROOT]
+    bugx interaction answer QUESTION_ID --value VALUE [--request-id ID] [--root ROOT] [--json]
+    bugx interaction cancel QUESTION_ID [--request-id ID] [--root ROOT]
                               [--reason REASON] [--json]
 
-list 的 --all 包含非 pending 项；answer 的 --value 必填；cancel 的 reason 默认空。交互动作会改变 startup gate 或 review 状态，不要替用户猜答。
+用 `list --all` 查看历史问题。启动问题使用本次输出里的 `request_id`。仅在请求带有 `resume_args` 时通过信箱回答，然后把返回的参数附到原启动命令。普通问题仍按问题 ID 提交选择。
 
 ### 12.3 issue 与 feedback
 

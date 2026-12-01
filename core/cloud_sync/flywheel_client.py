@@ -27,6 +27,7 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Iterable, Mapping
 
 from core.governance.secret_redactor import SecretRedactor
+from core.secure_atomic import AtomicWriteError, read_regular_file
 
 try:
     from core.infra.client_metadata import (
@@ -84,13 +85,13 @@ def _stored_base_url() -> str | None:
 def _stored_auth_token() -> str | None:
     path = Path(os.environ.get("BUGX_CLOUD_CREDENTIALS", str(_bugx_root() / "cloud-credentials.json"))).expanduser()
     try:
-        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-        if isinstance(data, dict):
-            token = data.get("token") or data.get("access_token") or data.get("api_key")
-            if isinstance(token, str) and token.strip():
-                return token.strip()
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        pass
+        data = json.loads(read_regular_file(path).decode("utf-8-sig"))
+    except (AtomicWriteError, OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if isinstance(data, dict):
+        token = data.get("token") or data.get("access_token") or data.get("api_key")
+        if isinstance(token, str) and token.strip():
+            return token.strip()
     return None
 
 

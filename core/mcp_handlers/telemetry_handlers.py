@@ -134,6 +134,11 @@ def handle_scheduling_telemetry(service: Any, arguments: Mapping[str, object]) -
     try:
         state = sup.status()
         metrics = state.scheduling_metrics
+        claims_source = (
+            state.active_claims.values()
+            if isinstance(state.active_claims, Mapping)
+            else state.active_claims
+        )
         active = [
             {
                 "worker_id": c.worker_id,
@@ -142,7 +147,8 @@ def handle_scheduling_telemetry(service: Any, arguments: Mapping[str, object]) -
                 "execution_state": c.execution_state,
                 "process_pid": c.process_pid,
             }
-            for c in state.active_claims
+            for c in claims_source
+            if hasattr(c, "worker_id")
         ]
         from core.supervisor import task_scheduler
         ctrl = task_scheduler.AdaptiveConcurrencyController(

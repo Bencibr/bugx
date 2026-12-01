@@ -1,6 +1,6 @@
-# BugX 0.1.6 System Architecture & Design Specification
+# BugX 0.1.8 System Architecture & Design Specification
 
-> **版本**: 0.1.6 | **更新日期**: 2026-11-26 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
+> **版本**: 0.1.8 | **更新日期**: 2026-12-01 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
 > 🔒 **内部管理资产**：本文档为 BugX 系统内部底层实现契约、历史缺陷审定修复记录与自动化验证门禁总卷，仅供核心研发团队与系统维护者查阅。  
 > 最终用户请参阅面向用户的公开文档：[用户指南 (01_USER_GUIDE.md)](../../docs/01_guides/01_USER_GUIDE.md)、[命令手册 (02_COMMANDS.md)](../../docs/01_guides/02_COMMANDS.md)、[架构总览 (01_ARCHITECTURE.md)](01_ARCHITECTURE.md) 与 [核心流程 (03_BUGX_AUDIT_FLOW.md)](03_BUGX_AUDIT_FLOW.md)。  
 > 历史提案与测试执行记录只作审计留痕，不代表当前仓库仍保留对应文件；当前资产边界以本节和 `AGENTS.md` 为准。
@@ -11,6 +11,13 @@
 生成的目标项目中执行，验证完成后删除过程文件。`verification/` 下的基准、沙箱、补丁和
 验收脚本是长期证据资产，不得误删；评测目录的规范路径是 `verification/evals/`。发布构建
 唯一入口是 `scripts/package_dist.py`，Jenkins 不再复制打包逻辑。
+
+## 启动请求与运行状态
+
+- `round_orchestrator.py` 先以只读快照识别活动 Runtime，退出 4 并返回 `ALREADY_ACTIVE` 或 `RECOVERY_REQUIRED`。同一活动会话不会再走引擎启动里的初始化和云同步。无法核对的快照保留在原位。
+- `interaction_store.py` 以一次性请求标识和当前 polling/lifecycle 约束启动答复。发出结构化问题前先写入信箱。写入失败、旧请求、跨生命周期答复和重复消费各有拒绝路径。在普通项目目录中的开发预设文件不会自动加载。
+- `supervisor/observability.py` 从当前生命周期的主快照统计覆盖与租约。状态展示不会触发恢复或补写 revision 栅栏。宿主心跳、可用租约、正在执行的 Worker、调度轮次和生命周期覆盖分别报告。
+- CLI 日志和状态查询与自动引擎同步、升级及崩溃队列上报解耦。Doctor 的项目运行诊断定位到当前宿主，仍可显式查看所有宿主。
 
 ## 问题上报与会话异常诊断双轨协同契约 (DOC-007 升级，2026-11-26，AUDITED_OK)
 
@@ -849,7 +856,7 @@ mine 阶段的 `workspace_root` 源码保持只读；Cline 数据、PoC、stdout
   - **态 2：已初始化项目**：读取 `.bugx/config.json` 并比较根目录构建清单指纹；匹配时返回轻量就绪结果，随后进入既有预飞流程。性能预算尚未完成自动化基准验证。
 - **四级层叠配置策略 (Config as Code)**：彻底废除会话内五步串行假门禁交互（云端/审查方式/轮询/修复/提交），采用确定性层叠策略：
   $$\text{Strategy} = \text{CLI Args} \succ \text{Project Config (.bugx/config.json)} \succ \text{User Config (~/.bugx/config.json)} \succ \text{System Default}$$
-安全默认基线硬编码为：`review_mode=auto`, `fix_mode=auto`, `polling_policy=auto`, `commit_policy=manual`, `cloud_policy=local`。
+安全默认基线硬编码为：`review_mode=mcp-auto`, `fix_mode=auto`, `polling_policy=auto`, `commit_policy=manual`, `cloud_policy=local`。
 - **全量 11 宿主 100% 纯项目级 MCP 物理隔离**：全面停止向用户主目录全局配置写入 MCP（彻底清理 `~/.workbuddy-ai/` 等全局注入与迁移残留）；全量 11 宿主（`opencode`, `claude`, `codex`, `pi`, `cline`, `zcode`, `dsh`, `chatgpt`, `workbuddy`, `qoder`, `trea`）统一且排他地收敛至项目级工作区，启动参数强制使用 `--root .`，彻底杜绝跨项目 `root mismatch` 启动死锁。
 - **拔除 Session-Proof 鸡生蛋死锁**：Supervisor 探活采用三阶证明链（1. 项目级配置已声明；2. 本地 stdio 进程存活且身份/PID 可核对；3. 宿主惰性加载未调用 `tools/list` 时执行有界内置探活），不把“待加载”写成代码状态；证明不足时按实际门禁阻断或要求重启。
 - **阶梯式幂等断点续做与工作树保护**：已实现孤儿锁回收、阶段进度记录、构建清单指纹与原子写入项目 ready 配置；外部工具脏缓存隔离、MCP 配置事务提交及影子工作树快照尚未实现。自动 Git 提交只对启动后变更且不在启动前脏路径快照中的项目文件使用路径限定 `git add --all -- <paths>` 和 `git commit --only`；快照不可用时 fail-closed。Finding 级 touched-files 绑定与定向回滚尚未实现。
@@ -1761,7 +1768,7 @@ BugX 彻底废除会话内“五步串行假门禁”（云端同步、审查方
 
 $$\text{Strategy} = \text{CLI Args} \succ \text{Project Config (.bugx/config.json)} \succ \text{User Config (~/.bugx/config.json)} \succ \text{System Default}$$
 
-系统安全默认基线硬编码为：`review_mode=auto`, `fix_mode=auto`, `polling_policy=auto`, `commit_policy=manual`, `cloud_policy=local`。
+系统安全默认基线硬编码为：`review_mode=mcp-auto`, `fix_mode=auto`, `polling_policy=auto`, `commit_policy=manual`, `cloud_policy=local`。
 
 ```mermaid
 flowchart TD
@@ -1845,8 +1852,33 @@ flowchart LR
   1. **配置检查**：检查项目级 `.mcp.json` 中已正确声明 `bugx-supervisor`（`--root .`）；
   2. **进程检查**：检查本地 MCP stdio 进程是否存在存活 PID；
   3. **握手判定**：若子进程存在但宿主尚未发起 `tools/list` 惰性枚举（尚未落盘 proof 文件），系统不生成虚拟就绪状态；以 `_mcp_session_is_stale`、`probe_builtin_mcp_session`、项目/角色/版本/PID 与 proof 组成真实证明链。证明链通过才继续，缺失/失效按实际门禁阻断或要求重启。
-- **ACP reuse**: When a current-session proof is available, autonomous control reuses the existing host lease
-  and never starts a second stdio host probe. A standalone controller without proof may still perform its
+- **Session proof 全量读取与角色独立选择**：
+  - `core/skills/mcp_session_proof.py::iter_session_proofs()` 是 schema-1 旧文件与 schema-2
+    `<state>/mcp-sessions/<uuid>/proof.json` 的唯一枚举入口；不设置 32/512 等任意候选上限；
+  - 候选按 proof 文件 `st_mtime_ns` 降序读取，拒绝符号链接、超大/损坏文件、跨项目记录及
+    schema-2 目录名与 `instance_id` 不一致的记录；
+  - `host` 与 `worker` 分别选择最新有效 `ACTIVE` proof；只有不存在 `ACTIVE` 时才回退到最新
+    `RETIRING`，且后者只能证明 `loaded=true`，`callable/healthy` 必须为 false；`CLOSED` 回执保留但不参与就绪；
+  - 所有记录必须通过项目根、当前 engine build、进程存活和 `process_start_token` 校验，旧
+    `RETIRING` 记录不得覆盖或降级同角色的新 `ACTIVE` 记录。
+- **活动年龄与角色感知新鲜度**：
+  - 活动年龄统一由持有者自己发布的 proof 推导（`proof_activity_age()`）：schema-2 读取
+    `written_at`，schema-1 读取 `updated_at`；缺 proof 不等于活跃，时间戳不匹配 PID/start token
+    时不得作为活动证据；
+  - `proof_is_fresh()` 只对 `role=host` 施加 `HOST_PROOF_MAX_AGE_SECONDS=60` 上限（host 心跳
+    每 5 秒重写 proof，12 个心跳周期未刷新即判失效）；worker 没有等价周期心跳，其空闲 proof
+    只能由进程存活与 start token 判定，禁止套用 host 阈值造成假阴性；
+  - 数值与结构边界一律 fail-closed：PID 必须落在 `0 < pid <= 2**31-1` 且非 bool
+    （`is_valid_pid()`），时间戳必须为正有限数；`10**400`、`inf`、`NaN`、深层嵌套 JSON 等在
+    解析边界内收敛为 `SessionProofError` 并丢弃候选，不得让 `OverflowError`/`RecursionError`
+    冒泡到门禁；
+  - `host-channel-unavailable.json` 是历史独占会话时代的冲突快照，多宿主架构不再写入，只保留
+    读取自愈：时间戳/TTL 不可解析、越界、超大或畸形，或 `holder_pid` 已知但缺少／不匹配
+    `holder_process_start_token`（PID 复用）时清除快照；PID 未知的快照在 TTL 内原样保留，
+    既不宣称持有者存活也不宣称其已死亡。自愈只清理该快照，不发送信号、不删除 proof，也不把
+    `controller.lock` 的零字节墓碑内容当作活锁证据。
+- **ACP reuse**: When a current-session proof is available, autonomous control reuses the live host
+  channel and never starts a second stdio host probe. A standalone controller without proof may still perform its
   own bounded probe. This preserves fail-closed `MCP_SESSION_STALE` behavior while avoiding false
 - **Active Probing**: Before startup, the standalone launcher inspects project binding, host/worker roles, and
   local directories without requiring host restart when already bound; an ACP session must use its live MCP
@@ -2095,13 +2127,13 @@ DOC-060 connects the static code intelligence and architectural findings into th
 
 ### 4.5 Holographic Test Generation & Mining Quality Assurance (DOC-051 / DOC-052)
 
-1. **Holographic Test Case Generation (`test_generator.py`)**:
+1. **Holographic Test Case Generation (`suite_generator.py`)**:
    - Emits AAA (Arrange-Act-Assert) structured unit and scenario test cases covering a 5-dimension mutation matrix: Boundary values, Negative control, Fault injection, Concurrency race, and State machine transits.
-2. **4-Dimensional 100-Point Audit Gate (`test_quality_auditor.py` & `mining_quality_framework.py`)**:
+2. **4-Dimensional 100-Point Audit Gate (`suite_quality_auditor.py` & `mining_quality_framework.py`)**:
    - Evaluates mining plans and tests across Accuracy (25 pts), Completeness (25 pts), Effectiveness (25 pts), and Comprehensiveness (25 pts), enforcing strict thresholds before execution.
    - `MiningPlanHardener` may add statically discovered high-risk surfaces; its `risk_score` is an ordering heuristic derived from `risk_level` and is explicitly marked `risk_score_source=heuristic_surface_risk_level`, never treated as measured evidence.
    - Test scenario coverage reports Happy Path only when a test function name explicitly carries a happy/normal/basic/default/success/pass marker; arbitrary test function existence is not inferred as coverage.
-3. **Dynamic Mutation Capability Verification (`test_capability_verifier.py`)**:
+3. **Dynamic Mutation Capability Verification (`suite_capability_verifier.py`)**:
    - Injects micro-AST mutations (operator swap, inverted conditionals, boundary off-by-one) into target code and runs tests inside a sandbox, measuring the mutation kill rate ($R_{\text{kill}} \ge 80\%$) to verify test efficacy.
 
 ---
@@ -3375,6 +3407,12 @@ Claim 在 `BUDGET_EXHAUSTED` 下仍可提交；单元目标漂移则落 `unverif
 
 ### 0.30.78 延迟控制租约与多宿主并发隔离规范 (DOC-171)
 
+> **SUPERSEDED（2026-11-27）**：本节的 `controller.lock` 独占主控租约、按需抢占与
+> `release_controller_lease()` 契约已被「同仓库多宿主并发挖掘与动态按需调度闭环」
+> （见本文 2026-11-27 章节）整体替代：host 通道改为注册到 `state_root/hosts.json`，
+> 不存在独占租约、接管参数与租约释放路径。以下内容仅作演进记录保留，**不得作为当前实现契约**；
+> Git Worktree 隔离仍是多宿主并行挖掘的推荐做法。
+
 针对多宿主 Agent（如 Claude Desktop、WorkBuddy、OpenCode 等）同时连接同一项目时引发的 `BugX session already in use` 启动崩溃及无法并发挖掘的问题，实施四大解耦与隔离机制：
 
 1. **MCP 启动与协议握手无锁解耦 (Lazy Controller Lease on Startup)**：
@@ -3602,6 +3640,55 @@ Claim 在 `BUDGET_EXHAUSTED` 下仍可提交；单元目标漂移则落 `unverif
 1. 项目级 `.mcp.json` 中已声明配置；
 2. 本地 MCP stdio 进程是否存在存活 PID；
 3. 子进程存活但宿主尚未发起 `tools/list` 惰性调用时，不把未落盘 proof 当作就绪；执行有界内置探活并核对项目/角色/版本/PID。证明链通过才继续，否则按实际门禁阻断或要求重启，避免把 `MCP_SESSION_STALE` 误判为可用会话。
+
+2026-11-28 修复进一步把 proof 消费收敛为全量新鲜度扫描：schema-1/schema-2 共用
+`iter_session_proofs()`，取消任意 32/512 候选截断；每个角色优先最新 `ACTIVE`，`RETIRING`
+仅作 loaded-only 兜底，`CLOSED` 不参与就绪。活动年龄按 schema-2 `written_at` / schema-1
+`updated_at` 读取，并同时校验 PID/start token。Host 冲突快照按 TTL 与持有者身份状态自愈，
+陈旧记录不再形成假阻断，新鲜冲突仍 fail-closed。
+
+**同日对话复盘追加的 5 项确证缺陷与收敛**（红证据均为仓库外最小复现）：
+
+1. **陈旧 Host proof 被当作可用通道**：`written_at` 落后 10 天、但 PID 与 start token 仍匹配
+   的 schema-2 `ACTIVE` proof，仍让 `mcp_process_tracker` 输出
+   `host_loaded/host_callable/host_healthy=true`。修复引入角色感知的 `proof_is_fresh()`
+   （host 60s 上限、worker 不受该阈值约束），并把新鲜度判定插在进程校验之后、
+   `ACTIVE/RETIRING` 选择之前。
+2. **冲突快照只信 PID、不信进程身份**：`host-channel-unavailable.json` 记录了当前 PID 但
+   `holder_process_start_token` 缺失或被改写为其他值时仍被接受为活占用，等价于把 PID 复用
+   当成持有者存活证明。修复要求「已知 PID ⇒ 必须携带非空启动 token 且与当前观测一致」，
+   否则按过期记录清除；PID 未知的记录仍只在 TTL 内保留且不推断存活。
+3. **极端数字与深层嵌套直接崩溃探针**：`10**400` 作为 `written_at`/`updated_at`/
+   `observed_at`/`ttl_seconds`/`pid` 时抛 `OverflowError`，深层嵌套 JSON 抛 `RecursionError`，
+   两者都会冒泡到门禁而非丢弃候选记录；`pid=true` 还会因 Python 等值语义匹配 PID 1。修复统一
+   `is_valid_pid()` 与 `_finite_timestamp()` 边界，并把 `OverflowError`/`RecursionError` 纳入
+   proof 与冲突快照的解析异常集。
+4. **`--takeover` 是纯空操作契约**：`rpc_server.serve()` 从未消费该参数，独占租约簇
+   （`_ControllerLease`、`_takeover_holder`、`_read_lease_holder`、`_record_host_channel_unavailable`
+   等）在 2026-11-27 多宿主改造后已无生产者。按「禁止保留仅用于向后兼容的机制」整体删除，
+   并同步移除 CLI 旗标、re-export、`acquire_controller_lease()`、恢复提示与本地化文案。
+5. **ACP 探针保留任意扫描上限**：`smoke_host_acp.py` 的
+   `_PROBE_PROOF_INSTANCE_LIMIT=16`/`_PROBE_PROOF_SCHEMA_LIST=32` 与自带的
+   `mcp-sessions` 目录扫描器是统一枚举器之外的平行轮子，实测会把新实例挤出结果窗口造成假阴性。
+   两个上限与 `_max_schema2_proofs()` 删除，`_proof_record_mtime()`、`_proof_instances()` 与
+   `acp_pty_acceptance._host_mcp_request_evidence()` 全部改为复用
+   `mcp_session_proof.iter_session_proofs()`；同时修正 `_proof_instances()` 误读
+   `updated_at`（schema-2 应为 `written_at`）。
+
+| 追加审计项 | 反例与处置 | 结论 |
+|---|---|---|
+| A6 角色感知新鲜度 | 10 天前的 Host `ACTIVE` proof 被判可用；host 加 60s 上限、worker 保留身份判定 | `AUDITED_OK` |
+| A7 冲突身份自愈 | 当前 PID + 缺失/不匹配 start token 的快照被视为活占用；要求身份一致，否则清除 | `AUDITED_OK` |
+| A8 数值/嵌套边界 | `10**400`、`inf`、`pid=true`、2000 层嵌套 JSON；收敛为域错误或丢弃，异常不外泄 | `AUDITED_OK` |
+| A9 空操作契约拔除 | `--takeover` 无消费方、租约簇无生产者；CLI/RPC/服务/提示/本地化同步删除 | `AUDITED_OK` |
+| A10 探针归一化 | 16/32 上限挤出最新实例、schema-2 误读 `updated_at`；统一枚举 + 正确时间字段 | `AUDITED_OK` |
+
+模块级验证：2026-11-28，仓库外对抗回归 18/18，退出码 0，临时目录已清理；实时读取当前项目
+412 份 proof 后双角色 `loaded/callable/healthy=true`。同日复盘追加的仓库外对抗回归 15/15
+通过（首轮 2 例为测试夹具缺陷：重复 `mkdir` 与旧 proof 的 `last_request_at` 未同步老化，
+修正夹具后重跑全绿），退出码 0，全程 `PYTHONDONTWRITEBYTECODE=1` 且临时目录自动清理，
+仓库无测试残留。真实宿主新进程全链路仍需在后续验收窗口复核，
+本记录不把模块回归升级为宿主验收。
 
 ### 44.8 构建清单轻量指纹与技术栈演进增量自愈
 1. **轻量指纹计算 (`compute_build_fingerprint`)**：只 stat 固定清单文件的大小与 mtime；< 3ms 是未验证的目标预算；
@@ -4026,7 +4113,7 @@ sequenceDiagram
     participant W as 原生 subagent x N
     participant E as BugX 引擎
     S->>S: 建一次性项目(init/install/豁免) + 引擎契约预检 + 项目配置预检
-    S->>S: 自持 host 通道候选（等 pre running 后再抢 controller.lock）
+    S->>S: 自持 host 通道候选（等 pre running 后再注册 hosts.json）
     S->>H: 固定 4 步提示词（PWD 钉探活根）
     H->>E: pre --autonomous
     H->>E: workers --execute（应 fail-closed）
@@ -4358,6 +4445,28 @@ flowchart TD
   仍返回 revision；对 `blocked` 单元按状态与历史 attempt 计算
   `blocked_reasons[unit_id] = "worker_attempts_exhausted"`，没有达到熔断条件的 blocked
   单元不伪造原因。
+- **BX-R4-08 覆盖门面状态分类**：`bugx_supervisor_status`、`bugx_supervisor_gate` 与
+  `bugx_supervisor_coverage` 必须共用同一状态分类：工作区未初始化返回
+  `UNINITIALIZED/INITIALIZE_PROJECT`；已初始化但 run 尚未 start 返回
+  `NO_RUN/START_RUN`（coverage 为空 map、revision=0、`initialized=true`）。不得把
+  `NoRunError` 兜底成初始化失败，否则宿主会被引导去重装而不是开跑。
+- **BX-R4-09 覆盖进度口径**：`core/supervisor/observability.py::summarize_coverage`
+  是唯一口径真源，字段为 `total/by_state/covered/terminal/processed/pending/complete`。
+  对外“已挖掘/已覆盖”只等于 `covered`（严格证据覆盖）；`terminal` 含
+  `not_applicable/removed/superseded`；`processed` 为非 pending 单元数。`status` 始终
+  输出 `coverage_summary`，`coverage` 各分支输出 `summary`；Round 报告复用同一 helper，
+  不得再各自定义 covered。
+- **BX-R4-10 生命周期终态**：`lifecycle-*/state.json` 是 Round 封存权威（schema 2：
+  `terminal/outcome/stop_reason/sealed_at/report/coverage`）。post final 与显式 abort
+  在关闭 runtime 前调用 `Supervisor.seal_lifecycle`：先原子写终态文件，再冻结
+  supervisor 状态；`rebind_target/start/recover/reset_budget/claim/pull/checkpoint/next_round`
+  在封存后全部结构化拒绝，`next_action=LIFECYCLE_SEALED`。同 outcome 封存幂等，不同
+  outcome fail-closed；孤儿裁决与内部 aborted 收尾不封存，保证 recovery 可用。旧轮次
+  不追溯改写。
+- **BX-R4-11 跨轮历史视图**：`bugx_supervisor_status` 输出 `lifecycle_history`
+  （最多 20 条），只读 lifecycle `state.json`，旧轮次退回 `runtime.json` 并标记
+  `source="runtime"/legacy=true`；禁止读取 MB 级 `supervisor.json`。runtime 读取按
+  项目根做 30 秒 TTL 缓存，历史不参与任何门禁/调度决策。
 - **本轮长调用与 Finding 边界**：`begin_long_call` 未达 cap 时保持原有大窗口语义；达到
   cap 时不增加计数、不授予请求窗口，而是刷新心跳、保留受总期限约束的短安全租约、追加
   `long_call_cap_reached` 后给出 finish/checkpoint 或等待宿主恢复的拒绝。Supervisor sync
@@ -4458,10 +4567,12 @@ python3 scripts/benchmarks/run_multiround_benchmark.py --json
 
 - **五大门禁单一真源**: 严格对齐 `DOC-167`（《AI Agent 宿主组件框架设计》）与 `core/launch_phases/common.py::STARTUP_GATE_QUESTION_IDS` 定义的启动与自愈安全门禁：
   1. `cloud_sync` / `cloud_policy`: 云端同步门禁（`authorized`, `local`, `full`, `block`）；
-  2. `review_mode`: 审查方式门禁（`auto`, `interactive`, `off`）；
-  3. `polling_policy`: 轮询策略门禁（`auto`, `manual`, `off`）；
-  4. `fix_mode` / `auto_fix_code`: 修复模式门禁（`auto`, `confirm`, `off`）；
-  5. `commit_policy`: 提交策略门禁（`round`, `task`, `off`）。
+  2. `review_mode`: 审查方式门禁（`mcp-auto`, `manual`；输入别名 `auto` 归一为 `mcp-auto`）；
+  3. `polling_policy`: 轮询策略门禁（`auto`, `manual`）；
+  4. `fix_mode` / `auto_fix_code`: 修复模式门禁（`auto`, `log-only`；布尔简写 `auto_fix_code` 映射到两者）；
+  5. `commit_policy`: 提交策略门禁（`life`, `round`, `manual`；`none` 等输入别名归一为 `manual`）。
+  四个策略的值域与归一只在 `core/runtime/startup_policies.py` 定义，写入侧（CLI / WebUI /
+  `update_project_settings`）与读侧（`bugx engine pre`）共用，非法值在写入侧即 fail-fast。
 - **统一原子持久化**:
   - `core/runtime/project_settings.py` 统筹 `get_project_settings` 与 `update_project_settings`，针对当前被测工程的 `.bugx/config.json` 执行原子写保护与字段合法性校验；
   - 提供 `GET/POST /project/settings` 与 `GET/POST /projects/:hash/settings` REST 接口，支持对受管项目的动态读写；
@@ -4621,7 +4732,7 @@ FTS5 是运行库可选能力，不假定所有 Python 都有；缺失可进入�
 - **目标与边界**：支持 `bugx install --agent funide` 在通用用户级写入
   `~/.copilot/agents/bugx.agent.md`，并在 FunIDE 原生用户注册表
   `FunIDE 用户数据目录/funide/agents.json` 写入 BugX 角色（设置 → 智能体），项目级保留
-  `.github/agents/bugx.agent.md`；同时在 `funide/skills/bugx/SKILL.md` 与 profile
+  `.github/agents/bugx.agent.md`（该文件与 GitHub Copilot **物理共用**：两者都从 `.github/agents/` 发现工作区入口，安装器用 `copilot-family` 共用模板渲染同一份内容，并在装配后同步刷新两个共享宿主的登记哈希，卸载其一不删除仍被另一个引用的入口）；同时在 `funide/skills/bugx/SKILL.md` 与 profile
   `<User>/mcp.json` 的 `servers` 注册设置页 Skill/MCP，并在 `<User>/settings.json` 设置
   `chat.mcp.autostart = newAndOutdated`，在根 `.mcp.json` 保留项目兼容三通道；不修改
   `E:\FunIDE` 或其它 FunIDE 角色，不把 FunIDE 声称为无头宿主。FunIDE 登录态下按
@@ -4633,7 +4744,7 @@ FTS5 是运行库可选能力，不假定所有 Python 都有；缺失可进入�
 - **交互与执行契约**：`ExecutionContract(supports_headless=false, host_surface=desktop)`；
   当前没有独立 `AskUserQuestion` 证据，`BUGX_INTERACTION_REQUEST` 交由 FunIDE UI/外层
   控制器或 TTY 承接，没有承接者时阻断。
-- **安装事务**：通用用户级 Agent、FunIDE 原生 `agents.json` 角色、原生 Skill、profile `mcp.json`、profile `settings.json` 的 MCP 自动启动项、`.github/agents/bugx.agent.md` 与 `.mcp.json` 纳入安装事务；登录态云 Agent 采用远端版本基线合并，云端失败保留本地文件并返回同步状态；用户级目标按所有权标记备份，项目卸载保留跨工作区 Agent/Skill/MCP，MCP 写入只更新各自配置中的 BugX 保留键，幂等重装不重复写入，用户服务器保持原样。
+- **安装事务**：通用用户级 Agent、FunIDE 原生 `agents.json` 角色、原生 Skill、profile `mcp.json`、profile `settings.json` 的 MCP 自动启动项、`.github/agents/bugx.agent.md` 与 `.mcp.json` （`copilot-family` 共用模板）纳入安装事务；登录态云 Agent 采用远端版本基线合并，云端失败保留本地文件并返回同步状态；用户级目标按所有权标记备份，项目卸载保留跨工作区 Agent/Skill/MCP，MCP 写入只更新各自配置中的 BugX 保留键，幂等重装不重复写入，用户服务器保持原样。
 - **验证判定**：注册表/模板/安装事务/Windows 自定义路径发现均有定向回归；真实 FunIDE
   桌面 Agent 的 ACP → MCP → checkpoint → post 闭环未自动化接入时，状态只能记为
   `UNVERIFIED_HOST`，不得用静态测试冒充宿主验收。
@@ -4726,7 +4837,7 @@ sequenceDiagram
 4. **全生态 Worker 工具精益分层**：Worker 工具精简至 9 个核心原子能力（`claim`, `heartbeat`, `begin_long_call`, `inspect_source`, `run_sandboxed_probe`, `test_verify`, `submit_finding`, `checkpoint`, `status`），原子化合并认领与启动，Epoch 租约代数防脑裂。`run_sandboxed_probe` 仅接受有界 argv 并以 `shell=False` 从项目根启动，捕获输出并在超时后清理独立进程组；它不是 OS 文件系统沙箱，被执行程序仍可访问项目外路径，`artifact_root` 约束由 Worker 协议和提示要求，不能当成 OS 级写入限制。
 5. **全宿主自适应 AI 语义侦察（Recon Scout）**：支持 OpenCode / Claude Code / Codex / Cline 原生无头拉起，内置反递归环境变量矩阵检测，有界推理超时与完整进程组回收后静态播种回退，带滑窗（$\pm 5$ 行）模糊代码锚定门禁与容错 JSON 提取器。工具清单取证按宿主事实读取：项目级 MCP 配置路径与其容器键统一来自 `host_registry.host_project_mcp_containers()`（OpenCode `mcp.servers`、Codex TOML `mcp_servers`，解析失败即跳过该文件），Skills 递归匹配 `<category>/<name>/SKILL.md`；汇点切片只接受解析后仍位于项目根内的相对路径，绝对路径、`..` 越界与符号链接一律丢弃；单条假说的脏 `line` 只跳过该条，不清空整批已锚定假说。
 6. **全生态宿主 LRU 自动修剪**：全局配置严格限制最多保留 3 个最近活跃项目，物理存在性校验自动清理孤儿条目，杜绝 IDE 启动雪崩与项目间覆盖踩踏。
-7. **硬编码凭据与静态汇点双轨闭环**：`scan_high_entropy_secrets` 提取高熵凭据/密钥与 `code_analyzer` 汇点检测并轨，为敏感配置注入 `hardcoded_secret` 汇点切片；`test_strategy.py` 将硬编码凭据锁定基准分 80+ 并自动激活 `exploit-synthesis`，与 `safe_config` 负对照（环境变量动态读取）形成 81.0 vs 11.0 显著风险级差。
+7. **硬编码凭据与静态汇点双轨闭环**：`scan_high_entropy_secrets` 提取高熵凭据/密钥与 `code_analyzer` 汇点检测并轨，为敏感配置注入 `hardcoded_secret` 汇点切片；`audit_test_strategy.py` 将硬编码凭据锁定基准分 80+ 并自动激活 `exploit-synthesis`，与 `safe_config` 负对照（环境变量动态读取）形成 81.0 vs 11.0 显著风险级差。
 8. **精准假说替代与去重融合门禁（Attack Graph Deduplication & Superseding）**：在 `_on_hypothesis_proposed` 中建立智能融合网关，以 `(source_file, line ±3, sink_id)` 为锚点，当 AI 确认的高置信假说进入时，自动检索并物理清除同源粗粒度静态初筛假说（`hypo:init:*`）及同类冗余假说，确保作战图谱节点 100% 精益无双轨冗余。
 9. **Web 规范真前端依赖鉴别器**：`detect_web_project` 废除仅凭 `package.json` 盲目判定 Web 项目的粗暴逻辑，引入 `WEB_FRONTEND_FRAMEWORK_DEPS`（React/Vue/Svelte/Angular 等）与前端视图资产探测，纯 Node.js 后端服务（Express/Nest/Fastify）自适应标记为 `NOT_APPLICABLE`，杜绝无障碍与焦点规则误伤后端 API。
 
@@ -5711,17 +5822,23 @@ Worker 子代理把确定性操作（探针执行、sha256、receipt 构造、ch
 |------|--------|------|------|
 | collect | 宿主（确定性） | core 批量 claim（同文件互斥跳过补位、全量候选池）→ 边界电池实跑 → artifact/sha256/execution_receipt 落盘 → 判读包生成 | ~1s/单元 |
 | judge | bugx-judge 子代理（推理） | 读判读包（源码切片+电池实测），一回合输出裁决 JSON（clean/bug/insufficient_data + findings） | ~10-50s，并行 |
-| settle | 宿主（确定性） | 解析裁决 → 实跑每条 finding 的 reproduction 命令生成防伪造收据（仅允许 python3 前缀）→ 构造 checkpoint payload（证据只取 passed+exit0 探针）→ 提交 Supervisor | ~0.4s/单元 |
+| settle | 宿主（确定性） | 解析裁决 → 实跑每条 finding 的 reproduction 命令生成防伪造收据（仅允许 python3 前缀）→ 构造 checkpoint payload（只取显式 behavioral 且 passed+exit0 的探针；失败复现须绑定 Finding）→ 提交 Supervisor | ~0.4s/单元 |
 
 关键不变量：
 - 判读包 self-contained（源码 ≤6000 字符、观测各 ≤900 字符），judge 无需任何工具或协议；
 - reproduction 收据由宿主真跑产生，judge 声明不构成执行证据；
 - 电池全 error 的单元记 `unverified`，不得以 error 探针冒充 covered；
+- 证据语义与进程退出码正交：`inspect <symbol>`、`module members` 显式标记为 `introspection`，即使 passed+exit0 也永不晋升 `covered`；缺 `evidence_kind` 同样 fail-closed；
+- 失败的 behavioral reproduction 只在存在 Finding 时覆盖主单元，其他单元必须各自提供 behavioral 证据；
 - 业务单元门禁不变（内部 100% 后解锁）；findings 确认协议不变。
 
 ### 实测基线
 
 bugxtest 24 单元项目：5 单元 collect 5.8s + 5 judge 并行 51s + settle 2.0s ≈ 60s/批；旧路径 18-32 分钟/批。judge token ~15k/个 vs 旧 worker 90-240 万。判读质量：探针伪影（解绑 `__init__` 的 AttributeError、契约外输入崩溃）被正确判 clean。
+
+### 证据语义门禁（2026-11-29）
+
+`checkpoint_payload_from_verdict` 曾把任何 `status=passed`、`exit_code=0` 的电池条目晋升为 `covered`，导致只读取符号签名的 `inspect` 探针被误记为行为覆盖。现在 `run_battery` 与 `execute_reproduction` 在 artifact 和 checkpoint evidence 中写入显式 `evidence_kind`；审视类探针固定为 `introspection`，其余执行类探针为 `behavioral`。消费侧只接受 behavioral 通过证据，或绑定 Finding 的 behavioral 失败复现；缺少分类、审视复现、无 Finding 的失败复现均保持 `unverified`。该变更不修改 Supervisor 状态机，也不把历史错误 covered 自动改写为真实验证；历史单元只能经引擎支持的失效/重领路径重新取证。
 
 ### 机器初审层（pre-screen）与规则自进化（DOC-257 续，2026-11-03）
 
@@ -5959,7 +6076,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **并发协调** | `core/supervisor/` | `Supervisor` 聚合根、`task_scheduler`、`lease_manager`、`checkpoint_pipeline`、`worker_runtime`、`state_store` |
 | **缺陷账本** | `core/ledger/` | 不可篡改缺陷账本 `finding_io`、`lesson_ledger`、`patterns`、`incidents`、`sync_ops` |
-| **自愈修复** | `core/repair/` | L7 自愈主循环 `l7_repair_loop`、`test_generator`、`test_quality_auditor`、`patch_synthesizer` |
+| **自愈修复** | `core/repair/` | L7 自愈主循环 `l7_repair_loop`、`suite_generator`、`suite_quality_auditor`、`patch_synthesizer` |
 | **模糊测试** | `core/fuzzing/` | 变异输入生成器 `fuzz_input`、双沙箱差分验证预言机 `differential_oracle` |
 | **能力规划** | `core/planning/` | Git Diff 2-hop 符号波及剪枝器 `impact_pruner`、能力路由与规划器 `capability_planner` |
 | **知识检索** | `core/retrieval/` | 代码度量引擎 `code_analyzer`、局部自我中心网 `graph_ego`、符号索引与切片提取 |
@@ -6198,7 +6315,7 @@ RSI 引擎能力模型显式化为三方向闭环：
 
 **背景**：§69.7 记录的"墙钟乘数 3-6.7×（收尾空转待治理）"，其主源是会话 post/idle 后 controller 空转 30-64min。build.558 引入孤儿 owner 看护（`channel_lifecycle._orphaned_owner_reason`：父进程 PID 变化 + 空闲 ≥60s + 无 inflight → ≤75s 自释放），意图让宿主死亡后不再空转满 1800s idle。
 
-**根因（声明≠执行的残留）**：`_channel_idle_monitor_loop` 用**同一个** `idle_elapsed` 变量同时驱动两个周期——孤儿检测门槛 `>= 60s`，idle 自退每 `>= period`（默认 30s）就把该变量清零。生产路径 `rpc_server.main → serve(role, takeover)` 未传 `idle_interval`（默认 None → period = 30s），因此 `idle_elapsed` 永远在 30s 处归零，够不到 60s 孤儿门槛，`_orphaned_owner_reason` **不可达**；函数 docstring 承诺的"解耦为双周期"在代码里并未实现。宿主死亡后依然空转满 idle 超时，3-6.7× 墙钟乘数主源未被真正消除。
+**根因（声明≠执行的残留）**：`_channel_idle_monitor_loop` 用**同一个** `idle_elapsed` 变量同时驱动两个周期——孤儿检测门槛 `>= 60s`，idle 自退每 `>= period`（默认 30s）就把该变量清零。生产路径 `rpc_server.main → serve(role, takeover)`（该 `takeover` 形参从未被消费，已随独占租约契约于 2026-11-28 删除）未传 `idle_interval`（默认 None → period = 30s），因此 `idle_elapsed` 永远在 30s 处归零，够不到 60s 孤儿门槛，`_orphaned_owner_reason` **不可达**；函数 docstring 承诺的"解耦为双周期"在代码里并未实现。宿主死亡后依然空转满 idle 超时，3-6.7× 墙钟乘数主源未被真正消除。
 
 **修复**：`core/mcp_handlers/channel_lifecycle.py` 新增独立 `owner_watch_elapsed` 计时器，孤儿检测改用它累积、不再与 idle 周期共用；idle 自退仍用 `idle_elapsed`。两周期真正解耦。
 
@@ -6238,9 +6355,11 @@ RSI 引擎能力模型显式化为三方向闭环：
 
 支持同一项目工作区（`--root`）同时接入多个 `role=host` 的 MCP 宿主（如 Antigravity、Qoder、Claude Code、Codex、DSH 等），在宿主中途动态加入或退出时实现**零重复挖掘、按需弹性分配、故障快速回收与安全终态收敛**。
 
-1. **废除启动期 `controller.lock` 独占阻塞**：
+1. **废除 `controller.lock` 独占阻塞（2026-11-28 完成物理拔除）**：
    - [rpc_server.py](file:///Users/sp/workspace/bug-hunter/core/mcp_handlers/rpc_server.py) 在 `role == "host"` 启动时不再独占 `state_root/controller.lock`，改为调用 [host_registry.py](file:///Users/sp/workspace/bug-hunter/core/supervisor/host_registry.py) 注册到 `state_root/hosts.json`（由 `supervisor.json.lock` 保护）。
-   - 后台 `_host_session_heartbeat_loop`（[channel_lifecycle.py](file:///Users/sp/workspace/bug-hunter/core/mcp_handlers/channel_lifecycle.py)）每 5 秒续约一次宿主租约（默认 TTL 30s）；通道关闭时调用 `detach_host` 优雅注销。
+   - 独占租约实现不再以「死代码 + 空操作旗标」形式残留：`_ControllerLease`、`_takeover_holder`、`_read_lease_holder`、`_holder_idle_seconds`、`_record_host_channel_unavailable`、`BugxMcpService.acquire_controller_lease()`、`serve(takeover=...)`、`bugx mcp serve --takeover` 与 `exception.mcp.session_occupied` 文案已一并删除；`--takeover` 现在在 CLI 与 RPC 两层都被 argparse 直接拒绝（退出码 2）。
+   - `host-channel-unavailable.json` 只保留**只读自愈**：历史残留按 TTL、时间可解析性与 `holder_pid` + `holder_process_start_token` 身份一致性判定，过期或身份不符即清除；当前实现不再写入该文件。
+   - 后台 `_host_session_heartbeat_loop`（[channel_lifecycle.py](file:///Users/sp/workspace/bug-hunter/core/mcp_handlers/channel_lifecycle.py)）每 5 秒续约一次宿主租约（默认 TTL 30s）并刷新 host session proof，因此 Host proof 的活动年龄上限取 60s（12 个心跳周期）；通道关闭时调用 `detach_host` 优雅注销。
    - **协议版本兼容校验（替代物理路径哈希一致）**：`hosts.json` 与 `RunState` 校验 `supervisor_protocol_version`（当前 `1`），允许不同宿主经由不同 `PATH`/副本（如仓库源码 vs `~/.bugx`）并发混跑，仅在状态协议不兼容时 fail-closed 拦截。
 
 2. **幂等 Join 与多宿主归属模型**：
@@ -6296,3 +6415,150 @@ sequenceDiagram
    - `hosts.json` 持久化每个宿主的 `active_domain` 与 `active_module`；
    - `bugx_supervisor_pull` 支持可选 `preferred_domain` 与 `cluster_by_domain`（默认 `true`）：单次拉取仅成组派发同一关联域/模块的单元（不混塞跨域单元），同一宿主连续拉取保持上下文粘性；当前域挖完后自动平滑切换到剩余最高风险的新域。
 3. **验证结果**：在 `$TMPDIR/bugx-tests-risk-affinity-*` 隔离项目中完成单宿主冷启动高风险优先与双宿主真实 MCP 进程域粘性组团验证（`h_db` 连续两批纯拉取 `database` 2+1 单元后自动切至 `auth` 2 单元，`h_ui` 成组拉取 `frontend` 2 单元），退出码 `0`（`ALL_RISK_AND_AFFINITY_TESTS_PASSED`），临时文件已物理清理。
+
+### 敏感凭据与共享普通文件读取边界（2026-11-29，AUDITED_OK）
+
+1. **目标与证据**：消除 `flywheel_client.py::_stored_auth_token` 跟随符号链接读取凭据、在 FIFO 上阻塞及无 dirfd 平台不可用的问题；复用既有 `secure_atomic` 与 `bugx_paths` 原语，不新增平行读取实现。
+2. **设计闭合**：`read_regular_file` 在 POSIX 使用组件级 dirfd/no-follow 遍历；其他平台使用 `assert_no_symlink_components` 检查 junction/reparse point，并以 `lstat/fstat` 的身份、大小和 mtime 复核打开前后竞态。两条路径共用有界读取核心，打开均带 `O_NONBLOCK`，非普通文件、超限或读取中变更强失败。
+3. **失败与影响**：凭据缺失、损坏、UTF-8/JSON 非法或文件不安全时返回未认证，不发起带凭据请求；调用方字段优先级与 trim 语义不变。旧的不安全读取行为被移除，不保留兼容回退。
+4. **验证与遗留**：引擎观察到的正例和反例覆盖最终/父级 symlink、目录、FIFO、超限、父目录替换、模拟 Windows reparse point、凭据字段回退与损坏输入；凭据加载与公共读取器有行为收据。helper 账本为 `covered`，但直接收据仅证明符号存在，不计作行为复验；Windows 真机、完整 ACP/自治生命周期及全库覆盖仍为 `UNVERIFIED`。
+
+### 文件锁权威收敛与 W1–W4 后续工单闭环（DOC-009 / D18–D19，2026-11-28，AUDITED_OK）
+
+1. **禁止删锁与接管（W1 / W4）**：`interfaces/cli/bugx_cli/infra/ai_advisor.py::DeterministicHealer.heal_stale_locks()` 移除 `_is_pid_alive` 与 `lock_file.unlink()`，改为只读枚举；`core/launch_phases/supervisor_bridge.py` 移除 `supervisor.json.lock` 的 `unlink()`。
+2. **`O_CREAT|O_EXCL` 轮子迁移（W2）**：`core/probes/ui_repair.py` 迁移至 `file_lock(mode="try")`（竞争映射 `status="BLOCKED"`）；`core/runtime/project_init.py::_acquire_lock` 迁移至 `file_lock(mode="wait", timeout=30.0)`，删除 `_pid_alive` 与 `finally: lock.unlink()`。
+3. **强类型异常与跨模块耦合消除（W3）**：`core/secure_atomic.py` 新增 `LockBackendMissing(LockUnsupported)`，`device_identity.py`、`session_runtime.py`、`skill_pack.py` 统一改用 `except LockBackendMissing`；`checkpoint_pipeline.py` 与 `attack_graph_store.py` 改用 `file_lock` 替代 `coverage_evidence._exclusive_lock`；`core/ledger/verify_life.py` 提供 `set_life_lock_file()` 供 `core/launch_phases/common.py` 调用，消除全局锁路径字段直写。
+4. **L-8 / L-10 与 W6 闭环收敛**：`core/secure_atomic.py` 新增 `supports_shared_file_lock()` 与 `sidecar_lock_path()`；`audit_supervisor._read_lock()` 在无共享原语平台显式退化为 `shared=False` 串行化；`cloud_client.py` 移除 `credential_file_lock` 导入并改用 `sidecar_lock_path()` + `file_lock`；`opencode` ACP 冒烟（`VERIFIED`）与 `BugxMcpService` Host/Worker 全协议闭环（`COMPLETE`）在隔离项目通过。
+
+### 多宿主并发读写冲突治理、外置 Worktree 隔离与串行合并队列（DOC-010，2026-11-29，AUDITED_OK）
+
+1. **项目级跨 Lifecycle RW 文件租约与跨平台锁收敛（S1）**：新增 `core/supervisor/project_file_leases.py`（`.bugx/locks/active-file-leases.json`），同文件允许 `read` 并发、`write` 严格排他，并按全局锁序 `merge.lock → supervisor.json.lock → active-file-leases.json.lock → shared-coverage.json.lock` 杜绝死锁；`shared_coverage.py` 同步移除裸 `fcntl.flock`，统一收敛至 `core/secure_atomic.py::file_lock` + `atomic_write_json`。
+2. **调度器托管的外置写 Worktree 物理隔离（S2）**：新增 `core/supervisor/worktree_manager.py`，在被测仓库外部（默认 `~/.bugx/worktrees/<project_hash>/<lease_id>`）创建独立修复 worktree 与 `bugx/fix-*` 分支，绑定至 `WorkerClaim`（`worktree_path`/`worktree_branch`/`worktree_base_head`）；死宿主/退场回收时先归档未提交 diff 至 `orphan-worktree.patch` 再 `git worktree remove --force` + `prune`。
+3. **单写者串行 Merge Queue 与热点派生文件守卫（S3 / S5）**：新增 `core/supervisor/merge_queue.py`（`.bugx/state/merge-queue.json` + `.bugx/locks/merge.lock`），按 `QUEUED → REBASING → VERIFYING → MERGED | MERGE_CONFLICT | POST_REBASE_VERIFY_FAILED | NEEDS_HUMAN_MERGE` 串行合入专用集成分支（Git 原生 `update-ref` CAS 推进，绝不污染脏主工作树），强制执行热点派生文件守卫（默认 `core/engine-integrity.json`、`core/bundled_docs/manifest.json`）与 Post-Rebase `verify_command` 语义冲突拦截；`finish_sync.py` 阻断存在未收敛合并队列项时的提前 `finish`。
+4. **写前哈希乐观锁 CAS 与全链路穿透（S4 / S6）**：`core/secure_atomic.py` 新增 `FileConflictError`、`file_sha256`、`atomic_write_if_sha256` / `atomic_write_text_if_sha256` / `atomic_write_json_if_sha256`；MCP 新增 `bugx_supervisor_merge_enqueue` / `bugx_supervisor_merge_process` / `bugx_supervisor_merge_status` / `bugx_supervisor_merge_land` / `bugx_supervisor_file_leases`（并扩展 `bugx_supervisor_pull` 的 `write_access` / `isolate_worktree`），CLI `core/supervisor/cli.py` 同步提供对等子命令。
+
+### DOC-PERF-02：`target_rebound` 覆盖快照瘦身
+
+- 问题：`target_rebound` 事件内联完整旧覆盖快照（`previous_coverage`，约 1MB/条），5 条即使
+  `supervisor.json` 达 5MB+，每次 MCP `status` 都要反序列化、深拷贝并重算 hash，触发超时。
+- 契约：事件只记录 `previous_coverage_digest`（sha256）与 `previous_coverage_counts`（按状态计数），
+  二者纳入 hash-chain；完整快照以摘要为键幂等 append 到同目录 `supervisor.coverage-snapshots.jsonl`。
+  归档目录不可定位、旁路文件为符号链接或写入失败时，rebind fail-closed 抛 `PersistenceError`。
+- 不变量：hash-chain 全链校验语义不变；新契约下无任何读取方依赖内联 `previous_coverage`。
+- 存量：已含内联快照的旧事件仍可通过校验，待 `MAX_HISTORY_EVENTS` 裁剪滚出窗口，或新开 run 后消失。
+
+
+## DOC-SETTLE：结算栅栏与单一结算权威（多宿主收口协议）
+
+- 动机：多宿主并行挖掘共用同一 polling/lifecycle 的单一 Supervisor 账本；`finish/post`
+  是对共享 Round 的全局栅栏。此前 peer 宿主持续续领会令 `active_workers_remaining`
+  永不消除，Round 无法收口，且两个宿主同时 post/finish 缺少结构化互斥（多端风险）。
+- 状态：`RunState.settlement`（可空）：`{phase: draining|settling|settled|aborted,
+  owner_host_id, epoch, requested_at, deadline}`；`phase` 合法集合见
+  `supervisor_models.SETTLEMENT_PHASES`，`from_dict` fail-closed 校验。
+- 栅栏：`settlement_sync.barrier_active()` 在 `claim`（claim_sync）与 `pull`
+  （multi_host_scheduler）锁内检查——draining 期停止签发**新**租约；在途
+  checkpoint/heartbeat/long_call 不受影响（活性与证据完整性保留）。
+- 结算权威：`request_settlement` 锁内 CAS——他人未过期的排干请求返回
+  `SETTLE_IN_PROGRESS`；deadline 过期后接管者 `epoch+1`（owner 崩溃不死锁）。
+  claim 拒绝错误前缀 `SETTLEMENT_DRAINING`，MCP claim handler 映射
+  `data.next_action=WAIT_SETTLE`（retry_after_ms=2000）。
+- 两阶段结算：MCP `bugx_supervisor_finish` 新增 `drain_timeout_seconds`（30-3700s）
+  ——peer 在途时拉起栅栏并返回 `DRAINING`，排干后重试 finish；CLI
+  `bugx engine post --drain [--drain-timeout N]` 同语义，超时以 **rc=3** 结构化
+  退出并释放栅栏（成功→settled，失败/异常→aborted，均落链）。
+- 不变量：并行门禁（peak/overlap/authenticity）语义不变；栅栏只影响"新租约"，
+  不影响既有租约与证据；`deadline = now + max(drain_timeout, 最长在途租约剩余+30s)`。
+- 事件：`settlement_requested(takeover)/settlement_completed/settlement_aborted`
+  纳入 hash-chain。
+
+
+## Supervisor 状态持久化性能契约（DOC-PERF-03）
+
+多宿主并发下 Supervisor 单一 `supervisor.json` 的整篇解析/重写是锁竞争主因，现行契约：
+
+- **轮询旁路**：每次权威快照提交后原子写 `<state>.summary`（revision/status/ts）；
+  `status`/`gate` 带 `since_revision` 且摘要命中（≤10s）时直接返回，不取全局锁。
+  摘要缺失/损坏/过期/版本不符一律回退加锁路径；lease 回收等 refresh 副作用最多滞后 10s。
+- **读缓存**：`StateStore.read_primary` 先读 `<state>.revision` 栅栏，键
+  `(revision, mtime_ns, size)` 命中即用 pickle 复原独立对象，跳过 JSON 解析与
+  `RunState` 校验/事件链重算。写序固定 `backup → primary → revision`（栅栏最后），
+  撕裂窗口只 miss 不误命中；`BUGX_SUPERVISOR_READ_CACHE=0` 关闭。
+- **心跳合并写**：未显式指定租期的 heartbeat 在存量租约剩余 > max(60s, 0.5×租期) 时
+  不重写 claim 租约、不追加 `worker_heartbeat` 事件（主快照保持 clean 不落盘）；
+  宿主注册表与文件租约仍每次续活。可观察行为：心跳事件变稀疏；失效回收最多滞后
+  0.5 个租期。
+- **度量**：`_mutate/_query_readonly` 的 `lock_wait_ms/read_parse_ms/op_ms/persist_ms/
+  total_ms` 与 `lock_timeout(write|read)` 落 `<state>/supervisor-perf.jsonl`
+  （≥20ms 才写，`BUGX_SUPERVISOR_PERF=0` 关闭）。
+- **未采纳（需独立审计）**：coverage 分片（实测占快照 56.6%）与事件链压缩/事件日志化
+  （阶段 3）涉及 state/backup/revision 栅栏、finding 事务与 recover 语义的破坏性迁移。
+
+
+## 多宿主共通性实测衍生修复（DOC-20261130-A/B/C/D/E/R，AUDITED_OK）
+
+> 背景：一轮真实多宿主实测（同一 `lifecycle-000009/lifecycle-000001` 下 3 个 `host_id`
+> 并发 claim）验证了共享调度的数据共通性，同时暴露 5 项缺陷与 1 项健壮性缺口。逐条
+> 对抗审计后修复；每项均附仓库外临时回归，过程文件已物理清理。
+
+- **A `host_registry.unit_module_path()` 与 claim/heartbeat 注册补模块**：直连
+  claim 通道的宿主此前只写 `inflight_count`，「谁在挖」视图看不到负责模块。新增
+  公共解析函数（`<阶段>:<编号>:<path>::<symbol>` → path，非路径单元返回空），
+  `claim_sync.apply_claim_operation` 与 `worker_lifecycle.heartbeat` 注册时写入
+  `active_module`；解析不到传 `None`，注册表保留既有值、不覆盖。边界：不改活性/TTL
+  语义，`active_domain` 仍仅由 pull 声明。
+- **B `coverage_bootstrap.enforce_startup_gate_or_selfheal()`**：沿用上一生命周期
+  行集时可能漏列本周期新增私有符号，导致 start 报 `COVERAGE_MANIFEST_UNTRUSTED`
+  并迫使人工二次引导。三个写盘分支（reconcile / previous_lifecycle / 全新发现）
+  统一在写盘后自校验；不合格且 lifecycle 未启动（bootstrap 前置条件）时用当前源码
+  fresh 重扫重写并复验，仍失败才 `COVERAGE_SELF_CHECK_FAILED`。正常路径零副作用，
+  已验幂等（合格清单再次校验零写入）。
+- **C `module_coverage discover --write`**：原实现只打印、从不落盘，`--manifest`
+  形同虚设，`REBUILD_COVERAGE` 通道看起来「修了也没用」。新增显式写回：写盘前跑
+  `startup_gate_errors`（含异常兜底），未通过拒绝覆盖权威清单；省略时保持打印。
+- **D（R）孤立 revision fence 自愈**：`recovery_sync.recover` 在写锁内识别「仅
+  `supervisor.json.revision` 存在、无 state/backup」——即启动在写快照前崩溃的残留，
+  无任何可恢复数据——清除栅栏并抛 `NoRunError`；任一快照存在都不得进入清理分支。
+  修复前该状态使 start/recover 互相卡死（实测只能手删文件）。
+- **E `live_hosts_view` stale 标记**：active 条目若心跳龄 > `HOST_PRUNE_AFTER_SECONDS`
+  则标记 `stale=true` 并计入 `totals.stale_active`；纯视图层，绝不物理删除真实条目。
+- **不变量**：快照优先于栅栏（D）；bootstrap 只在未启动 lifecycle 上可写（B）；
+  discover 默认不写盘（C）；stale 只读标记（E）；模块字段只增不覆盖（A）。
+
+
+## 存储格式 v2：coverage 分片 + 事件链压缩 + 跨轮聚合（DOC-STORAGE-V2）
+
+### 设计（已对抗审计，全部 AUDITED_OK）
+
+1. **coverage 分片**：coverage 不再内联进 `supervisor.json`，写 `<state>.coverage.json`
+   （`{"schema":"bugx-coverage-sidecar/1","revision":N,"coverage":{…}}`）与上一代
+   `<state>.coverage.bak.json` 双代；主快照仅留 `coverage_sha256` 绑定。persist 写序
+   固定 **coverage.bak ← coverage.cur → backup → primary → revision（栅栏最后）**。
+   读侧按 revision 配对：cur 命中用 cur，否则 bak，双代皆不匹配 → `RECOVERY_REQUIRED`
+   fail-closed。legacy 内联快照读侧照常解析（迁移在首次 persist 完成单向升级）。
+   read-cache 键加入 sidecar stat：sidecar 缺失/被改即缓存失效，不掩蔽损坏。
+2. **事件链压缩**：`append_event` 对单字段序列化 >8KB 的字段替换为
+   `{"__compact__": {sha256, bytes, count}}` 摘要占位（实证：run_started 内嵌全量
+   coverage_units 曾占快照 834KB/50%）。`MAX_HISTORY_EVENTS=1000` 裁剪与
+   `history_anchor` 链机制不变。
+3. **finding-commit 事务**：`submit_finding` 原子事务同样 sidecar 先行 + state_bytes
+   去 coverage + `coverage_sha256` 绑定，写序与普通 persist 一致。
+4. **跨轮聚合**：`core/supervisor/cross_round.aggregate(root)` 只读扫描全部
+   `pollings/*/lifecycles/*/state/supervisor.json`（mtime 升序，新轮覆盖旧值），
+   输出每轮计数 + 项目级去重口径；`coverage status/check` 人类输出加「跨轮聚合」行，
+   JSON 增加 `cross_round` 字段；验收工件读取（post_receipt）对分片快照自动合并 sidecar。
+
+### 对抗审计记录
+
+| 质疑 | 结论 |
+|---|---|
+| 崩溃窗：sidecar 已写、primary/fence 未写 | 读侧落 N-1 并由 bak(N-1) 配对（实测 CRASH_W1_BAK_FALLBACK_OK），cur(N) 不误用 |
+| 崩溃窗：primary 已写、栅栏未写 | 既有「backup/primary 互为佐证 re-anchor 前滚」消化；coverage@N 由 cur(N) 提供 |
+| sidecar 双代全丢 | `RECOVERY_REQUIRED` fail-closed（实测 W2）；recover 走 backup 配对逻辑同源 |
+| read-cache 掩蔽 sidecar 损坏 | cache 键纳入 sidecar stat，缺失/被改即失效重解析 |
+| legacy 内联快照 | 读侧兼容，首次 persist 单向升级；不保留双轨写 |
+| 事件压缩破坏审计链 | 压缩发生在 hash 计算前，链完整性不变；摘要含 sha256/bytes/count 可定位 |
+| `coverage_units` 字段消费方 | 全仓无消费方（仅 parallel_gate 自身字段同名，无关） |
+| 验收工件/收据读到分片快照 | post_receipt 读取时自动合并 sidecar，coverage_debt_units 口径不变 |
+| 锁 | coverage 写仅发生在主锁内 persist，不引入第二把锁 |
+| from_dict 顺序校验引用 coverage（business_admissions 成员校验） | sharded 形态下结构校验照做、成员校验延迟到 sidecar merge 后（新增 `validate_business_admissions`，L4 复跑 10/10） |

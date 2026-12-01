@@ -242,8 +242,19 @@ def _validate_existing_package(dest: Path) -> dict[str, Any]:
         raise CliError(f"MiniMax 插件目标不是目录: {dest}")
     manifest = dest / ".minimax-plugin" / "plugin.json"
     _assert_no_symlink_components(manifest)
+    entries = list(dest.rglob("*"))
+    if len(entries) > 2048:
+        raise CliError(f"MiniMax 插件目录条目超过 V1 上限: {dest}")
+    for entry in entries:
+        _assert_no_symlink_components(entry)
+        if not entry.is_dir() and not entry.is_file():
+            raise CliError(f"MiniMax 插件包包含特殊文件: {entry}")
+        if entry.is_file() and entry.stat().st_nlink > 1:
+            raise CliError(f"MiniMax 插件包禁止硬链接文件: {entry}")
     if not manifest.exists():
-        if any(dest.iterdir()):
+        # 仅含空骨架目录（如上次中断残留的 .minimax-plugin/ / agents/ / skills/）时
+        # 允许就地自愈覆盖，只对存在真实文件且无 manifest 的目录拒绝覆盖。
+        if any(entry.is_file() for entry in entries):
             raise CliError(
                 f"MiniMax 插件目录已有未知内容，拒绝覆盖: {dest}"
             )
@@ -257,19 +268,11 @@ def _validate_existing_package(dest: Path) -> dict[str, Any]:
     if not isinstance(existing, dict) or existing.get("name") != _PLUGIN_NAME:
         raise CliError(f"MiniMax 插件目录属于其他插件，拒绝覆盖: {dest}")
 
-    entries = list(dest.rglob("*"))
-    if len(entries) > 2048:
-        raise CliError(f"MiniMax 插件目录条目超过 V1 上限: {dest}")
     total_bytes = 0
     for entry in entries:
-        _assert_no_symlink_components(entry)
         if entry.is_dir():
             continue
-        if not entry.is_file():
-            raise CliError(f"MiniMax 插件包包含特殊文件: {entry}")
         stat_result = entry.stat()
-        if stat_result.st_nlink > 1:
-            raise CliError(f"MiniMax 插件包禁止硬链接文件: {entry}")
         if stat_result.st_size > 16 * 1024 * 1024:
             raise CliError(f"MiniMax 插件单文件超过 V1 上限: {entry}")
         total_bytes += stat_result.st_size
@@ -476,8 +479,8 @@ def validate_install(root: Path) -> tuple[bool, str]:
         return False, str(exc)
     manifest = dest / ".minimax-plugin" / "plugin.json"
     mcp_path = dest / "servers.mcp.json"
-    agent_main = dest / "agents" / "bugx.md"
-    agent_worker = dest / "agents" / "bugx-worker.md"
+    agent_main = _minimax_custom_agent_path()
+    agent_worker = dest / _WORKER_PATH
     skill_file = dest / "skills" / "bugx" / "SKILL.md"
     required_files = (
         ("plugin manifest", manifest),

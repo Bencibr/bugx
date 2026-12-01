@@ -17,6 +17,7 @@ import argparse
 import json
 import re
 import sys
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -35,6 +36,38 @@ CONTROL_RE = re.compile(r"\b(if|elif|else|for|while|case|match|switch|catch|exce
 CONCURRENCY_RE = re.compile(r"\b(lock|mutex|semaphore|atomic|thread|async|await|transaction)\b", re.I)
 STATE_RE = re.compile(r"\b(state|status|transition|workflow|lifecycle|retry|rollback)\b", re.I)
 INPUT_RE = re.compile(r"\b(request|input|payload|argv|query|body|params|deserialize|parse)\b", re.I)
+
+# 同一 snapshot 在一次进程生命周期内可能被 1 万+ 个单元重复打分。
+# 4.3MB 攻击图每次 JSON 解析 + from_dict 约 70ms，按单元加载会把 pre
+# 从秒级拖到分钟级。按 snapshot 内容签名缓存只读假说列表；匹配条件仍由
+# 各调用点按原语义执行，避免改变风险得分。
+_HYPOTHESIS_CACHE: dict[tuple[str, int, int], list[dict]] = {}
+_HYPOTHESIS_CACHE_LOCK = threading.Lock()
+
+
+def _attack_hypotheses(root: Path) -> list[dict]:
+    """返回当前快照的只读假说列表；snapshot 变化即失效。"""
+    from core.autonomous_cve import attack_graph_store
+
+    try:
+        snapshot = attack_graph_store.snapshot_path(root)
+        stat = snapshot.stat()
+        key = (str(snapshot), stat.st_mtime_ns, stat.st_size)
+    except (OSError, ValueError, TypeError, attack_graph_store.AttackGraphStoreError):
+        return []
+    cached = _HYPOTHESIS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    with _HYPOTHESIS_CACHE_LOCK:
+        cached = _HYPOTHESIS_CACHE.get(key)
+        if cached is not None:
+            return cached
+        graph = attack_graph_store.load_graph(root)
+        result = list(graph.hypotheses.values()) if graph is not None else []
+        if len(_HYPOTHESIS_CACHE) >= 4:
+            _HYPOTHESIS_CACHE.clear()
+        _HYPOTHESIS_CACHE[key] = result
+        return result
 
 
 class StrategyError(ValueError):
@@ -165,15 +198,12 @@ def calculate_unit_risk_score(
     rel_file = path.split("::")[0].replace("\\", "/")
     if ai_hypotheses is None and root is not None:
         try:
-            from core.autonomous_cve import attack_graph_store
-            graph = attack_graph_store.load_graph(root)
-            if graph is not None:
-                matched_hypos = []
-                for h in graph.hypotheses.values():
-                    h_file = str(h.get("source_file") or "").replace("\\", "/")
-                    if h_file and (h_file == rel_file or rel_file.endswith(h_file) or h_file.endswith(rel_file)):
-                        matched_hypos.append(h)
-                ai_hypotheses = matched_hypos
+            matched_hypos = []
+            for h in _attack_hypotheses(root):
+                h_file = str(h.get("source_file") or "").replace("\\", "/")
+                if h_file and (h_file == rel_file or rel_file.endswith(h_file) or h_file.endswith(rel_file)):
+                    matched_hypos.append(h)
+            ai_hypotheses = matched_hypos
         except Exception:
             ai_hypotheses = []
 
@@ -345,13 +375,10 @@ def build_plan(root: Path, coverage: dict | None = None,
     ai_hypotheses_by_file: dict[str, list[dict]] = defaultdict(list)
     priority_focus_paths: set[str] = set()
     try:
-        from core.autonomous_cve import attack_graph_store
-        graph = attack_graph_store.load_graph(root)
-        if graph is not None:
-            for hypo in graph.hypotheses.values():
-                src = str(hypo.get("source_file") or "").replace("\\", "/")
-                if src:
-                    ai_hypotheses_by_file[src].append(hypo)
+        for hypo in _attack_hypotheses(root):
+            src = str(hypo.get("source_file") or "").replace("\\", "/")
+            if src:
+                ai_hypotheses_by_file[src].append(hypo)
     except Exception:
         pass
 
@@ -459,15 +486,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "scaffold":
         if not args.unit:
-            print("[test_strategy] ✗ scaffold 命令必须提供 --unit <scope>", file=sys.stderr)
+            print("[audit_test_strategy] ✗ scaffold 命令必须提供 --unit <scope>", file=sys.stderr)
             return 2
         root = args.root.resolve()
         scope = args.unit.strip()
         target_path = (root / scope.split("::", 1)[0]).resolve()
         try:
-            from core.repair import test_generator
-            symbol = test_generator.extract_target_symbol(target_path, scope)
-            code = test_generator.generate_unittest_suite(symbol, output_path=args.out)
+            from core.repair import suite_generator
+            symbol = suite_generator.extract_target_symbol(target_path, scope)
+            code = suite_generator.generate_unittest_suite(symbol, output_path=args.out)
             if args.json:
                 print(json.dumps({
                     "status": "success",
@@ -478,12 +505,12 @@ def main(argv: list[str] | None = None) -> int:
                 }, ensure_ascii=False, indent=2))
             else:
                 if args.out:
-                    print(f"[test_strategy] ✓ 已生成测试脚手架: {args.out}")
+                    print(f"[audit_test_strategy] ✓ 已生成测试脚手架: {args.out}")
                 else:
                     print(code)
             return 0
         except Exception as exc:
-            print(f"[test_strategy] ✗ 生成脚手架失败: {exc}", file=sys.stderr)
+            print(f"[audit_test_strategy] ✗ 生成脚手架失败: {exc}", file=sys.stderr)
             return 2
 
     try:
@@ -494,7 +521,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
         else:
             print(
-                f"[test_strategy] 单元 {payload['summary']['total']}，"
+                f"[audit_test_strategy] 单元 {payload['summary']['total']}，"
                 f"高风险 {payload['summary']['high_risk']}，"
                 f"行为面 {payload['summary']['behavior_surfaces']}"
             )
@@ -503,7 +530,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  {item['risk_score']:3d} {item['scope']} [{names}]")
         return 0
     except StrategyError as exc:
-        print(f"[test_strategy] ✗ {exc}", file=sys.stderr)
+        print(f"[audit_test_strategy] ✗ {exc}", file=sys.stderr)
         return 2
 
 

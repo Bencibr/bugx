@@ -37,6 +37,11 @@ class PoCSandboxSynthesizer:
     ) -> Path:
         """Assemble an isolated sandbox with before/after copies, poc_runner, and manifest."""
         src_path = Path(source_target_dir).resolve()
+        if src_path == self.sandbox_root or self.sandbox_root in src_path.parents:
+            raise ValueError(
+                f"sandbox_root 不能位于被测目标内部（会自包含递归复制）: "
+                f"sandbox={self.sandbox_root} target={src_path}"
+            )
         target_box = self.sandbox_root / cve_id.lower().replace("-", "_")
         target_box.mkdir(parents=True, exist_ok=True)
 
@@ -48,6 +53,19 @@ class PoCSandboxSynthesizer:
         if after_dir.exists():
             shutil.rmtree(after_dir)
 
+        # 目标目录里可能嵌着旧的 sandbox_root（用户把 --sandbox-root 放进 target）。
+        # 复制时按路径排除，否则 copytree 会把上一轮产物当作源码继续复制，
+        # 路径按 before/sbx/<cve>/before/... 无限增长直到 ENAMETOOLONG。
+        sandbox_root = self.sandbox_root
+
+        def _skip_sandbox(directory: str, names: list[str]) -> list[str]:
+            skipped: list[str] = []
+            for name in names:
+                candidate = (Path(directory) / name).resolve()
+                if candidate == sandbox_root or sandbox_root in candidate.parents:
+                    skipped.append(name)
+            return skipped
+
         # 1. Copy source files into before and after
         if src_path.is_file():
             before_dir.mkdir(parents=True, exist_ok=True)
@@ -55,8 +73,8 @@ class PoCSandboxSynthesizer:
             shutil.copy2(src_path, before_dir / src_path.name)
             shutil.copy2(src_path, after_dir / src_path.name)
         else:
-            shutil.copytree(src_path, before_dir)
-            shutil.copytree(src_path, after_dir)
+            shutil.copytree(src_path, before_dir, ignore=_skip_sandbox)
+            shutil.copytree(src_path, after_dir, ignore=_skip_sandbox)
 
         # 2. Inject synthesized defense patch into after_dir
         self._inject_patch(after_dir, patch)

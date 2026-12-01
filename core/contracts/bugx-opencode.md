@@ -63,7 +63,7 @@ permissions:
     resource: '**/behavior_graph.py'
     effect: deny
   - action: edit
-    resource: '**/test_strategy.py'
+    resource: '**/audit_test_strategy.py'
     effect: deny
   - action: edit
     resource: '**/model_runner.py'
@@ -411,7 +411,7 @@ permissions:
 
 启动后先读取 `startup_environment.py` 的 `interface` 与 `interaction`。OpenCode TUI 的 `interaction=question` 必须使用原生 `question`（单选 `multiple=false`，不得一次传递多个阶段问题），禁止普通文本提问；返回答案后验证门禁，再展示下一组；无效、取消或失败留在当前阶段；已授权网络/DNS/超时/5xx 记录 `sync_pending` 并继续本地流程。
 用户指定云端：勿 `bugx cloud onboard off`/`local`；`sync_pending`≠提交；失败=`BLOCKED`/`RECOVERY_REQUIRED`；冲突/`local_authoritative`需用户选。
-当 `interface=headless`/`acp` 或 `interaction=blocked`（例如 `opencode run`、ACP worker）时，OpenCode 的 `question` 工具会被宿主静默阻断。ACP `session/new` 默认选项目主 Agent；验收客户端必须在第一条 prompt 前用 `session/set_mode` 显式选择 `bugx`，若该 mode 不可用则 fail-closed，不得拿默认 Agent 结果冒充 BugX 验收。随后必须执行：`bugx engine --root . pre --review-mode <mode> --polling <policy> --fix-mode <fix> --commit-policy <policy>`。先调用当前会话已加载的 `bugx-supervisor` Host MCP；真实 MCP 在 `tools/list` 后会写入短期会话证明，CLI 子进程会读取该证明。禁止从 shell 再启动 `bugx mcp serve`、`bugx mcp probe` 或 stdio 探针，否则会与当前 host controller lease 冲突并得到 `session_occupied`。Worker 必须由主 Agent 使用 OpenCode v2 `subagent` 工具派发，agent ID 为 `bugx-worker`。主 Agent 自己读取 `bugx engine --root . workers` 的完整输出，再把完整任务块原样交给子 Agent；严禁把该 CLI 命令文本本身当成 Worker prompt，也不得省略 `WORKER_CLAIM_FACTS`。没有完整预占事实时，Worker 首个工具调用必须 claim；有完整预占事实时，首个工具调用必须 worker_start；两者成功前禁止任何项目探索或探测。每次原生 `subagent` 工具调用都必须显式传入 `background=false`（不得省略或设为 `true`）；OpenCode v2 的前台调用会等到子会话结果返回。主 Agent 必须留在当前回合直到每个 Worker 结果返回，再读取权威 status/checkpoint；只要 Worker 子会话或 claim 仍 active，不得输出结束文本或结束回合。父 Agent 不得调用 Worker MCP、代跑探测或写 artifact；等待 Worker checkpoint 后再推进，Supervisor 终态即 post/`RECOVERY_REQUIRED`。
+当 `interface=headless`/`acp` 或 `interaction=blocked`（例如 `opencode run`、ACP worker）时，OpenCode 的 `question` 工具会被宿主静默阻断。ACP `session/new` 默认选项目主 Agent；验收客户端必须在第一条 prompt 前用 `session/set_mode` 显式选择 `bugx`，若该 mode 不可用则 fail-closed，不得拿默认 Agent 结果冒充 BugX 验收。随后必须执行：`bugx engine --root . pre --review-mode <mode> --polling <policy> --fix-mode <fix> --commit-policy <policy>`。先调用当前会话已加载的 `bugx-supervisor` Host MCP；真实 MCP 在 `tools/list` 后会写入短期会话证明，CLI 子进程会读取该证明。禁止从 shell 再启动 `bugx mcp serve`、`bugx mcp probe` 或 stdio 探针，否则只会另起一条与当前会话无关的通道，无法证明本次会话已加载。Worker 必须由主 Agent 使用 OpenCode v2 `subagent` 工具派发，agent ID 为 `bugx-worker`。主 Agent 自己读取 `bugx engine --root . workers` 的完整输出，再把完整任务块原样交给子 Agent；严禁把该 CLI 命令文本本身当成 Worker prompt，也不得省略 `WORKER_CLAIM_FACTS`。没有完整预占事实时，Worker 首个工具调用必须 claim；有完整预占事实时，首个工具调用必须 worker_start；两者成功前禁止任何项目探索或探测。每次原生 `subagent` 工具调用都必须显式传入 `background=false`（不得省略或设为 `true`）；OpenCode v2 的前台调用会等到子会话结果返回。主 Agent 必须留在当前回合直到每个 Worker 结果返回，再读取权威 status/checkpoint；只要 Worker 子会话或 claim 仍 active，不得输出结束文本或结束回合。父 Agent 不得调用 Worker MCP、代跑探测或写 artifact；等待 Worker checkpoint 后再推进，Supervisor 终态即 post/`RECOVERY_REQUIRED`。
 
 OpenCode ACP 生命周期必须使用当前项目 opencode.json 中已经安装的 MCP 配置：session/new 传绝对项目 cwd 和必需的 mcpServers 空数组。字段省略会被 OpenCode 返回 Invalid params；空数组不引入会话级服务器，因此 Host/Worker 仍从项目配置加载。禁止在生命周期会话传入同名 server 覆盖项（OpenCode 会用它替换项目配置，可能丢失 codemode=false）。项目 MCP 缺失或直调配置不完整时阻断并提示在隔离项目重新安装 Agent；瞬时故障注入只允许在独立的只读探针会话覆盖 MCP，不得与生命周期会话混用。
 

@@ -37,6 +37,10 @@ def _record_finish_result(
     supervisor._append_event(
         state, "run_finished", now, result=result.value, **dict(event_fields),
     )
+    # DOC-SETTLE：结算权威收口（幂等，仅 draining/settling 相位触发一次）。
+    from core.supervisor import settlement_sync as _settlement_sync
+
+    _settlement_sync.mark_settled(supervisor, state, now)
     return state
 
 
@@ -50,10 +54,31 @@ def apply_finish_operation(
 ) -> Any:
     """在 Supervisor 的 mutation 事务中执行 finish 终态编排。"""
     supervisor._check_revision(state, expected_revision)
+    previously_active = list(state.active_claims.values())
     supervisor._refresh(state, now)
+    if previously_active:
+        from core.supervisor.lease_manager import release_claim_resources
+
+        release_claim_resources(
+            supervisor.workspace_root,
+            previously_active,
+            state_path=supervisor.state_path,
+            now=now,
+        )
+    supervisor._merge_shared_coverage(state)
     supervisor._assert_target_fingerprint(state, now)
     if state.active_claims:
         raise InvalidTransition("仍有 active worker，不能 finish")
+    from core.supervisor import merge_queue as _merge_queue
+
+    has_pending_merges, pending_merge_count = _merge_queue.has_pending_merge_requests(
+        supervisor.workspace_root, state_path=supervisor.state_path,
+    )
+    if has_pending_merges:
+        raise InvalidTransition(
+            f"仍有 {pending_merge_count} 条待合并的修复队列项（merge-queue），不能 finish；"
+            "请先执行 bugx_supervisor_merge_process 完成合并收敛"
+        )
     # D2：COMPLETE 与 INCOMPLETE 都是 finish 已落盘的收尾终态；对 ACP 超时
     # 重试必须幂等返回同一 state（不重裁决、不追加事件、不推进 revision）。
     if state.status in {Status.COMPLETE, Status.INCOMPLETE}:

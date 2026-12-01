@@ -216,18 +216,9 @@ _idle_self_exit_seconds = _cl._idle_self_exit_seconds
 _ChannelActivity = _cl._ChannelActivity
 _channel_active_claim_keys = _cl._channel_active_claim_keys
 _channel_idle_exit_reason = _cl._channel_idle_exit_reason
-_record_lease_event = _cl._record_lease_event
+_record_lifecycle_event = _cl._record_lifecycle_event
 _channel_self_retire = _cl._channel_self_retire
 _channel_idle_monitor_loop = _cl._channel_idle_monitor_loop
-_read_lease_holder = _cl._read_lease_holder
-_holder_idle_seconds = _cl._holder_idle_seconds
-_takeover_holder = _cl._takeover_holder
-_host_channel_state_path = _cl._host_channel_state_path
-_clear_host_channel_unavailable = _cl._clear_host_channel_unavailable
-_run_external = _cl._run_external
-_holder_started_at = _cl._holder_started_at
-_record_host_channel_unavailable = _cl._record_host_channel_unavailable
-_ControllerLease = _cl._ControllerLease
 _host_session_heartbeat_once = _cl._host_session_heartbeat_once
 _host_session_heartbeat_loop = _cl._host_session_heartbeat_loop
 
@@ -323,6 +314,14 @@ class BugxMcpService:
         self._session_process_start_token = mcp_session_proof.process_start_token(os.getpid())
         self._session_last_request_at: float | None = None
         self._session_last_progress_at: float | None = None
+        # Default-on self-healing: keep ~/.bugx/core atomically synced with
+        # source checkout when running inside bug-hunter repo.
+        try:
+            from core.runtime import health_probe
+
+            self._engine_sync_status: dict[str, Any] = health_probe.ensure_global_engine_fresh(self.root)
+        except Exception as exc:
+            self._engine_sync_status = {"synced": False, "status": "error", "error": str(exc)}
         # Fail-closed: do not touch the filesystem here.  Layout validation
         # is deferred to _scope() so construction has no side effects.
 
@@ -364,9 +363,19 @@ class BugxMcpService:
                 max_concurrency=max_concurrency,
                 host_kind=host_kind,
                 entrypoint=str(Path(__file__).resolve()),
+                lock_timeout=3.0,
             )
         except host_registry.HostProtocolMismatch as exc:
             raise McpProtocolError(str(exc), code=-32602) from exc
+        except (OSError, TimeoutError) as exc:
+            # 启动期若另一宿主正持锁（如多宿主并发 status/pull），绝不能让 MCP
+            # stdio 进程未完成 initialize 就崩溃退出（-32000 Connection closed）；
+            # 延后至后台 heartbeat_host 或首次 pull 时在锁内补注册。
+            print(
+                f"[bugx-mcp] 警告：启动期 host 注册暂时跳过（{type(exc).__name__}: {exc}），将由心跳线程自动补注册",
+                file=sys.stderr,
+            )
+            return {"status": "deferred_lock_timeout", "host_id": self.host_id}
 
     def heartbeat_host(self) -> bool:
         """Refresh this host's liveness lease in state_root/hosts.json."""
@@ -398,14 +407,6 @@ class BugxMcpService:
             )
         except (OSError, TimeoutError, ValueError, RuntimeError):
             return None
-
-    def acquire_controller_lease(self) -> _ControllerLease:
-        """Acquire the single IDE control lease for the host channel."""
-        if self.role != "host":
-            raise McpProtocolError("worker MCP 通道不能持有主控租约")
-        lease = _ControllerLease(self._scope().state_root / "controller.lock")
-        lease.acquire()
-        return lease
 
     def _session_proof_path(self) -> Path:
         return mcp_session_proof.proof_path(
@@ -770,41 +771,25 @@ class BugxMcpService:
                 "available": True, "blocked_by": None,
                 "idle_seconds": None, "how_to_unblock": None, "observed": True,
             }
-        path = _host_channel_state_path(self._scope().state_root)
-        payload: object = None
-        try:
-            if path.is_file() and not path.is_symlink():
-                payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            payload = None
-        if not isinstance(payload, Mapping):
-            return {
+        payload, stale = _cl._read_host_channel_unavailable(self._scope().state_root)
+        if payload is None:
+            result: dict[str, object] = {
                 "available": None, "blocked_by": None,
                 "idle_seconds": None, "how_to_unblock": None, "observed": False,
             }
-        observed_at = payload.get("observed_at")
-        ttl = payload.get("ttl_seconds")
-        fresh = (
-            isinstance(observed_at, (int, float)) and not isinstance(observed_at, bool)
-            and isinstance(ttl, (int, float)) and not isinstance(ttl, bool)
-            and (time.time() - float(observed_at)) <= float(ttl)
-        )
-        if not fresh:
-            return {
-                "available": None, "blocked_by": None,
-                "idle_seconds": None, "how_to_unblock": None,
-                "observed": False, "stale": True,
-            }
+            if stale:
+                result["stale"] = True
+            return result
 
         holder_pid = payload.get("holder_pid")
-        is_alive = isinstance(holder_pid, int) and _cl._pid_alive(holder_pid)
-        if isinstance(holder_pid, int) and not is_alive:
-            # 持有者已死，属于陈旧记录（stale lock ghost），不再建议用户 kill 死进程
-            how_to_unblock = (
-                "原占用的 host 进程已退出（陈旧锁已自愈）；"
-                "可直接重启或新起 host MCP 会话接入"
-            )
-        elif isinstance(holder_pid, int) and is_alive:
+        is_alive = (
+            _cl._pid_alive(holder_pid)
+            if isinstance(holder_pid, int)
+            and not isinstance(holder_pid, bool)
+            and holder_pid > 0
+            else None
+        )
+        if is_alive:
             how_to_unblock = (
                 f"释放被占用的 host 通道：kill {holder_pid}（或关闭占用它的 IDE 会话）。"
                 f"若需多宿主并发，请用 git worktree add 创建独立分支"
@@ -818,17 +803,60 @@ class BugxMcpService:
                 "holder_pid": holder_pid,
                 "holder_alive": is_alive,
                 "holder_started_at": payload.get("holder_started_at"),
-                "observed_at": observed_at,
+                "observed_at": payload.get("observed_at"),
             },
             "idle_seconds": payload.get("holder_idle_seconds"),
             "how_to_unblock": how_to_unblock,
             "observed": True,
         }
 
+    def _lifecycle_view(self) -> dict[str, object]:
+        """当前 lifecycle 的终态记录（state.json）；损坏/缺失不抛错。"""
+        from core.supervisor import lifecycle_state
+
+        try:
+            path = lifecycle_state.path_for(self._scope().supervisor)
+        except Exception as exc:  # layout unavailable
+            return {"state": "unknown", "terminal": False, "error": str(exc)}
+        try:
+            payload = lifecycle_state.read(path)
+        except Exception as exc:  # noqa: BLE001 - 观测面保持 total
+            return {"state": "unknown", "terminal": False, "error": str(exc)}
+        payload.setdefault("lifecycle_id", path.parent.name)
+        payload.setdefault("polling_id", path.parents[2].name)
+        return payload
+
+    def _shared_coverage_view(self) -> dict[str, object]:
+        from core.supervisor.shared_coverage import shared_coverage_summary
+
+        try:
+            state_path = self._scope().supervisor
+        except Exception:
+            state_path = None
+        try:
+            return shared_coverage_summary(
+                self.root,
+                state_path=state_path,
+                # git diff 校验成本高（实测秒级）；启动时 start 会重新校验。
+                validate=False,
+            )
+        except Exception as exc:  # noqa: BLE001 - 观测面保持 total
+            return {"validated": False, "error": str(exc)}
+
+    def _history_view(self) -> dict[str, object]:
+        from core.supervisor.lifecycle_history import collect_lifecycle_history
+
+        try:
+            return collect_lifecycle_history(self.root)
+        except Exception as exc:  # noqa: BLE001 - 观测面保持 total
+            return {"entries": [], "total": 0, "truncated": False, "error": str(exc)}
+
     def _status_payload(self, supervisor: Any) -> dict[str, object]:
         try:
             snapshot = supervisor.status_with_gate()
         except audit_supervisor.NoRunError:
+            from core.supervisor.observability import summarize_coverage
+
             return {
                 "status": "NO_RUN",
                 "next_action": "START_RUN",
@@ -836,6 +864,10 @@ class BugxMcpService:
                 # 是否具备恢复能力（否则「静默降级」在这一刻最易发生）。
                 "host_channel": self._host_channel_state(),
                 "root": str(self.root),
+                "coverage_summary": summarize_coverage({}),
+                "shared_coverage": self._shared_coverage_view(),
+                "lifecycle": self._lifecycle_view(),
+                "lifecycle_history": self._history_view(),
             }
         state_payload = snapshot["state"]
         gate = snapshot["parallel_gate"]
@@ -846,6 +878,9 @@ class BugxMcpService:
                 if isinstance(value, list) and len(value) > limit:
                     state_payload[field] = value[-limit:]
                     state_payload[f"{field}_truncated"] = True
+        lifecycle_view = self._lifecycle_view()
+        # 封存终态必须压过状态机里的 RUNNING/INCOMPLETE 恢复建议。
+        state_payload["lifecycle_terminal"] = bool(lifecycle_view.get("terminal"))
         # 控制面决策必须消费原始未压缩投影的完整 state 字典
         action_val = next_action(state_payload, gate)
         host_channel = self._host_channel_state()
@@ -853,7 +888,15 @@ class BugxMcpService:
             state_payload, gate, caller_role=self.role,
             host_channel=host_channel.get("blocked_by"),
         )
-        payload = project_state(state_payload)
+        payload = project_state(
+            state_payload,
+            redact_worker_secrets=(self.role == "worker"),
+        )
+        payload["shared_coverage"] = self._shared_coverage_view()
+        payload["lifecycle"] = lifecycle_view
+        payload["lifecycle_history"] = self._history_view()
+        if lifecycle_view.get("terminal"):
+            payload["lifecycle_hint"] = "当前 lifecycle 已封存；请新建 Session/Round 继续挖掘"
         payload["parallel_gate"] = gate
         payload["next_action"] = action_val
         payload["host_channel"] = host_channel
@@ -1145,7 +1188,7 @@ class BugxMcpService:
         if len(encoded) > MAX_RESOURCE_BYTES:
             text = encoded[:MAX_RESOURCE_BYTES].decode("utf-8", errors="ignore") + "\n... [truncated]"
 
-        return {
+        result = {
             "contents": [
                 {
                     "uri": uri,
@@ -1154,6 +1197,16 @@ class BugxMcpService:
                 }
             ]
         }
+        # DOC-009/#23 库内咽喉点：Resource 文本（错题本 / findings / coverage /
+        # target 画像）都是运行态账本与目标仓库回显。此前只有 ``rpc_server`` 的
+        # ``resources/read`` 分支套信封，宿主或内部代码直接调用本类 ``read_resource``
+        # 就绕过框定。让本方法自套用**同一个** ``wrap_resource_result`` 实现，直调
+        # 与经 ``rpc_server`` 两条路都由同一实现产出信封；信封的 neutralize 幂等，
+        # ``rpc_server`` 再套一次也不会二次变形（仅幂等外层标注）。
+        from core.governance import untrusted_envelope
+        if not untrusted_envelope.is_enveloped(result):
+            result = untrusted_envelope.wrap_resource_result(result, uri)
+        return result
 
     def get_prompt(self, name: str, arguments: Mapping[str, object]) -> dict[str, object]:
         """按阶段装配标准 MCP Prompt 工作流消息。"""
@@ -1171,6 +1224,16 @@ class BugxMcpService:
         context = arguments.get("context")
         if context is not None and not isinstance(context, Mapping):
             raise McpProtocolError(_i18n_exc("mcp.context_must_be_object", "context 必须是对象"), code=-32602)
+        # DOC-009/#23 库内咽喉点：``context`` 是宿主/调用方注入的唯一不可信面
+        # （可能是 ``.bugx`` 账本回显：裸文件清单、``dev_doc close`` 之类命令形态）。
+        # 本方法自套**同一个**信封实现就地中性化，确保经 ``rpc_server`` 的
+        # ``prompts/get`` 与库内直调两条路由同一实现产出框定；``neutralize_value``
+        # 幂等，下游 ``prompt_harness.get_stage_prompt`` 再框定动态事实块时不二次变形。
+        # 阶段 harness 正文与专项规则是引擎权威指令，不得被整体降级为不可信数据
+        # （否则宿主会忽略合法任务装配），故只框定不可信的 context 值。
+        from core.governance import untrusted_envelope
+        if context is not None:
+            context = untrusted_envelope.neutralize_value(dict(context))
         from core.planning import prompt_harness
         try:
             content = prompt_harness.get_stage_prompt(stage, context=context, root=self.root)

@@ -70,10 +70,10 @@ ASSURANCE_WEIGHTS = {
     "root_cause": 10,
     "reproduction": 10,
     "target_execution": 10,
-    # 工件绑定（F1' 新代际口径）：对带 adjudicator_build 标记的新代际
-    # confirmed，failure 观测的工件哈希是硬门（缺失即在结算路径回退
-    # candidate）；存量（无标记）confirmed 维持"缺省不罚"豁免不受追溯。
-    # 加分权重本身只作用于 assurance 画像，不改变硬门判定。
+    # DOC-009 D5：confirmed 的 failure observations 与 negative_control 必须
+    # 绑定项目内真实工件（路径 + SHA-256）。这里只是 assurance 画像加分；
+    # 硬门由 validate_confirmation（声明层）与 verify_observation_artifacts
+    # （工件重算层）共同执行，全部通道复用同一实现。
     "observation_artifacts": 10,
 }
 
@@ -265,15 +265,53 @@ def reproduction_not_executable(value: object) -> bool:
     return False
 
 
-def _artifact_pair(item: dict, label: str, finding_id: object) -> None:
-    """可选工件绑定：artifact_path 与 artifact_sha256 必须成对且格式合法。
+def artifact_binding_valid(item: object) -> bool:
+    """单条观测/负对照是否具备完整的 artifact_path + SHA-256 绑定（声明层）。"""
+    return (
+        isinstance(item, Mapping)
+        and _nonempty(item.get("artifact_path"))
+        and isinstance(item.get("artifact_sha256"), str)
+        and bool(SHA256_RE.fullmatch(item["artifact_sha256"]))
+    )
 
-    绑定后「两个通道各失败一次」「负对照通过」不再是纯自报——报告期会用
+
+def confirmation_artifacts_declared(finding: dict) -> bool:
+    """confirmed 证据绑定声明的唯一判定源（DOC-009 D5）。
+
+    failure observations 与 negative_control 必须全部具备完整工件绑定；
+    纯声明核验，不做文件系统 I/O。工件是否**属实**由
+    :func:`verify_observation_artifacts` 复核，二者共同构成统一门禁。
+    """
+    confirmation = _confirmation(finding)
+    observations = confirmation.get("observations")
+    if not isinstance(observations, list):
+        return False
+    failures = [
+        item for item in observations
+        if isinstance(item, Mapping) and item.get("outcome") == "failure"
+    ]
+    return bool(failures) and all(
+        artifact_binding_valid(item) for item in failures
+    ) and artifact_binding_valid(confirmation.get("negative_control"))
+
+
+def _artifact_pair(
+    item: dict, label: str, finding_id: object, *, required: bool = False,
+) -> None:
+    """工件绑定声明校验：artifact_path 与 artifact_sha256 必须成对且格式合法。
+
+    ``required=True``（confirmed 门禁，DOC-009 D5）时缺绑定即拒——confirmed
+    的「两个通道各失败一次」「负对照通过」不允许纯自报；报告期会用
     :func:`verify_observation_artifacts` 重算哈希，伪造就现形。
     """
     path_value = item.get("artifact_path")
     hash_value = item.get("artifact_sha256")
     if path_value is None and hash_value is None:
+        if required:
+            raise ConfirmationError(
+                f"{finding_id} {label} 缺 artifact_path/artifact_sha256 工件哈希绑定"
+                "（confirmed 必须绑定项目内真实工件）"
+            )
         return
     if path_value is None or hash_value is None:
         raise ConfirmationError(f"{finding_id} {label} 的 artifact_path/artifact_sha256 必须成对提供")
@@ -342,7 +380,9 @@ def _validate_oracle_block(finding: dict, confirmation: dict) -> dict:
     return oracle
 
 
-def _validate_observations_block(finding: dict, confirmation: dict) -> list:
+def _validate_observations_block(
+    finding: dict, confirmation: dict, *, require_failure_artifacts: bool = False,
+) -> list:
     observations = confirmation.get("observations")
     if not isinstance(observations, list):
         raise ConfirmationError(
@@ -371,12 +411,22 @@ def _validate_observations_block(finding: dict, confirmation: dict) -> list:
         seen_runs.add(item["run_id"])
         if item.get("outcome") not in OBSERVATION_OUTCOMES:
             raise ConfirmationError(f"{finding.get('id')} observation outcome 无效")
-        _artifact_pair(item, f"observation #{index}", finding.get("id"))
+        _artifact_pair(
+            item, f"observation #{index}", finding.get("id"),
+            required=require_failure_artifacts and item.get("outcome") == "failure",
+        )
     return observations
 
 
-def _validate_negative_control_block(finding: dict, confirmation: dict) -> None:
+def _validate_negative_control_block(
+    finding: dict, confirmation: dict, *, require_artifact: bool = False,
+) -> None:
     negative = confirmation.get("negative_control")
+    if negative is None and require_artifact:
+        raise ConfirmationError(
+            f"{finding.get('id')} confirmed 缺 negative_control"
+            "（必须提供通过的负对照并绑定 artifact_path/artifact_sha256 工件）"
+        )
     if negative is not None and (
         not isinstance(negative, dict)
         or negative.get("outcome") not in OBSERVATION_OUTCOMES
@@ -384,7 +434,10 @@ def _validate_negative_control_block(finding: dict, confirmation: dict) -> None:
     ):
         raise ConfirmationError(f"{finding.get('id')} negative_control 无效")
     if isinstance(negative, dict):
-        _artifact_pair(negative, "negative_control", finding.get("id"))
+        _artifact_pair(
+            negative, "negative_control", finding.get("id"),
+            required=require_artifact,
+        )
 
 
 def _validate_target_execution_block(finding: dict, confirmation: dict) -> None:
@@ -414,6 +467,12 @@ def _validate_target_execution_block(finding: dict, confirmation: dict) -> None:
         )
     if target.get("outcome") not in OBSERVATION_OUTCOMES:
         raise ConfirmationError(f"{finding.get('id')} target_execution.outcome 无效")
+    if str(target.get("target_platform")) != str(target.get("executed_platform")):
+        raise ConfirmationError(
+            f"{finding.get('id')} target_execution.target_platform 与 "
+            "executed_platform 不逐字相同：跨平台执行不得声明为「已在目标平台跑过」"
+            "（本机 darwin 上跑出的 failure 不能当作 linux 目标的执行证据）"
+        )
     errors = target.get("errors")
     if not isinstance(errors, list) or any(not isinstance(item, str) or not item.strip() for item in errors):
         raise ConfirmationError(
@@ -450,68 +509,91 @@ def validate_confirmation(finding: dict) -> dict:
         _validate_negative_control_block(finding, confirmation)
         _validate_target_execution_block(finding, confirmation)
         return confirmation
+    require_artifacts = state == "confirmed"
     _validate_oracle_block(finding, confirmation)
-    _validate_observations_block(finding, confirmation)
-    _validate_negative_control_block(finding, confirmation)
+    _validate_observations_block(
+        finding, confirmation, require_failure_artifacts=require_artifacts,
+    )
+    _validate_negative_control_block(
+        finding, confirmation, require_artifact=require_artifacts,
+    )
     _validate_target_execution_block(finding, confirmation)
     return confirmation
 
 
 def verify_observation_artifacts(
-    finding: dict, root, *, require_artifacts: bool = False,
+    finding: dict, root, *,
+    artifact_snapshot: Mapping[str, object] | None = None,
 ) -> list[str]:
-    """重算 observation/negative_control 工件哈希；返回错误清单（空即通过）。
+    """DOC-009 D5：确认证据的统一工件复核（返回错误清单，空即通过）。
 
-    只校验「声明了绑定」的工件；未绑定的旧 finding 不受影响，但会在
-    assurance 画像里拿不到 observation_artifacts 加分。
+    所有通道（结算快照、确认落库、IO 读回、云同步）共用本实现：
 
-    F1' 新代际口径：``require_artifacts=True``（结算路径对带
-    ``adjudicator_build`` 标记的 confirmed 启用）时，failure 观测**未声明**
-    工件绑定也视为错误——新代际 confirmed 不允许"缺省不罚"式的无工件
-    确认，缺哈希由结算路径回退 candidate 留存；存量 confirmed 不受追溯。
+    - confirmed：failure observations 与 negative_control 必须绑定项目内真实
+      工件（:func:`validate_confirmation` 声明层硬门），且声明的 SHA-256 必须
+      与工件实际内容一致（本函数重算层）；
+    - 其他状态：允许缺绑定，但**已声明**的绑定一律重算复核，篡改即拒；
+    - ``artifact_snapshot`` 模式（结算路径）不重新打开文件：快照生产者已保证
+      no-follow 与哈希真实，本层只做路径规范化、快照命中与哈希匹配。
     """
-    import hashlib
-    from pathlib import Path
+    try:
+        confirmation = validate_confirmation(finding)
+    except ConfirmationError as exc:
+        return [str(exc)]
+    if not confirmation:
+        return []
 
-    errors: list[str] = []
-    confirmation = _confirmation(finding)
-    candidates: list[tuple[str, dict]] = [
+    references: list[tuple[str, dict]] = [
         (f"observation #{index}", item)
-        for index, item in enumerate(confirmation.get("observations", []), 1)
+        for index, item in enumerate(confirmation.get("observations") or [], 1)
         if isinstance(item, dict)
     ]
     negative = confirmation.get("negative_control")
     if isinstance(negative, dict):
-        candidates.append(("negative_control", negative))
-    root_path = Path(root).resolve()
-    for label, item in candidates:
-        artifact_path = item.get("artifact_path")
-        if artifact_path is None:
-            continue
-        target = (root_path / str(artifact_path)).resolve()
-        if target != root_path and root_path not in target.parents:
-            errors.append(f"{label} artifact_path 逃逸项目根: {artifact_path}")
-            continue
-        if not target.is_file():
-            errors.append(f"{label} artifact_path 不存在: {artifact_path}")
-            continue
-        actual = hashlib.sha256(target.read_bytes()).hexdigest()
-        if actual.lower() != str(item.get("artifact_sha256", "")).lower():
-            errors.append(f"{label} artifact_sha256 不匹配: {artifact_path}")
-    if require_artifacts:
-        for index, item in enumerate(confirmation.get("observations", []), 1):
-            if not isinstance(item, dict) or item.get("outcome") != "failure":
+        references.append(("negative_control", negative))
+
+    errors: list[str] = []
+    from core.ledger.finding_io import snapshot_relative_path
+
+    if artifact_snapshot is not None:
+        from core.ledger.finding_io import snapshot_artifact_metadata
+
+        for label, item in references:
+            if item.get("artifact_path") is None and item.get("artifact_sha256") is None:
                 continue
-            declared = (
-                _nonempty(item.get("artifact_path"))
-                and isinstance(item.get("artifact_sha256"), str)
-                and bool(SHA256_RE.fullmatch(item["artifact_sha256"]))
-            )
-            if not declared:
-                errors.append(
-                    f"observation #{index} 新代际 confirmed 缺工件哈希绑定"
-                    "（adjudicator_build 口径，缺失即回退候选）"
+            try:
+                path = snapshot_relative_path(item.get("artifact_path"), root)
+                metadata = snapshot_artifact_metadata(
+                    artifact_snapshot, path, require_line_count=False,
                 )
+                actual = metadata["sha256"]
+            except (OSError, ValueError, TypeError) as exc:
+                errors.append(f"{label} artifact 快照复核失败: {exc}")
+                continue
+            if str(actual).lower() != str(item.get("artifact_sha256")).lower():
+                errors.append(f"{label} artifact_sha256 与快照不一致: {path}")
+        return errors
+
+    from pathlib import Path
+
+    from core.coverage import coverage_evidence
+
+    root_path = Path(root).resolve()
+    for label, item in references:
+        if item.get("artifact_path") is None and item.get("artifact_sha256") is None:
+            continue
+        try:
+            target = coverage_evidence._resolve_artifact(
+                str(item.get("artifact_path")), root_path,
+            )
+            actual = coverage_evidence.sha256_file(target)
+        except (OSError, RuntimeError, ValueError, TypeError) as exc:
+            errors.append(f"{label} artifact 不可用: {exc}")
+            continue
+        if actual.lower() != str(item.get("artifact_sha256")).lower():
+            errors.append(
+                f"{label} artifact_sha256 不匹配: {item.get('artifact_path')}"
+            )
     return errors
 
 
@@ -575,14 +657,7 @@ def confirmation_assurance(finding: dict) -> dict:
             and confirmation["target_execution"].get("target_platform")
             == confirmation["target_execution"].get("executed_platform")
         ),
-        "observation_artifacts": (
-            all(
-                isinstance(item, dict) and _nonempty(item.get("artifact_path"))
-                for item in failures
-            )
-            and isinstance(confirmation.get("negative_control"), dict)
-            and _nonempty(confirmation["negative_control"].get("artifact_path"))
-        ),
+        "observation_artifacts": confirmation_artifacts_declared(finding),
     }
     score = sum(ASSURANCE_WEIGHTS[name] for name, passed in checks.items() if passed)
     issues = confirmation_issues(finding)
@@ -735,7 +810,32 @@ def _oracle_provenance(finding: dict, reference: str, oracle_hash: object, root)
     return verdict
 
 
-def _verification_observations(receipt: dict, fingerprint: str) -> list[dict]:
+def _verification_receipt_artifact(receipt: dict, root) -> tuple[str, str]:
+    """把引擎核验证据钉死到项目内真实落盘的 receipt 文件（DOC-009 D5）。
+
+    返回 (仓库相对路径, 实际重算的 SHA-256)。receipt 未落盘（degraded）或
+    不在项目根内一律强阻断——confirmed 不允许无工件的纯内存自述。
+    """
+    raw_path = receipt.get("receipt_path")
+    if root is None or not _nonempty(raw_path):
+        raise ConfirmationError(
+            "confirmed 需要项目内真实 verification receipt 工件（receipt_path）"
+        )
+    from core.coverage import coverage_evidence
+
+    try:
+        root_path = Path(root).resolve()
+        target = coverage_evidence._resolve_artifact(str(raw_path), root_path)
+        relative = target.relative_to(root_path).as_posix()
+        digest = coverage_evidence.sha256_file(target)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        raise ConfirmationError(f"verification receipt 工件不可用: {exc}") from exc
+    return relative, digest
+
+
+def _verification_observations(
+    receipt: dict, fingerprint: str, artifact_path: str, artifact_sha256: str,
+) -> list[dict]:
     """把 receipt 的双次正例重放成失败观测（判据必须能表达失败）。"""
     runs = receipt.get("positive_runs")
     if not isinstance(runs, list) or len(runs) < 2:
@@ -773,6 +873,8 @@ def _verification_observations(receipt: dict, fingerprint: str) -> list[dict]:
             "stdout_sha256": record.get("stdout_sha256"),
             "stderr_sha256": record.get("stderr_sha256"),
             "verification_id": str(receipt.get("verification_id") or ""),
+            "artifact_path": artifact_path,
+            "artifact_sha256": artifact_sha256,
         }
         observations.append({
             **base,
@@ -796,7 +898,9 @@ def _verification_observations(receipt: dict, fingerprint: str) -> list[dict]:
     return observations
 
 
-def _verification_negative_control(receipt: dict) -> dict:
+def _verification_negative_control(
+    receipt: dict, artifact_path: str, artifact_sha256: str,
+) -> dict:
     """负对照只能来自 receipt 里引擎真跑过、判据命中的那条记录。"""
     record = receipt.get("negative_control")
     if not isinstance(record, dict):
@@ -814,6 +918,8 @@ def _verification_negative_control(receipt: dict) -> dict:
         "exit_code": record.get("exit_code"),
         "stdout_sha256": record.get("stdout_sha256"),
         "verification_id": str(receipt.get("verification_id") or ""),
+        "artifact_path": artifact_path,
+        "artifact_sha256": artifact_sha256,
     }
 
 
@@ -839,6 +945,7 @@ def build_confirmation_from_verification(
     verification_id = str(receipt.get("verification_id") or "").strip()
     if not verification_id:
         raise ConfirmationError("verification receipt 缺 verification_id")
+    artifact_path, artifact_sha256 = _verification_receipt_artifact(receipt, root)
     fingerprint = str(
         finding.get("fingerprint") or finding.get("id") or finding.get("finding_id") or ""
     ).strip()
@@ -879,8 +986,12 @@ def build_confirmation_from_verification(
                 "verified": True,
             },
         },
-        "observations": _verification_observations(receipt, fingerprint),
-        "negative_control": _verification_negative_control(receipt),
+        "observations": _verification_observations(
+            receipt, fingerprint, artifact_path, artifact_sha256,
+        ),
+        "negative_control": _verification_negative_control(
+            receipt, artifact_path, artifact_sha256,
+        ),
         "root_cause_verified": True,
         "target_execution": {
             "target_platform": platform,
@@ -896,7 +1007,7 @@ def build_confirmation_from_verification(
         "verification_digest": receipt.get("verification_digest"),
         "verified_by": "engine:bugx_supervisor_verify_finding",
         "evidence_reproduction": {
-            "receipt_path": str(receipt.get("receipt_path") or ""),
+            "receipt_path": artifact_path,
             "verification_digest": str(receipt.get("verification_digest") or ""),
             "oracle_reference": reference,
             "oracle_hash": receipt.get("oracle_hash"),
@@ -987,10 +1098,13 @@ def apply_decision(
             raise ConfirmationError(
                 "确认门禁失败，拒绝写入不可收敛的 confirmed：" + "；".join(issues)
             )
-        if issues:
-            raise ConfirmationError(
-                "确认门禁失败，拒绝写入不可收敛的 confirmed：" + "；".join(issues)
-            )
+        # DOC-009 D5：确认落库通道与 IO/同步/结算复用同一工件复核实现。
+        if root is not None:
+            artifact_errors = verify_observation_artifacts(work, root)
+            if artifact_errors:
+                raise ConfirmationError(
+                    "确认工件复核失败，拒绝写入 confirmed：" + "；".join(artifact_errors)
+                )
     validate_confirmation(work)
     severity_applied: str | None = None
     if decision == "confirmed" and severity is not None:
@@ -1031,9 +1145,29 @@ def apply_decision(
     return result
 
 
-def is_confirmed(finding: dict) -> bool:
+def is_confirmed(
+    finding: dict, root=None, *, artifact_snapshot: Mapping[str, object] | None = None,
+) -> bool:
+    """DOC-009 D5：confirmed 判定的唯一权威入口（全部通道复用）。
+
+    声明层（state + 门禁 issue）之外，只要给出 ``root``（文件系统通道）或
+    ``artifact_snapshot``（结算快照通道），就会调用 :func:`verify_observation_artifacts`
+    重算工件哈希——缺绑定、篡改、逃逸工件在此一律判 False，与
+    ``apply_decision``/``finding_io``/``finding_sync`` 完全同调。
+    """
     confirmation = _confirmation(finding)
-    return confirmation.get("state") == "confirmed" and not confirmation_issues(finding)
+    if confirmation.get("state") != "confirmed":
+        return False
+    try:
+        if confirmation_issues(finding):
+            return False
+        if root is not None and verify_observation_artifacts(
+            finding, root, artifact_snapshot=artifact_snapshot,
+        ):
+            return False
+    except (ConfirmationError, OSError, RuntimeError, TypeError, ValueError):
+        return False
+    return True
 
 
 def open_findings(findings: object, root: Path | None = None) -> list[dict[str, object]]:
@@ -1059,7 +1193,7 @@ def open_findings(findings: object, root: Path | None = None) -> list[dict[str, 
         reason = "confirmation_pending: 未进入 confirmed/rejected 终态"
         if state == "rejected":
             continue
-        if state == "confirmed" and is_confirmed(finding):
+        if state == "confirmed" and is_confirmed(finding, root):
             remediation = validate_remediation(finding, root)
             if remediation.get("status") == "ok" and (
                 isinstance(finding.get("remediation"), dict)
@@ -1082,7 +1216,15 @@ def transition(finding: dict, state: str, reason: str | None = None,
     if current in {"confirmed", "rejected"} and state != current:
         raise ConfirmationError(f"终态 {current} 不可直接迁移")
     if state == "confirmed":
-        issues = confirmation_issues(finding)
+        # 迁移前先按**目标状态**核验：当前态（如 root_caused）的工件绑定是
+        # 可选的，直接按当前态校验会让 transition 绕过 confirmed 硬门
+        # （DOC-009 D5：与 apply_decision 同一声明契约）。
+        target_confirmation = dict(confirmation)
+        target_confirmation["state"] = "confirmed"
+        target_finding = dict(finding)
+        target_finding["confirmation"] = target_confirmation
+        validate_confirmation(target_finding)
+        issues = confirmation_issues(target_finding)
         if issues:
             raise ConfirmationError("确认门禁失败: " + "；".join(issues))
     elif state == "rejected":

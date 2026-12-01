@@ -34,7 +34,7 @@ bugx auth status --root . --verify --json
   ```
 * **显式本地离线模式**：`bugx cloud onboard off --root .` 或 `bugx init --root . --cloud-sync local`
 
-## 3. `bugx-docs` 实时同步与防污染策略
+## 3. `bugx-cloud` 实时同步与防污染策略
 * **手动强制更新官方文档缓存**：`bugx mcp docs sync --root . --force --json`
 * **缓存目录**：官方文档按 `contract_version`（如 `0.1.3`）落盘 `~/.bugx/cache/docs/<version>/<sha256>.sqlite3`，只换不改、切完物理删除旧库；项目私有文档严格留在 `<ROOT>/.bugx/knowledge/docs.sqlite3`，**绝不上云**。
 * **严格离线/空气隔离**：设置 `export BUGX_DOCS_OFFLINE=1` 或传 `--offline`，将仅使用随包离线基线，零出网连接。

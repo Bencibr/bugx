@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""core/test_quality_auditor.py - 测试用例四维质量量化审计评估器。
+"""core/suite_quality_auditor.py - 测试用例四维质量量化审计评估器。
 
 对自动生成、Agent 编写或人类维护的测试用例进行四维量化审查：
 1. 准确性 (Accuracy, 25%): 语法正确、符号可达、无恒真/恒假等硬编码逻辑矛盾；
@@ -382,14 +382,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = auditor.audit_file(args.file)
     except AuditorError as exc:
-        print(f"[test_quality_auditor] ✗ 错误: {exc}", file=sys.stderr)
+        print(f"[suite_quality_auditor] ✗ 错误: {exc}", file=sys.stderr)
         return 2
 
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     else:
         status_icon = "✓" if report.level == "PASS" else ("⚠" if report.level == "DEGRADED" else "✗")
-        print(f"[test_quality_auditor] {status_icon} 综合质量得分: {report.score:.1f} / 100.0 [{report.level}]")
+        print(f"[suite_quality_auditor] {status_icon} 综合质量得分: {report.score:.1f} / 100.0 [{report.level}]")
         print(f"  目标文件: {report.file_path}")
         if report.target_scope:
             print(f"  被测目标: {report.target_scope}")

@@ -43,6 +43,91 @@ def _load_registered_projects() -> list[dict[str, Any]]:
         return []
 
 
+class WorkspaceConfinementError(ValueError):
+    """Requested worker directory escapes the confined workspace roots."""
+
+
+def _same_directory(left: Path, right: Path) -> bool:
+    """Filesystem identity, so case/normalisation-insensitive volumes cannot smuggle
+    a path that string-compare would either wrongly accept or wrongly reject."""
+    if left == right:
+        return True
+    try:
+        return left.samefile(right)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_within(target: Path, root: Path) -> bool:
+    """True when ``target`` is ``root`` or one of its real descendants."""
+    if target.is_relative_to(root) or _same_directory(target, root):
+        return True
+    for ancestor in target.parents:
+        if _same_directory(ancestor, root):
+            return True
+    return False
+
+
+def _confined_roots(current_workspace: Path) -> set[Path]:
+    """Real directories a chat session may run in: active workspace + registered projects.
+
+    The registry is read on every call so registration/removal takes effect
+    immediately. Home and filesystem root are never roots, and every candidate
+    is symlink-resolved so a registered path cannot smuggle an external target.
+    """
+    blocked = {Path.home().resolve(), Path("/").resolve()}
+    roots: set[Path] = set()
+
+    def _add(raw: Any) -> None:
+        if not isinstance(raw, (str, Path)) or not str(raw).strip():
+            return
+        try:
+            candidate = Path(raw).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            return
+        if not candidate.is_dir():
+            return
+        if any(_same_directory(candidate, denied) for denied in blocked):
+            return
+        roots.add(candidate)
+
+    _add(current_workspace)
+    for item in _load_registered_projects():
+        _add(item.get("working_dir"))
+    return roots
+
+
+def resolve_confined_workspace(current_workspace: Path, requested: Any) -> Path:
+    """Single confinement rule shared by ``/chat`` and ``/live/message``.
+
+    The request must name a real directory that stays inside the active
+    workspace or a registered project *after* symlink resolution. Anything else
+    (missing path, file, device, FIFO, traversal, absolute escape, external
+    symlink) raises :class:`WorkspaceConfinementError` before a session starts.
+    """
+    if not isinstance(requested, (str, Path)) or not str(requested).strip():
+        raise WorkspaceConfinementError("working_dir must be a non-empty path")
+    if "\0" in str(requested):
+        raise WorkspaceConfinementError("working_dir must not contain NUL bytes")
+
+    roots = _confined_roots(current_workspace)
+    if not roots:
+        raise WorkspaceConfinementError("no confined workspace root is available")
+
+    try:
+        target = Path(requested).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise WorkspaceConfinementError(
+            "working_dir does not resolve to an existing directory"
+        ) from exc
+    if not target.is_dir():
+        raise WorkspaceConfinementError("working_dir is not a directory")
+
+    if any(_is_within(target, root) for root in roots):
+        return target
+    raise WorkspaceConfinementError("working_dir is outside the confined workspaces")
+
+
 def _save_registered_projects(
     projects: list[dict[str, Any]],
     *,

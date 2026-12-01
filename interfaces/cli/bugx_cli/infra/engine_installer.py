@@ -496,6 +496,37 @@ def _asset_candidates() -> list[Path]:
                     candidates.append(located.parent)
     except importlib.metadata.PackageNotFoundError:
         pass
+    # Editable 安装下发行版本体就是源码检出：pip uninstall 会清掉
+    # share/bugx-agent 数据，而 editable 重装不会恢复它。仅当发行版的
+    # direct_url.json 明确声明 editable 且指向本仓库时，仓库 core/ 才是
+    # 本次安装的真实资源根；普通 wheel/npm 安装不吃这条分支。
+    if repository_root is not None:
+        try:
+            # 同名发行版可能同时存在仓库内的 egg-info 与 site-packages 的
+            # dist-info（editable 安装即如此）；editable 声明只可能在后者。
+            for distribution in importlib.metadata.distributions(name="bugx-cli"):
+                members = distribution.files or []
+                if not any(item.as_posix().endswith(".dist-info/direct_url.json") for item in members):
+                    continue
+                member = next(
+                    item for item in members
+                    if item.as_posix().endswith(".dist-info/direct_url.json")
+                )
+                info = json.loads(distribution.locate_file(member).read_text(encoding="utf-8"))
+                editable = bool((info.get("dir_info") or {}).get("editable"))
+                url = str(info.get("url") or "")
+                from urllib.parse import unquote, urlparse
+                parsed = urlparse(url)
+                if (
+                    editable
+                    and parsed.scheme == "file"
+                    and parsed.netloc in ("", "localhost")
+                    and Path(unquote(parsed.path)).resolve(strict=False)
+                    == repository_root.resolve(strict=True)
+                ):
+                    candidates.append(repository_root / "core")
+        except (OSError, ValueError, TypeError):
+            pass
     candidates.append(
         Path(sysconfig.get_path("data")) / "share" / "bugx-agent" / "core",
     )
@@ -714,87 +745,41 @@ def _fsync_engine_tree(root: Path) -> None:
                 os.close(descriptor)
 
 
-_ENGINE_LOCK_ATTEMPTS = 5
-_ENGINE_LOCK_RETRY_SECONDS = 1.0
-
-
-def _acquire_lock_with_retry(acquire, *, subject: str) -> None:
-    """Try to take an exclusive lock without ever blocking indefinitely.
-
-    msvcrt.LK_LOCK and fcntl.LOCK_EX are both blocking; a stuck holder would
-    hang the CLI forever.  Both backends therefore use their non-blocking
-    variant and poll a few times before giving up with a clear error.
-    """
-    last_error: OSError | None = None
-    for attempt in range(_ENGINE_LOCK_ATTEMPTS):
-        try:
-            acquire()
-            return
-        except OSError as exc:
-            last_error = exc
-            if attempt < _ENGINE_LOCK_ATTEMPTS - 1:
-                time.sleep(_ENGINE_LOCK_RETRY_SECONDS)
-    waited = _ENGINE_LOCK_ATTEMPTS * _ENGINE_LOCK_RETRY_SECONDS
-    raise CliError(
-        f"另一{subject}正在进行或引擎被占用，已等待约 {waited:.0f} 秒仍无法获得安装锁，请稍后重试: {last_error}"
-    )
-
-
-def _acquire_windows_install_lock(msvcrt: Any, descriptor: int,
-                                  *, timeout: float = 30.0) -> None:
-    """Acquire the Windows lock without allowing a second CLI to hang forever."""
-    deadline = time.monotonic() + timeout
-    while True:
-        os.lseek(descriptor, 0, os.SEEK_SET)
-        try:
-            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-            return
-        except OSError as exc:
-            if time.monotonic() >= deadline:
-                raise CliError("Windows 引擎安装锁等待超时，请确认没有并发运行 bugx install") from exc
-            time.sleep(min(0.1, max(0.0, deadline - time.monotonic())))
+def _load_source_secure_atomic():
+    """Load secure_atomic from the installing asset_root before global_engine is upgraded."""
+    try:
+        candidate = asset_root() / "secure_atomic.py"
+    except CliError:
+        candidate = None
+    if candidate is not None and candidate.is_file():
+        spec = importlib.util.spec_from_file_location("_bugx_install_secure_atomic", candidate)
+        if spec is not None and spec.loader is not None:
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+    import core.secure_atomic as fallback
+    return fallback
 
 
 @contextmanager
 def _engine_install_lock(destination: Path):
     """Serialize updates to the shared engine across concurrent CLI processes."""
+    sa = _load_source_secure_atomic()
+    DEFAULT_LOCK_TIMEOUT_SECONDS = sa.DEFAULT_LOCK_TIMEOUT_SECONDS
+    AtomicWriteError = sa.AtomicWriteError
+    file_lock = sa.file_lock
+
     lock_path = destination.parent / f".{destination.name}.install.lock"
-    _assert_no_symlink_components(lock_path)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    backend = None
     try:
-        if os.name == "nt":
-            try:
-                import msvcrt
-            except ImportError as exc:  # pragma: no cover - Windows runtime
-                raise CliError("Windows 当前 Python 无法提供安装锁，已拒绝并发安装") from exc
-            if os.fstat(descriptor).st_size == 0:
-                os.write(descriptor, b"\0")
-            _acquire_windows_install_lock(msvcrt, descriptor)
-            backend = msvcrt
-        else:
-            try:
-                import fcntl
-            except ImportError as exc:  # pragma: no cover - unsupported platform
-                raise CliError("当前 Python 无法提供引擎安装锁，已拒绝并发安装") from exc
-            _acquire_lock_with_retry(
-                lambda: fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB),
-                subject="引擎安装",
-            )
-            backend = fcntl
-        yield
-    finally:
-        if backend is not None:
-            try:
-                if os.name == "nt":
-                    os.lseek(descriptor, 0, os.SEEK_SET)
-                    backend.locking(descriptor, backend.LK_UNLCK, 1)
-                else:
-                    backend.flock(descriptor, backend.LOCK_UN)
-            except OSError:
-                pass
-        os.close(descriptor)
+        with file_lock(lock_path, shared=False, timeout=DEFAULT_LOCK_TIMEOUT_SECONDS):
+            yield
+    except TimeoutError as exc:
+        raise CliError(
+            f"另一引擎安装正在进行或引擎被占用，已等待约 {DEFAULT_LOCK_TIMEOUT_SECONDS:.0f} 秒"
+            f"仍无法获得安装锁，请稍后重试: {exc}"
+        ) from exc
+    except (AtomicWriteError, OSError) as exc:
+        raise CliError(f"当前平台无法提供引擎安装锁，已拒绝并发安装: {exc}") from exc
 
 
 def _remove_engine_path(path: Path) -> None:
@@ -1112,7 +1097,7 @@ def _installed_engine_version(destination: Path) -> str | None:
         except (OSError, ValueError):
             payload = None
         version = payload.get("bugx_version") if isinstance(payload, dict) else None
-        if version == "0.1.7":
+        if version == "0.1.8":
             version = os.environ.get("BUGX_VERSION", __version__)
         if isinstance(version, str) and version.strip():
             return _full_engine_version(version.strip(), destination)
@@ -1125,7 +1110,7 @@ def _installed_engine_version(destination: Path) -> str | None:
         match = re.search(r'bugx_version:\s*"([^"]+)"', content)
         if match:
             version = match.group(1)
-            if version == "0.1.7":
+            if version == "0.1.8":
                 version = os.environ.get("BUGX_VERSION", __version__)
             return _full_engine_version(version, destination)
     return None
@@ -1867,7 +1852,7 @@ def _version_marker(path: Path, pattern: re.Pattern[str], *, allow_symlink: bool
     except (OSError, UnicodeError, CliError):
         return None
     value = match.group(1) if match else None
-    if value == "0.1.7":
+    if value == "0.1.8":
         value = os.environ.get("BUGX_VERSION", __version__)
     return value if value and _CONTRACT_VERSION_RE.fullmatch(value) else None
 
@@ -1881,7 +1866,7 @@ def _json_version_marker(path: Path, key: str) -> str | None:
     except (OSError, UnicodeError, json.JSONDecodeError, CliError):
         return None
     value = payload.get(key) if isinstance(payload, dict) else None
-    if value == "0.1.7":
+    if value == "0.1.8":
         value = os.environ.get("BUGX_VERSION", __version__)
     return value if isinstance(value, str) and _CONTRACT_VERSION_RE.fullmatch(value) else None
 
@@ -2035,6 +2020,24 @@ def auto_sync_global_engine_if_newer() -> tuple[bool, str]:
     destination = global_engine_root()
     if source.resolve() == destination.resolve():
         return False, "dev_mode"
+
+    # editable / 源码树安装时 asset_root() 就是仓库 core/。安装包同步器按设计
+    # 拒绝源码树来源；这条路径必须走源码树专用同步器（按 engine-integrity.json
+    # 逐文件原子替换到全局引擎），否则所有非只读 CLI 命令都会在启动期被守卫拦死。
+    repo_core = _repository_core()
+    if repo_core is not None and source.resolve() == repo_core.resolve():
+        source_ok, source_detail = _engine_self_integrity(source)
+        if not source_ok:
+            raise CliError(f"CLI 安装包核心资源自检失败，无法自动同步全局引擎：{source_detail}")
+        from core.runtime import health_probe
+
+        sync = health_probe.ensure_global_engine_fresh(repo_core.parent, global_root=destination)
+        status = sync.get("status")
+        if status == "synced":
+            return True, f"全局引擎已自动同步至 {destination}（{sync.get('updated_files', 0)} 个文件）"
+        if status in {"error", "invalid_manifest", "same_or_unsafe_target"}:
+            raise CliError(f"源码树引擎同步失败：{sync}")
+        return False, f"source_checkout:{status}"
 
     source_ver = _installed_engine_version(source) or _full_engine_version(__version__, source)
     source_id = _engine_build_id(source)

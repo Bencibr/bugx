@@ -104,8 +104,8 @@ def _version_from_text(path: Path, pattern: re.Pattern[str],
     except (OSError, UnicodeError):
         return None
     value = match.group(1) if match else None
-    if value == "0.1.7":
-        value = os.environ.get("BUGX_VERSION", "0.1.7").strip()
+    if value == "0.1.8":
+        value = os.environ.get("BUGX_VERSION", "0.1.8").strip()
     return value if value and VERSION_RE.fullmatch(value) else None
 
 
@@ -651,84 +651,32 @@ _PROJECT_LOCK_THREAD = threading.RLock()
 def _project_lock(root: Path, timeout: float = 10.0):
     """项目级互斥：串行化 Session 创建与 current/ manifest 变更。
 
-    在 ``.bugx/locks/project.lock`` 上使用 ``fcntl.flock``（POSIX）或
-    ``msvcrt.locking``（Windows）实现跨进程互斥；缺一不可时显式阻断而非
-    静默无锁，避免并发复用同一 Session 编号。进程内再用线程锁避免同进程
-    重入竞争。
+    跨进程锁统一由 ``core.secure_atomic.file_lock`` 在 ``.bugx/locks/project.lock``
+    上实现（D18）：有界等待 ``timeout`` 秒，原语不可用或路径不安全时显式阻断而非
+    静默无锁，避免并发复用同一 Session 编号。
     """
     root = root.resolve()
     base = bugx_root(root)
     _assert_no_symlink_components(base)
     locks_dir = base / "locks"
-    # locks 目录在并发初始化时可能不存在，创建放在线程锁外但需校验
-    # 符号链接，避免把锁文件建在被劫持的目录。
     locks_dir.mkdir(parents=True, exist_ok=True)
-    _assert_no_symlink_components(locks_dir)
+    # 权威锁只在 mkdir 时设权限，已存在的 locks 目录需就地收紧
     try:
         os.chmod(locks_dir, 0o700)
     except OSError:
         pass
     lock_path = locks_dir / "project.lock"
-    _assert_no_symlink_components(lock_path.parent)
-    if lock_path.is_symlink():
-        raise LayoutError(f"拒绝使用符号链接锁文件: {lock_path}")
-    # 线程内串行化，避免同进程多线程同时抢文件锁
+    # file_lock 每次新开 fd 且无重入计数，同进程两 fd 的 flock 互斥 → 线程锁必须保留
     with _PROJECT_LOCK_THREAD:
-        if lock_path.is_symlink():
-            raise LayoutError(f"拒绝使用符号链接锁文件: {lock_path}")
-        # O_NOFOLLOW closes the check-then-open symlink race on POSIX.  The
-        # explicit pre-check remains useful on platforms without the flag;
-        # either way, never follow a lock path supplied by an attacker.
-        open_flags = os.O_RDWR | os.O_CREAT
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        from core.secure_atomic import AtomicWriteError, file_lock
+
         try:
-            descriptor = os.open(str(lock_path), open_flags | nofollow, 0o600)
-        except OSError as exc:
-            raise LayoutError(f"无法安全打开项目锁: {lock_path}") from exc
-        handle = os.fdopen(descriptor, "a+")
-        try:
-            try:
-                import fcntl as _fcntl
-            except ImportError:
-                _fcntl = None  # type: ignore[assignment]
-            try:
-                import msvcrt as _msvcrt
-            except ImportError:
-                _msvcrt = None  # type: ignore[assignment]
-            if _fcntl is not None:
-                deadline = time.monotonic() + timeout
-                while True:
-                    try:
-                        _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            raise LayoutError("项目锁等待超时")
-                        time.sleep(0.01)
-            elif _msvcrt is not None:
-                deadline = time.monotonic() + timeout
-                while True:
-                    try:
-                        _msvcrt.locking(handle.fileno(), _msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise LayoutError("项目锁等待超时")
-                        time.sleep(0.01)
-            else:  # pragma: no cover - 无任何可用锁原语的平台
-                raise LayoutError("项目锁在当前平台不可用（fcntl 和 msvcrt 均缺失），拒绝并发不安全写")
-            yield
-        finally:
-            try:
-                if _fcntl is not None:
-                    _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
-                elif _msvcrt is not None:
-                    try:
-                        _msvcrt.locking(handle.fileno(), _msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        pass
-            finally:
-                handle.close()
+            with file_lock(lock_path, shared=False, mode="wait", timeout=timeout):
+                yield
+        except TimeoutError as exc:
+            raise LayoutError(f"项目锁等待超时 {timeout:.0f}s: {lock_path}") from exc
+        except (AtomicWriteError, OSError) as exc:
+            raise LayoutError(f"无法安全获取项目锁: {lock_path}: {exc}") from exc
 
 
 def _validate_polling_manifest(root: Path, polling_id: str, expected_no: int | None = None) -> dict[str, Any]:

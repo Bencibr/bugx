@@ -63,6 +63,12 @@ from .supervisor_models import (
     target_identity,
     atomic_write_bytes,
 )
+from core.supervisor_types.target_fingerprint import (
+    disjoint_scoped_units,
+    git_diff_paths,
+    git_tree_oid,
+    manifest_units_digest,
+)
 
 _workspace_fingerprint = workspace_fingerprint
 _target_identity = target_identity
@@ -173,29 +179,24 @@ def validate_execution_receipt(
     worker_id: str,
     lease_id: str,
     execution_id: str,
-    trusted_execution: bool,
+    observed_execution_receipts: Mapping[str, str],
+    target_fingerprint: str,
 ) -> None:
-    """Bind a receipt to the Supervisor-owned claim and evidence metadata."""
-    receipt = item.get("execution_receipt")
+    """Bind a receipt to Supervisor-observed execution, not scheduler state."""
+    receipt_raw = item.get("execution_receipt")
     artifact = str(item.get("artifact_path") or "")
-    if receipt is None:
+    if receipt_raw is None:
         if item.get("status") == "passed":
             if Path(artifact).suffix.lower() in _SOURCE_ARTIFACT_SUFFIXES:
                 raise InvalidCheckpoint(
                     f"evidence[{unit}].artifact_path 必须是执行输出，不能直接引用源码脚本"
                 )
             raise InvalidCheckpoint(
-                f"evidence[{unit}] passed 必须绑定受信 worker execution receipt"
-                "（缺失项是 execution_receipt 对象：schema_version=1 + execution_id/"
-                "worker_id/lease_id/command/exit_code/artifact_path/artifact_sha256/"
-                "status 与本条 evidence 逐字一致；可用 "
-                "`worker_checkpoint.py finalize` 按 claim 自动生成）"
+                f"evidence[{unit}] passed 必须绑定 Supervisor 已观测的 execution receipt；"
+                "请先由 bugx_supervisor_run_sandboxed_probe 执行并登记收据"
             )
         return
-    if not trusted_execution:
-        raise InvalidCheckpoint(
-            f"evidence[{unit}] 缺少受信 worker execution 记录"
-        )
+    receipt = normalize_execution_receipt(receipt_raw, unit)
     expected = {
         "execution_id": execution_id,
         "worker_id": worker_id,
@@ -211,10 +212,17 @@ def validate_execution_receipt(
             raise InvalidCheckpoint(
                 f"evidence[{unit}].execution_receipt.{field} 与执行证据不一致"
             )
-    if receipt["status"] == "passed" and receipt["exit_code"] != 0:
-        raise InvalidCheckpoint(
-            f"evidence[{unit}].execution_receipt passed 时 exit_code 必须为 0"
-        )
+    if receipt["status"] == "passed":
+        if receipt["exit_code"] != 0:
+            raise InvalidCheckpoint(
+                f"evidence[{unit}].execution_receipt passed 时 exit_code 必须为 0"
+            )
+        digest = execution_receipt_sha256(receipt)
+        observed_target = observed_execution_receipts.get(digest)
+        if observed_target != target_fingerprint:
+            raise InvalidCheckpoint(
+                f"evidence[{unit}] execution receipt 未由当前 claim 在当前目标登记"
+            )
 
 
 def finding_key(finding: Mapping[str, object]) -> str:
@@ -1212,7 +1220,8 @@ def validate_worker_artifacts(
     worker_id: str = "",
     lease_id: str = "",
     execution_id: str = "",
-    trusted_execution: bool = False,
+    observed_execution_receipts: Mapping[str, str] | None = None,
+    target_fingerprint: str = "",
 ) -> None:
     """Validate worker-owned checkpoint artifacts before state mutation."""
     owners: dict[Path, str] = {}
@@ -1223,7 +1232,8 @@ def validate_worker_artifacts(
             worker_id=worker_id or str(item["worker_id"]),
             lease_id=lease_id or str(item["lease_id"]),
             execution_id=execution_id,
-            trusted_execution=trusted_execution,
+            observed_execution_receipts=observed_execution_receipts or {},
+            target_fingerprint=target_fingerprint,
         )
         try:
             artifact = confined_worker_artifact(
@@ -1233,6 +1243,10 @@ def validate_worker_artifacts(
                 raise InvalidCheckpoint(
                     f"evidence[{unit}].artifact_path 必须是执行输出，"
                     "不能直接引用源码脚本"
+                )
+            if str(item.get("status", "")).lower() == "passed" and artifact.name.startswith("checkpoint-recovery"):
+                raise InvalidCheckpoint(
+                    f"evidence[{unit}].artifact_path 不得使用 recovery 占位文件伪装 passed: {artifact.name}"
                 )
             previous_unit = owners.get(artifact)
             if previous_unit is not None:
@@ -1354,6 +1368,8 @@ def assert_target_fingerprint(
     expected_fingerprint: str | None,
     state: RunState,
     now: float,
+    *,
+    scoped_units: Iterable[str] | None = None,
 ) -> None:
     """Reject work against a changed source/coverage target.
 
@@ -1362,10 +1378,16 @@ def assert_target_fingerprint(
     （含绝对路径）与 v2（路径无关）即使字符串不同，只要目标身份一致
     就放行——同 HEAD 多 worktree 不再误杀；源码/计划真变（身份不同）
     才拒绝。拒绝时给出 rebind 迁移指引而非死胡同。
+
+    当 ``scoped_units`` 非空且覆盖清单未变、仅有 git tree 变更且变更文件
+    与 ``scoped_units`` 路径严格无交集时，自动前滚指纹并放行，避免多 Agent
+    并发提交导致无交集 Worker 被误杀重绑。
     """
     invalidate_git_head_cache(workspace_root)
     current = _workspace_fingerprint(workspace_root)
     current_identity = _target_identity(workspace_root)
+    current_tree = git_tree_oid(workspace_root)
+    current_manifest_digest = manifest_units_digest(workspace_root)
     expected = state.target_fingerprint or expected_fingerprint
     if state.target_fingerprint is None:
         state.target_fingerprint = current
@@ -1373,6 +1395,8 @@ def assert_target_fingerprint(
             state, "target_fingerprint_bound", now,
             target_fingerprint=current,
             target_identity=current_identity,
+            git_tree_oid=current_tree,
+            manifest_digest=current_manifest_digest,
         )
         return
     if current == expected:
@@ -1384,6 +1408,8 @@ def assert_target_fingerprint(
     # 该事件时，先以当前 canonical identity 重锚并写入前滚事件，后续调用
     # 即恢复严格的历史身份比较。
     bound_identity: str | None = None
+    bound_tree: str | None = None
+    bound_manifest_digest: str | None = None
     for event in reversed(state.history):
         if not isinstance(event, dict):
             continue
@@ -1395,6 +1421,12 @@ def assert_target_fingerprint(
             candidate = event.get("target_identity")
             if isinstance(candidate, str) and candidate:
                 bound_identity = candidate
+                raw_tree = event.get("git_tree_oid")
+                if isinstance(raw_tree, str) and raw_tree:
+                    bound_tree = raw_tree
+                raw_md = event.get("manifest_digest")
+                if isinstance(raw_md, str) and raw_md:
+                    bound_manifest_digest = raw_md
                 break
     legacy_identity_fallback = bound_identity is None and any(
         isinstance(event, dict)
@@ -1414,6 +1446,8 @@ def assert_target_fingerprint(
             previous_target_fingerprint=expected,
             target_fingerprint=current,
             target_identity=current_identity,
+            git_tree_oid=current_tree,
+            manifest_digest=current_manifest_digest,
             reason=(
                 "legacy state re-anchored to current target identity"
                 if legacy_identity_fallback
@@ -1422,6 +1456,27 @@ def assert_target_fingerprint(
         )
         state.target_fingerprint = current
         return
+    if (
+        scoped_units
+        and bound_manifest_digest is not None
+        and bound_manifest_digest == current_manifest_digest
+    ):
+        changed_files = git_diff_paths(workspace_root, bound_tree, current_tree)
+        if changed_files is not None and disjoint_scoped_units(
+            workspace_root, scoped_units, changed_files,
+        ):
+            append_event(
+                state, "target_forward_rolled", now,
+                previous_target_fingerprint=expected,
+                target_fingerprint=current,
+                target_identity=current_identity,
+                git_tree_oid=current_tree,
+                manifest_digest=current_manifest_digest,
+                changed_files=sorted(changed_files)[:50],
+                reason="disjoint_git_tree_change",
+            )
+            state.target_fingerprint = current
+            return
     append_event(
         state, "target_drift_rejected", now,
         expected_target_fingerprint=expected,
@@ -1453,9 +1508,10 @@ def publish_checkpoint_evidence(
         return None
     try:
         from core.coverage import coverage_evidence
+        from core.secure_atomic import AtomicWriteError, file_lock
 
         lock_path = target.with_name(target.name + ".lock")
-        with coverage_evidence._exclusive_lock(lock_path):
+        with file_lock(lock_path, shared=False, mode="wait"):
             _reconcile_staged_evidence(target)
             if target.is_symlink():
                 raise WorkspacePathError(f"拒绝使用符号链接覆盖证据清单: {target}")
@@ -1540,7 +1596,7 @@ def publish_checkpoint_evidence(
                         temporary.unlink()
 
         def rollback() -> None:
-            with coverage_evidence._exclusive_lock(lock_path):
+            with file_lock(lock_path, shared=False, mode="wait"):
                 if target.is_symlink():
                     raise WorkspacePathError(
                         f"证据回滚遇到符号链接，拒绝继续: {target}"

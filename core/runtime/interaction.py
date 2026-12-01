@@ -15,7 +15,7 @@ Worker）唯一的答案回灌通道——没有它，``bugx engine pre`` 的启
 1. 调用方显式参数 / CLI 显式开关（``--report-policy``、``--polling`` 等），
    在进入本组件之前就已定值，本组件不覆盖；
 2. ``[DEV_ONLY: INTERACTION_PRESET]`` 测试预设（``test-interaction-preset.json``）；
-3. 信箱内**尚未消费**的答案（``question_id`` + ``phase`` 双匹配，取最新一条）；
+3. 信箱内尚未消费的答案（启动问题额外匹配本次请求标识与生命周期）；
 4. TTY 方向键菜单 / 宿主原生提问；
 5. 结构化 ``NEEDS_DECISION``，其 ``reason`` 携带精确的
    ``bugx interaction answer <id> --value <v>`` 命令，禁止裸「已停止」。
@@ -307,19 +307,35 @@ def channel_for(environment: Any) -> str:
     return channel if channel in {"native-question", "tty-radio", "text-menu", "blocked"} else "blocked"
 
 
-def _emit(question: InteractionQuestion, environment: Any, output: Callable[[str], Any]) -> InteractionResult:
+def _emit(
+    question: InteractionQuestion, environment: Any, output: Callable[[str], Any],
+    *, resume_via_mailbox: bool = True,
+) -> InteractionResult:
     payload = question.as_dict(_environment_dict(environment))
+    channel = channel_for(environment)
+    hint = ""
+    record = None
+    if question.phase == "startup":
+        payload["resume_via_mailbox"] = resume_via_mailbox
+    if _store is not None:
+        try:
+            record = _store.record_request(payload)
+        except _store.StoreUnavailable as exc:
+            return InteractionResult(FAILED, channel=channel, reason=str(exc))
+    if question.phase == "startup":
+        if record is None or not record.get("request_id"):
+            return InteractionResult(FAILED, channel=channel, reason="启动问题无法写入交互信箱")
+        request_id = record["request_id"]
+        payload["request_id"] = request_id
+        if resume_via_mailbox:
+            payload["resume_args"] = ["--startup-request-id", request_id]
+    if record is not None and resume_via_mailbox:
+        hint = _store.answer_hint(question.question_id, request_id=record.get("request_id"))
     try:
         output(f"{REQUEST_PREFIX} " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     except (OSError, UnicodeError) as exc:
-        return InteractionResult(FAILED, channel=channel_for(environment), reason=str(exc))
-    hint = ""
-    if _store is not None:
-        # 落盘必须先于返回：宿主在拿到 NEEDS_DECISION 之后才可能提交答案，
-        # 若此时信箱里没有这条请求，answer 只会得到「未知问题 id」。
-        _store.record_request(question)
-        hint = _store.answer_hint(question.question_id, question.options)
-    return InteractionResult(NEEDS_DECISION, channel=channel_for(environment), reason=hint)
+        return InteractionResult(FAILED, channel=channel, reason=str(exc))
+    return InteractionResult(NEEDS_DECISION, channel=channel, reason=hint)
 
 
 def emit_request(
@@ -327,9 +343,10 @@ def emit_request(
     environment: Any = None,
     *,
     output: Callable[[str], Any] = print,
+    resume_via_mailbox: bool = False,
 ) -> InteractionResult:
     """只输出一次结构化问题，不尝试读取答案。"""
-    return _emit(question, environment, output)
+    return _emit(question, environment, output, resume_via_mailbox=resume_via_mailbox)
 
 
 def _parse_indices(answer: str, options: Sequence[InteractionOption]) -> tuple[str, ...] | None:

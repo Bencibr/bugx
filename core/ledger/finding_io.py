@@ -128,7 +128,7 @@ def snapshot_relative_path(raw: object, root: Path) -> str:
     return normalized
 
 
-def _snapshot_metadata(
+def snapshot_artifact_metadata(
     artifact_snapshot: Mapping[str, object], path: str, *,
     require_line_count: bool,
 ) -> Mapping[str, object]:
@@ -240,7 +240,7 @@ def validate_payload_snapshot(
         for item in finding["evidence"]:
             try:
                 path = snapshot_relative_path(item.get("path"), root)
-                metadata = _snapshot_metadata(
+                metadata = snapshot_artifact_metadata(
                     artifact_snapshot, path, require_line_count=True,
                 )
                 line = item.get("line")
@@ -256,29 +256,19 @@ def validate_payload_snapshot(
             )
 
         try:
-            confirmation = finding_confirmation.validate_confirmation(finding)
+            finding_confirmation.validate_confirmation(finding)
         except finding_confirmation.ConfirmationError as exc:
             raise agent_eval.EvalError(str(exc)) from exc
-        artifact_refs = [
-            item
-            for item in confirmation.get("observations", [])
-            if isinstance(item, Mapping) and item.get("artifact_path") is not None
-        ]
-        negative = confirmation.get("negative_control")
-        if isinstance(negative, Mapping) and negative.get("artifact_path") is not None:
-            artifact_refs.append(negative)
-        for artifact in artifact_refs:
-            path = snapshot_relative_path(artifact.get("artifact_path"), root)
-            metadata = _snapshot_metadata(
-                artifact_snapshot, path, require_line_count=False,
+        # DOC-009 D5：IO 读回通道复用唯一权威的工件复核（快照模式不重开
+        # 文件）——confirmed 缺绑定、篡改、快照缺失一律拒读。
+        artifact_errors = finding_confirmation.verify_observation_artifacts(
+            finding, root, artifact_snapshot=artifact_snapshot,
+        )
+        if artifact_errors:
+            raise agent_eval.EvalError(
+                f"{finding.get('id')} 观察工件快照复核失败: "
+                + "；".join(artifact_errors)
             )
-            expected_hash = artifact.get("artifact_sha256")
-            if not isinstance(expected_hash, str) or (
-                metadata["sha256"].lower() != expected_hash.lower()
-            ):
-                raise agent_eval.EvalError(
-                    f"{finding.get('id')} observation artifact_sha256 不匹配: {path}"
-                )
     return payload
 
 def write_atomic(path: Path, content: str) -> None:

@@ -198,8 +198,8 @@ class EngineRunFacet:
     #: 侦察必须使用**隔离数据面**（``True`` 时引擎创建临时 data-dir 并注入）。
     #:
     #: Cline 会读 ``~/.cline/data`` 里已安装的 ``bugx-supervisor``，后台 hub 随即
-    #: 拉起常驻 ``bugx mcp serve`` 并锁死被测项目的 controller.lock——侦察会从
-    #: 「只读一次」变成「留下常驻进程」。目录创建与 ``mcpServers`` 清空是引擎侧
+    #: 拉起常驻 ``bugx mcp serve``——侦察会从「只读一次」变成「留下常驻进程」。
+    #: 目录创建与 ``mcpServers`` 清空是引擎侧
     #: 职责（插件不得碰文件系统），插件只声明这个事实。
     recon_scout_isolated_data: bool = False
 

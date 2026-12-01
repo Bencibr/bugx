@@ -36,12 +36,11 @@ _REPO_ROOT = _CORE_DIR.parent
 import copy
 from core.ledger import finding_lifecycle
 import argparse
-import errno
 import json
 import math
 import os
 import re
-import core.secure_atomic as secure_atomic
+from core.secure_atomic import AtomicWriteError, file_lock, supports_shared_file_lock
 import subprocess
 import threading
 import time
@@ -54,61 +53,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
 
-try:  # pragma: no cover - the fallback is for non-POSIX importability.
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
-try:  # pragma: no cover - Windows-only module.
-    import msvcrt
-except ImportError:  # pragma: no cover
-    msvcrt = None  # type: ignore[assignment]
 
-
-@contextmanager
-def _bounded_os_file_lock(
-    descriptor: int, lock_path: Path, deadline: float, timeout: float, *, shared: bool,
-):
-    if fcntl is not None:
-        operation = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-        delay = 0.05
-        while True:
-            try:
-                fcntl.flock(descriptor, operation | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EACCES, errno.EAGAIN):
-                    raise
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"Supervisor lock acquisition exceeded {timeout:.3g}s: {lock_path}"
-                    ) from exc
-                time.sleep(min(delay, remaining))
-                delay = min(delay * 2, 0.5)
-        try:
-            yield
-        finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-    elif msvcrt is not None:  # pragma: no cover - Windows-only
-        delay = 0.05
-        while True:
-            try:
-                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-                break
-            except OSError as exc:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"Supervisor lock acquisition exceeded {timeout:.3g}s: {lock_path}"
-                    ) from exc
-                time.sleep(min(delay, remaining))
-                delay = min(delay * 2, 0.5)
-        try:
-            yield
-        finally:
-            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
-    else:  # pragma: no cover - unsupported platform
-        raise OSError("Supervisor lock 在当前平台不可用（fcntl 和 msvcrt 均缺失）")
+# 跨进程锁统一由 core.secure_atomic.file_lock 提供 (DOC-009 D18)，本模块不得再自带锁原语。
 
 
 from core.supervisor import (
@@ -391,12 +337,18 @@ class Supervisor:
         return self._configured_budget
 
     @contextmanager
-    def _file_lock(self, timeout: float = 10.0):
+    def _file_lock(self, timeout: float = 30.0):
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("Supervisor lock timeout must be a finite non-negative number")
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + timeout
+        budget_started = time.monotonic()
         if not self._thread_lock.acquire(timeout=timeout):
+            self._perf_record(
+                kind="lock_timeout",
+                lock="write",
+                timeout_s=float(timeout),
+                total_ms=round((time.monotonic() - budget_started) * 1000.0, 1),
+            )
             raise TimeoutError(
                 f"Supervisor lock acquisition exceeded {timeout:.3g}s: {self.lock_path}"
             )
@@ -404,27 +356,42 @@ class Supervisor:
             with self._thread_lock:
                 if has_lexical_symlink(self._lexical_root, self._lexical_lock_path):
                     raise WorkspacePathError(f"拒绝使用符号链接 Supervisor 锁: {self.lock_path}")
-                flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                # 线程锁与文件锁共用一个预算，保持迁移前单一 deadline 的总等待上限。
+                remaining = max(0.0, timeout - (time.monotonic() - budget_started))
                 try:
-                    descriptor = os.open(self.lock_path, flags, 0o600)
-                except OSError as exc:
-                    raise WorkspacePathError(f"无法安全打开 Supervisor 锁: {self.lock_path}") from exc
-                with os.fdopen(descriptor, "a+", encoding="utf-8") as lock_handle:
-                    with _bounded_os_file_lock(
-                        lock_handle.fileno(), self.lock_path, deadline, timeout, shared=False,
-                    ):
+                    with file_lock(self.lock_path, shared=False, mode="wait", timeout=remaining):
                         yield
+                except TimeoutError as exc:
+                    self._perf_record(
+                        kind="lock_timeout",
+                        lock="write",
+                        timeout_s=float(timeout),
+                        total_ms=round(
+                            (time.monotonic() - budget_started) * 1000.0, 1,
+                        ),
+                    )
+                    raise TimeoutError(
+                        f"Supervisor lock acquisition exceeded {timeout:.3g}s: {self.lock_path}"
+                    ) from exc
+                except AtomicWriteError as exc:
+                    raise WorkspacePathError(f"无法安全打开 Supervisor 锁: {self.lock_path}") from exc
         finally:
             self._thread_lock.release()
 
     @contextmanager
-    def _read_lock(self, timeout: float = 10.0):
+    def _read_lock(self, timeout: float = 30.0):
         """共享读锁通道 (DOC-138 / S1-5)：允许多个只读查询并发执行，消除读写竞争。"""
         if not math.isfinite(timeout) or timeout < 0:
             raise ValueError("Supervisor lock timeout must be a finite non-negative number")
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        deadline = time.monotonic() + timeout
+        budget_started = time.monotonic()
         if not self._thread_lock.acquire(timeout=timeout):
+            self._perf_record(
+                kind="lock_timeout",
+                lock="read",
+                timeout_s=float(timeout),
+                total_ms=round((time.monotonic() - budget_started) * 1000.0, 1),
+            )
             raise TimeoutError(
                 f"Supervisor lock acquisition exceeded {timeout:.3g}s: {self.lock_path}"
             )
@@ -432,16 +399,28 @@ class Supervisor:
             with self._thread_lock:
                 if has_lexical_symlink(self._lexical_root, self._lexical_lock_path):
                     raise WorkspacePathError(f"拒绝使用符号链接 Supervisor 锁: {self.lock_path}")
-                flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                # 线程锁与文件锁共用一个预算，保持迁移前单一 deadline 的总等待上限。
+                remaining = max(0.0, timeout - (time.monotonic() - budget_started))
+                # Windows 无共享区域锁原语；为避免只读查询全数失效，在无 shared 原语时
+                # 显式退化为排他串行化（双原语均缺失仍由 file_lock 抛 LockBackendMissing 强阻断）。
+                use_shared = supports_shared_file_lock()
                 try:
-                    descriptor = os.open(self.lock_path, flags, 0o600)
-                except OSError as exc:
-                    raise WorkspacePathError(f"无法安全打开 Supervisor 锁: {self.lock_path}") from exc
-                with os.fdopen(descriptor, "a+", encoding="utf-8") as lock_handle:
-                    with _bounded_os_file_lock(
-                        lock_handle.fileno(), self.lock_path, deadline, timeout, shared=True,
-                    ):
+                    with file_lock(self.lock_path, shared=use_shared, mode="wait", timeout=remaining):
                         yield
+                except TimeoutError as exc:
+                    self._perf_record(
+                        kind="lock_timeout",
+                        lock="read",
+                        timeout_s=float(timeout),
+                        total_ms=round(
+                            (time.monotonic() - budget_started) * 1000.0, 1,
+                        ),
+                    )
+                    raise TimeoutError(
+                        f"Supervisor lock acquisition exceeded {timeout:.3g}s: {self.lock_path}"
+                    ) from exc
+                except AtomicWriteError as exc:
+                    raise WorkspacePathError(f"无法安全打开 Supervisor 锁: {self.lock_path}") from exc
         finally:
             self._thread_lock.release()
 
@@ -467,6 +446,10 @@ class Supervisor:
 
     def recover(self, reset_worker_attempts: bool = False) -> RunState:
         """Explicit, auditable recovery from the primary or its backup."""
+        from core.supervisor import lifecycle_state
+
+        if lifecycle_state.is_terminal(lifecycle_state.path_for(self.state_path)):
+            raise InvalidTransition("lifecycle 已封存，禁止 recover")
         return recovery_sync.recover(
             self, reset_worker_attempts=reset_worker_attempts,
         )  # type: ignore[return-value]
@@ -513,8 +496,12 @@ class Supervisor:
         pending = getattr(state, "_finding_commit_pending", None)
         if isinstance(pending, Mapping):
             from core.supervisor.finding_commit import commit_finding_transaction
+            coverage_sha = self._state_store.write_coverage_generation(state)
+            _fc_payload = state.to_dict()
+            _fc_payload.pop("coverage", None)
+            _fc_payload["coverage_sha256"] = coverage_sha
             state_bytes = json.dumps(
-                state.to_dict(), ensure_ascii=False, separators=(",", ":"),
+                _fc_payload, ensure_ascii=False, separators=(",", ":"),
                 sort_keys=True, allow_nan=False,
             ).encode("utf-8") + b"\n"
             commit_root = self.state_path.parent.parent
@@ -541,6 +528,7 @@ class Supervisor:
             except AttributeError:
                 pass
             state.dirty = False
+            self._write_poll_summary(state)
             return
         try:
             self._state_store.persist(state)
@@ -567,12 +555,104 @@ class Supervisor:
                 ) from rollback_error
             raise persist_error
         state.dirty = False
+        self._write_poll_summary(state)
+
+    def _perf_record(self, **record: object) -> None:
+        """阶段 0 度量：慢操作落 supervisor-perf.jsonl（阈值 20ms，BUGX_SUPERVISOR_PERF=0 关闭）。"""
+        import json as _json
+        import os as _os
+        import time as _time
+
+        if _os.environ.get("BUGX_SUPERVISOR_PERF", "1") == "0":
+            return
+        if float(record.get("total_ms") or 0.0) < 20.0:
+            return
+        try:
+            record["ts"] = round(_time.time(), 3)
+            with open(
+                self.state_path.parent / "supervisor-perf.jsonl", "a", encoding="utf-8",
+            ) as fh:
+                fh.write(_json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        except Exception:
+            return
+
+    def _write_poll_summary(self, state: RunState) -> None:
+        """原子写轻量轮询摘要（status/gate since_revision 无锁快路径的数据源）。
+
+        只是优化旁路：写失败绝不影响权威快照提交，读侧缺失/不符一律回退加锁路径。
+        """
+        import json as _json
+        import time as _time
+
+        from core.supervisor.supervisor_models import atomic_write_bytes
+
+        try:
+            payload = _json.dumps(
+                {
+                    "revision": int(state.revision),
+                    "status": str(state.status.value),
+                    "ts": round(_time.time(), 3),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8") + b"\n"
+            atomic_write_bytes(
+                self.state_path.with_name(self.state_path.name + ".summary"), payload,
+            )
+        except Exception:
+            return
+
+    def poll_snapshot(
+        self, since_revision: int, *, refresh_ttl: float = 10.0,
+    ) -> dict[str, object] | None:
+        """无锁轮询快照：revision 未变且刷新窗口未过期时不取全局锁。
+
+        仅用于 status/gate 的 since_revision 快路径。快照过期（默认 10s）即回退
+        加锁路径，保证 lease 回收等 refresh 副作用最多滞后一个窗口。
+        """
+        import json as _json
+        import time as _time
+
+        from core.supervisor import lifecycle_state
+
+        path = self.state_path.with_name(self.state_path.name + ".summary")
+        try:
+            payload = _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        try:
+            revision = int(payload.get("revision"))
+            ts = float(payload.get("ts"))
+        except (TypeError, ValueError):
+            return None
+        now = float(_time.time())
+        if revision != int(since_revision):
+            return None
+        if not (0.0 <= now - ts <= float(refresh_ttl)):
+            return None
+        status = payload.get("status")
+        if not isinstance(status, str) or not status:
+            return None
+        try:
+            terminal = lifecycle_state.is_terminal(
+                lifecycle_state.path_for(self.state_path)
+            )
+        except Exception:
+            terminal = False
+        return {
+            "revision": revision,
+            "status": status,
+            "lifecycle_terminal": terminal,
+        }
 
     def _mutate(
         self,
         operation: Callable[[RunState, float], object],
         *,
         before_persist: Callable[[], Callable[[], None] | None] | None = None,
+        allow_sealed: bool = False,
     ) -> object:
         """执行一次锁内状态变更；可选 ``before_persist`` 建立可恢复边界。
 
@@ -580,10 +660,23 @@ class Supervisor:
         ``before_persist`` 先准备证据，再持久化 run-state；状态持久化失败时调用
         证据回滚钩子。它是可恢复边界，不伪称跨文件原子提交；回滚失败则 fail-closed。
         不传时保持既有语义 —— operation 抛出的拒绝/预算/租约事件仍会落盘（失败留痕）。
+
+        ``allow_sealed`` 仅供封存事务本身使用：lifecycle 终态后一切状态变更
+        （findings/claims/merge/fail/finish 等）都必须在进入锁前拒绝。
         """
+        import time as _time
+
+        _t0 = _time.monotonic()
+        if not allow_sealed:
+            from core.supervisor import lifecycle_state
+
+            if lifecycle_state.is_terminal(lifecycle_state.path_for(self.state_path)):
+                raise InvalidTransition("lifecycle 已封存，拒绝任何状态变更")
         atomic_pair = before_persist is not None
         with self._file_lock():
+            _t_lock = _time.monotonic()
             state = self._read_state_locked()
+            _t_read = _time.monotonic()
             now = float(self._clock())
             rollback: Callable[[], None] | None = None
             try:
@@ -594,6 +687,7 @@ class Supervisor:
                 if not atomic_pair:
                     self._persist_locked(state)
                 raise
+            _t_op = _time.monotonic()
             try:
                 self._persist_locked(state)
             except BaseException as persist_error:
@@ -605,6 +699,16 @@ class Supervisor:
                             "checkpoint 事务回滚失败，拒绝继续"
                         ) from rollback_error
                 raise persist_error
+            _t_end = _time.monotonic()
+            self._perf_record(
+                kind="mutate",
+                revision=state.revision,
+                lock_wait_ms=round((_t_lock - _t0) * 1000.0, 1),
+                read_parse_ms=round((_t_read - _t_lock) * 1000.0, 1),
+                op_ms=round((_t_op - _t_read) * 1000.0, 1),
+                persist_ms=round((_t_end - _t_op) * 1000.0, 1),
+                total_ms=round((_t_end - _t0) * 1000.0, 1),
+            )
             if isinstance(result, (RunState, WorkerClaim)):
                 return copy.deepcopy(result)
             return result
@@ -616,22 +720,48 @@ class Supervisor:
         lock across the single operation pass so refresh side effects aren't
         replayed against a newly read state.
         """
+        import time as _time
+
+        _t0 = _time.monotonic()
         with self._file_lock():
+            _t_lock = _time.monotonic()
             state = self._read_state_locked()
+            _t_read = _time.monotonic()
             now = float(self._clock())
             result = operation(state, now)
-            if not state.dirty:
-                if isinstance(result, (RunState, WorkerClaim)):
-                    return copy.deepcopy(result)
-                return result
-            # refresh can update counters/events or terminate a worker; don't
-            # release the lock and replay those effects on a second snapshot.
-            self._persist_locked(state)
+            _t_op = _time.monotonic()
+            if state.dirty:
+                # refresh can update counters/events or terminate a worker; don't
+                # release the lock and replay those effects on a second snapshot.
+                self._persist_locked(state)
+            _t_end = _time.monotonic()
+            self._perf_record(
+                kind="readonly",
+                revision=state.revision,
+                dirty=bool(state.dirty),
+                lock_wait_ms=round((_t_lock - _t0) * 1000.0, 1),
+                read_parse_ms=round((_t_read - _t_lock) * 1000.0, 1),
+                op_ms=round((_t_op - _t_read) * 1000.0, 1),
+                persist_ms=round((_t_end - _t_op) * 1000.0, 1),
+                total_ms=round((_t_end - _t0) * 1000.0, 1),
+            )
             if isinstance(result, (RunState, WorkerClaim)):
                 return copy.deepcopy(result)
             return result
 
-    _release_active_claims = staticmethod(release_active_claims)
+    def _release_active_claims(
+        self, state: RunState, now: float, *, reason: str,
+    ) -> None:
+        from core.supervisor.lease_manager import release_claim_resources
+
+        previously_active = list(state.active_claims.values())
+        release_active_claims(state, now, reason=reason)
+        release_claim_resources(
+            self.workspace_root,
+            previously_active,
+            state_path=self.state_path,
+            now=now,
+        )
 
     def _new_mutate(self, operation: Callable[[float], RunState]) -> RunState:
         with self._file_lock():
@@ -642,6 +772,101 @@ class Supervisor:
             state = operation(now)
             self._persist_locked(state)
             return copy.deepcopy(state)
+
+    def seal_lifecycle(
+        self,
+        *,
+        outcome: str,
+        stop_reason: str | None = None,
+        report_path: str | None = None,
+        expected_revision: int | None = None,
+        force: bool = False,
+    ) -> dict[str, object]:
+        """封存当前 lifecycle：写终态文件并冻结 supervisor 工作入口。
+
+        - 终态文件先于 RunState 持久化写入，崩溃时 fail-closed；
+        - 同 outcome 重复封存幂等，不同 outcome 拒绝；
+        - ``force=True`` 用于显式中止：释放 active claim 后再封存。
+        """
+        from core.supervisor import lifecycle_state
+        from core.supervisor.observability import summarize_coverage
+
+        normalized = str(outcome or "").strip().upper()
+        if normalized not in lifecycle_state.VALID_OUTCOMES:
+            raise InvalidCheckpoint(
+                f"非法 lifecycle outcome: {outcome!r}；允许 {sorted(lifecycle_state.VALID_OUTCOMES)}"
+            )
+        lifecycle_path = lifecycle_state.path_for(self.state_path)
+        existing = lifecycle_state.read(lifecycle_path)
+        if existing.get("terminal") and str(
+            existing.get("outcome") or ""
+        ).upper() != normalized:
+            raise InvalidTransition(
+                f"lifecycle 已封存为 {existing.get('outcome') or 'UNKNOWN'}，"
+                f"拒绝改写为 {normalized}"
+            )
+        if report_path:
+            candidate = Path(report_path)
+            if not candidate.is_absolute():
+                candidate = self.workspace_root / candidate
+            try:
+                candidate.resolve(strict=False).relative_to(
+                    self.workspace_root.resolve()
+                )
+            except (OSError, ValueError) as exc:
+                raise InvalidCheckpoint(
+                    f"lifecycle 报告必须位于项目内且不得逃逸: {report_path}"
+                ) from exc
+            report_path = str(candidate)
+
+        def operation(state: RunState, now: float) -> RunState:
+            self._check_revision(state, expected_revision)
+            active = list(state.active_claims.values())
+            if active and not force:
+                raise InvalidTransition("仍有 active worker，拒绝封存 lifecycle")
+            released = [claim.worker_id for claim in active]
+            if active:
+                self._release_active_claims(
+                    state, now, reason=f"lifecycle_sealed:{normalized}",
+                )
+            coverage = summarize_coverage(state.coverage or {})
+            lifecycle_state.seal(
+                lifecycle_path,
+                polling_id=state.session_id,
+                lifecycle_id=state.round_id,
+                outcome=normalized,
+                stop_reason=stop_reason,
+                report=report_path,
+                run_id=state.run_id,
+                revision=state.revision,
+                coverage=coverage,
+            )
+            state.status = {
+                "COMPLETE": Status.COMPLETE,
+                "INCOMPLETE": Status.INCOMPLETE,
+                # 用户中止不是引擎故障：对外仍是 INCOMPLETE，outcome 保留 ABORTED。
+                "ABORTED": Status.INCOMPLETE,
+                "FAILED": Status.FAILED,
+            }[normalized]
+            state.completed_at = now
+            if not (
+                existing.get("terminal")
+                and str(existing.get("outcome") or "").upper() == normalized
+                and state.status in {
+                    Status.COMPLETE, Status.INCOMPLETE, Status.FAILED,
+                }
+            ):
+                self._append_event(
+                    state, "lifecycle_sealed", now,
+                    outcome=normalized,
+                    stop_reason=stop_reason or "",
+                    report=str(report_path) if report_path else None,
+                    released_claims=released,
+                )
+            return state
+
+        self._mutate(operation, allow_sealed=True)
+        return lifecycle_state.read(lifecycle_path)
 
     _append_event = staticmethod(append_event)
 
@@ -702,7 +927,13 @@ class Supervisor:
         # submitted claims are not active and cannot be mistaken for crashes.
         self._crash_drain(state, now)
         apply_status_budget(state, now)
-    _ensure_live_for_work = staticmethod(ensure_live_for_work)
+    def _ensure_live_for_work(self, state: RunState) -> None:
+        """工作入口统一闸门：lifecycle 已封存则拒绝，再走原有活性检查。"""
+        from core.supervisor import lifecycle_state
+
+        if lifecycle_state.is_terminal(lifecycle_state.path_for(self.state_path)):
+            raise InvalidTransition("lifecycle 已封存，禁止继续派发、续跑或提交检查点")
+        ensure_live_for_work(state)
     _finding_key = staticmethod(finding_key)
     _normalize_findings = staticmethod(normalize_findings)
     _enrich_gate_finding = staticmethod(enrich_gate_finding)
@@ -806,8 +1037,13 @@ class Supervisor:
     def _coverage_evidence_path(self) -> Path | None:
         return coverage_evidence_path(self.workspace_root, self.state_path)
 
-    def _assert_target_fingerprint(self, state: RunState, now: float) -> None:
-        assert_target_fingerprint(self.workspace_root, self.target_fingerprint, state, now)
+    def _assert_target_fingerprint(
+        self, state: RunState, now: float, *, scoped_units: Iterable[str] | None = None,
+    ) -> None:
+        assert_target_fingerprint(
+            self.workspace_root, self.target_fingerprint, state, now,
+            scoped_units=scoped_units,
+        )
 
     def _publish_checkpoint_evidence(
         self, evidence: Mapping[str, Mapping[str, object]],
@@ -826,6 +1062,7 @@ class Supervisor:
     heartbeat = worker_lifecycle.heartbeat
     begin_long_call = worker_lifecycle.begin_long_call
     record_tool_call = worker_lifecycle.record_tool_call
+    register_observed_execution_receipt = worker_lifecycle.register_observed_execution_receipt
 
     # ---- Checkpoint Pipeline (core/supervisor/checkpoint_handler.py) ----
     _apply_checkpoint_operation = checkpoint_handler._apply_checkpoint_operation
@@ -881,6 +1118,10 @@ class Supervisor:
         normalized_reason = reason.strip()
 
         def operation(state: RunState, now: float) -> RunState:
+            from core.supervisor import lifecycle_state
+
+            if lifecycle_state.is_terminal(lifecycle_state.path_for(self.state_path)):
+                raise InvalidTransition("lifecycle 已封存，禁止标记 FAILED")
             # A caller may retry after the FAILED response was lost.  The
             # terminal result is already durable, so the same reason is an
             # acknowledgement and must remain idempotent even with the
@@ -911,11 +1152,40 @@ class Supervisor:
 
         return self._mutate(operation)  # type: ignore[return-value]
 
+    def _merge_shared_coverage(self, state: RunState) -> bool:
+        """Merge valid project-level shared coverage into pending/stale units."""
+        try:
+            from .shared_coverage import load_valid_shared_coverage
+
+            shared = load_valid_shared_coverage(
+                self.workspace_root,
+                current_fingerprint=state.target_fingerprint or self.target_fingerprint,
+                candidate_units=state.coverage.keys(),
+                state_path=self.state_path,
+            )
+        except Exception:
+            return False
+        if not shared:
+            return False
+        active_claimed = {
+            u for claim in state.active_claims.values() for u in claim.unit_ids
+        }
+        changed = False
+        for unit, shared_status in shared.items():
+            if unit in active_claimed:
+                continue
+            cur = state.coverage.get(unit)
+            if cur in {"pending", "stale"} and cur != shared_status:
+                state.coverage[unit] = shared_status
+                changed = True
+        return changed
+
     def status(self) -> RunState:
         """重新从磁盘读取状态，并标记已过期 lease/硬时间预算。"""
 
         def operation(state: RunState, now: float) -> RunState:
             self._refresh_status_budget(state, now)
+            self._merge_shared_coverage(state)
             self._refresh_confirmation_gate(state)
             return state
 
@@ -931,6 +1201,7 @@ class Supervisor:
 
         def operation(state: RunState, now: float) -> dict[str, object]:
             self._refresh_status_budget(state, now)
+            self._merge_shared_coverage(state)
             self._refresh_confirmation_gate(state)
             gate = build_parallel_gate_snapshot(
                 state,
@@ -948,6 +1219,7 @@ class Supervisor:
         """
         with self._read_lock():
             state = self._read_state_locked()
+            self._merge_shared_coverage(state)
             now = float(self._clock())
             return build_decision_snapshot(state, now)
 
@@ -962,6 +1234,8 @@ class Supervisor:
         entrypoint: str | None = None,
         preferred_domain: str | None = None,
         cluster_by_domain: bool = True,
+        write_access: bool | None = None,
+        isolate_worktree: bool = False,
     ) -> dict[str, object]:
         """Atomically pull micro-batch units for one host in a multi-host pool."""
         from core.supervisor import multi_host_scheduler
@@ -975,6 +1249,105 @@ class Supervisor:
             entrypoint=entrypoint,
             preferred_domain=preferred_domain,
             cluster_by_domain=cluster_by_domain,
+            write_access=write_access,
+            isolate_worktree=isolate_worktree,
+        )
+
+    def project_file_leases(self, *, scavenge: bool = True) -> dict[str, object]:
+        """Inspect project-level cross-lifecycle RW file leases."""
+        from core.supervisor import project_file_leases
+        return project_file_leases.list_project_file_leases(
+            self.workspace_root,
+            state_path=self.state_path,
+            now=float(self._clock()),
+            scavenge=scavenge,
+        )
+
+    def enqueue_merge(
+        self,
+        *,
+        lease_id: str,
+        worker_id: str,
+        worktree_path: str | Path,
+        worktree_branch: str,
+        base_head: str,
+        finding_ids: Sequence[str] = (),
+        verify_command: Sequence[str] | None = None,
+        owner_host_id: str | None = None,
+        session_id: str | None = None,
+        request_id: str | None = None,
+        max_attempts: int = 3,
+        artifact_root: str | None = None,
+    ) -> dict[str, object]:
+        """Enqueue a verified fix worktree into the serial merge queue."""
+        from core.supervisor import merge_queue
+        return merge_queue.enqueue_merge_request(
+            self.workspace_root,
+            lease_id=lease_id,
+            worker_id=worker_id,
+            worktree_path=worktree_path,
+            worktree_branch=worktree_branch,
+            base_head=base_head,
+            finding_ids=finding_ids,
+            verify_command=verify_command,
+            owner_host_id=owner_host_id,
+            session_id=session_id,
+            request_id=request_id,
+            max_attempts=max_attempts,
+            artifact_root=artifact_root,
+            state_path=self.state_path,
+            now=float(self._clock()),
+        )
+
+    def process_merge_queue(
+        self,
+        *,
+        session_id: str | None = None,
+        integration_branch: str | None = None,
+        derived_hotspot_paths: Sequence[str] | None = None,
+        allow_hotspot_direct: bool = False,
+        hotspot_regenerator: Any = None,
+        verify_timeout_seconds: float = 120.0,
+        cleanup_merged_worktree: bool = True,
+    ) -> dict[str, object]:
+        """Drain queued fix worktrees serially under merge.lock."""
+        from core.supervisor import merge_queue
+        return merge_queue.process_merge_queue(
+            self.workspace_root,
+            session_id=session_id,
+            integration_branch=integration_branch,
+            derived_hotspot_paths=(
+                merge_queue.DEFAULT_DERIVED_HOTSPOT_PATHS
+                if derived_hotspot_paths is None else derived_hotspot_paths
+            ),
+            allow_hotspot_direct=allow_hotspot_direct,
+            hotspot_regenerator=hotspot_regenerator,
+            verify_timeout_seconds=verify_timeout_seconds,
+            cleanup_merged_worktree=cleanup_merged_worktree,
+            state_path=self.state_path,
+            now=float(self._clock()),
+        )
+
+    def merge_queue_status(self) -> dict[str, object]:
+        """Return current serial merge queue state."""
+        from core.supervisor import merge_queue
+        return merge_queue.merge_queue_status(
+            self.workspace_root, state_path=self.state_path,
+        )
+
+    def land_integration_branch(
+        self,
+        *,
+        integration_branch: str | None = None,
+        cleanup_integration: bool = True,
+    ) -> dict[str, object]:
+        """Fast-forward main branch from integration branch only if main worktree is clean."""
+        from core.supervisor import merge_queue
+        return merge_queue.land_integration_branch(
+            self.workspace_root,
+            integration_branch=integration_branch,
+            cleanup_integration=cleanup_integration,
+            state_path=self.state_path,
         )
 
     def detach_host(self, *, host_id: str, reason: str = "detached") -> dict[str, object]:
@@ -994,6 +1367,26 @@ class Supervisor:
             )
 
         return self._query_readonly(operation)  # type: ignore[return-value]
+
+    def request_settlement(
+        self, *, host_id: str, drain_timeout_seconds: float | None = None,
+    ) -> dict[str, object]:
+        """DOC-SETTLE：成为结算权威并拉起排干栅栏（见 settlement_sync）。"""
+        from core.supervisor import settlement_sync
+
+        return settlement_sync.request_settlement(
+            self, host_id=host_id, drain_timeout_seconds=drain_timeout_seconds,
+        )
+
+    def release_settlement(
+        self, *, host_id: str, completed: bool, reason: str = "",
+    ) -> dict[str, object] | None:
+        """DOC-SETTLE：owner 退出时释放栅栏（completed→settled / 否则 aborted）。"""
+        from core.supervisor import settlement_sync
+
+        return settlement_sync.release_settlement(
+            self, host_id=host_id, completed=completed, reason=reason,
+        )
 
 
 __all__ = [

@@ -141,7 +141,9 @@ def verify_receipt_coverage_contract(
         (errors if debt_expected else warnings).append(message)
     else:
         try:
-            life = json.loads(life_path.read_text(encoding="utf-8"))
+            from core.secure_atomic import read_regular_file
+
+            life = json.loads(read_regular_file(life_path).decode("utf-8"))
         except Exception as exc:  # noqa: BLE001 — 解析失败不得静默跳过交叉校验
             message = f"密封件 bugx-life.json 解析失败，无法交叉校验覆盖债务: {exc}"
             (errors if debt_expected else warnings).append(message)
@@ -184,7 +186,9 @@ def verify_receipt_coverage_contract(
     supervisor_path = artifact_files.get("audit-supervisor.json")
     if supervisor_path is not None and supervisor_path.is_file():
         try:
-            supervisor = json.loads(supervisor_path.read_text(encoding="utf-8"))
+            from core.secure_atomic import read_regular_file
+
+            supervisor = json.loads(read_regular_file(supervisor_path).decode("utf-8"))
         except Exception as exc:  # noqa: BLE001
             message = f"密封件 audit-supervisor.json 解析失败，无法重算覆盖债务: {exc}"
             (errors if debt_expected else warnings).append(message)
@@ -253,17 +257,22 @@ def verify_receipt_terminal_contract(data: dict[str, Any]) -> tuple[list[str], l
     warnings: list[str] = []
     for terminal_field in ("outcome", "lifecycle_status"):
         terminal = str(data.get(terminal_field) or "").strip().upper()
-        if terminal != "INCOMPLETE":
-            continue
-        if data.get("allow_incomplete") is not True:
-            errors.append(
-                f"收据把 {terminal_field}=INCOMPLETE 写成终态，但未显式声明 "
-                "allow_incomplete=true：禁止「静默 INCOMPLETE」（CORE-306 §9）"
-            )
-        stop_reason = data.get("lifecycle_stop_reason")
-        if not isinstance(stop_reason, str) or not stop_reason.strip():
-            errors.append(
-                f"收据把 {terminal_field}=INCOMPLETE 写成终态，但未写明 "
-                "lifecycle_stop_reason：禁止「静默 INCOMPLETE」（CORE-306 §9）"
-            )
+        if terminal in {"INCOMPLETE", "BLOCKED"}:
+            if data.get("allow_incomplete") is not True:
+                errors.append(
+                    f"收据把 {terminal_field}={terminal} 写成终态，但未显式声明 "
+                    "allow_incomplete=true：禁止「静默 INCOMPLETE」（CORE-306 §9）"
+                )
+            if terminal == "INCOMPLETE":
+                stop_reason = data.get("lifecycle_stop_reason")
+                if not isinstance(stop_reason, str) or not stop_reason.strip():
+                    errors.append(
+                        f"收据把 {terminal_field}=INCOMPLETE 写成终态，但未写明 "
+                        "lifecycle_stop_reason：禁止「静默 INCOMPLETE」（CORE-306 §9）"
+                    )
+        elif terminal in {"COMPLETE", "COMPLETE_WITH_FINDINGS"}:
+            if data.get("allow_incomplete") is not False:
+                errors.append(
+                    f"收据声明 {terminal_field}={terminal}，但 allow_incomplete 必须显式为 false"
+                )
     return errors, warnings

@@ -38,7 +38,10 @@
       "package": "npm:@bencibro/postmcp"
     },
     "codindex": {
-      "package": "npm:codindex"
+      "package": "npm:codindex",
+      "args": [
+        "--mcp"
+      ]
     },
     "dbhub": {
       "package": "npm:@bytebase/dbhub"

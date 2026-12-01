@@ -27,6 +27,7 @@ from core.cloud_sync.device_identity import get_device_id
 from core.cloud_sync.endpoint_router import configured_base_url, select_lowest_latency_endpoint
 from core.cloud_sync.sensitive_filter import redact_diagnostics_payload, redact_sensitive_text
 from core.infra.client_metadata import client_version, tls_context
+import core.secure_atomic as secure_atomic
 
 logger = logging.getLogger(__name__)
 
@@ -38,36 +39,55 @@ ERROR_PATTERNS = re.compile(
 def find_latest_error_session(project_root: Path) -> tuple[str | None, dict[str, Any] | None, str | None]:
     """智能定位最近一次包含错误标记的会话；若无错误会话则回退到最近一次会话。
 
+    D16：自动发现全程无符号链接——只接受项目目录树内、父链无 symlink 的普通
+    ``*.json`` 文件（与显式 ``session_id`` 路径共用同一 ``_safe_project_*`` 边界）。
+    符号链接（叶子或父目录）、FIFO、目录、越界文件一律不进入候选，也不产生任何
+    read；单个损坏/非法会话只跳过该候选，不影响其它候选。
+
     返回: (session_id, session_data_dict, extracted_error_snippet)
     """
-    sessions_dir = project_root / ".bugx" / "sessions"
-    if not sessions_dir.is_dir():
+    root = Path(project_root)
+    sessions_dir = _safe_project_directory(root, root / ".bugx" / "sessions")
+    if sessions_dir is None:
         return None, None, None
 
-    candidate_files = []
-    for p in sessions_dir.glob("*.json"):
-        if p.name in {"index.json", "s1.json"}:
+    candidate_files: list[tuple[float, Path]] = []
+    try:
+        entries = list(sessions_dir.iterdir())
+    except OSError:
+        return None, None, None
+    for entry in entries:
+        if not entry.name.endswith(".json") or entry.name in {"index.json", "s1.json"}:
+            continue
+        safe_path = _safe_project_file(root, entry)
+        if safe_path is None:
             continue
         try:
-            stat = p.stat()
-            candidate_files.append((stat.st_mtime, p))
+            stat_result = safe_path.stat()
         except OSError:
             continue
+        candidate_files.append((stat_result.st_mtime, safe_path))
 
     if not candidate_files:
         return None, None, None
 
-    # 按修改时间从新到旧排序
-    candidate_files.sort(key=lambda x: x[0], reverse=True)
+    # 先收集并验证全部安全路径，再按 mtime 从新到旧排序（同刻按名稳定排序）。
+    candidate_files.sort(key=lambda item: (item[0], item[1].name), reverse=True)
 
     fallback_session_id: str | None = None
     fallback_data: dict[str, Any] | None = None
 
     for _, path in candidate_files:
+        # 最终读取前按同一边界复核（TOCTOU：候选收集后目录可能被替换）。
+        safe_path = _safe_project_file(root, path)
+        if safe_path is None:
+            continue
         try:
-            content = path.read_text(encoding="utf-8", errors="replace")
+            content = safe_path.read_text(encoding="utf-8", errors="replace")
             data = json.loads(content)
         except Exception:
+            continue
+        if not isinstance(data, dict):
             continue
 
         sid = data.get("session_id") or data.get("id") or path.stem
@@ -77,9 +97,15 @@ def find_latest_error_session(project_root: Path) -> tuple[str | None, dict[str,
 
         # 检查 messages 中是否存在错误信息
         messages = data.get("messages") or []
+        if not isinstance(messages, list):
+            continue
         for msg in reversed(messages):
-            text = msg.get("content") or ""
+            if not isinstance(msg, dict):
+                continue
+            text = str(msg.get("content") or "")
             parts = msg.get("parts") or []
+            if not isinstance(parts, list):
+                continue
             for part in parts:
                 if isinstance(part, dict) and "text" in part:
                     text += "\n" + str(part["text"])
@@ -144,6 +170,46 @@ def collect_environment_context() -> dict[str, Any]:
     return env
 
 
+def _safe_project_path(
+    project_root: Path,
+    candidate: Path,
+    *,
+    directory: bool = False,
+) -> Path | None:
+    """Resolve one in-project path strictly without following symlinks.
+
+    拒绝：叶子 symlink、父链任一 symlink、越出项目根、类型不符
+    （默认要求普通文件；``directory=True`` 要求真实目录）。
+    """
+    try:
+        root_resolved = project_root.resolve()
+        if candidate.is_symlink():
+            return None
+        for parent in candidate.parents:
+            if parent == project_root or parent == root_resolved:
+                break
+            if parent.is_symlink():
+                return None
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            return None
+        if directory:
+            return resolved if resolved.is_dir() else None
+        return resolved if resolved.is_file() else None
+    except OSError:
+        return None
+
+
+def _safe_project_file(project_root: Path, candidate: Path) -> Path | None:
+    """Resolve candidate strictly inside project_root without following symlinks."""
+    return _safe_project_path(project_root, candidate)
+
+
+def _safe_project_directory(project_root: Path, candidate: Path) -> Path | None:
+    """Return *candidate* as a project-contained real directory, rejecting symlinks."""
+    return _safe_project_path(project_root, candidate, directory=True)
+
+
 def collect_recent_logs(project_root: Path, max_lines: int = 500) -> list[str]:
     """读取最近的运行态核心日志切片。"""
     log_candidates = [
@@ -152,9 +218,10 @@ def collect_recent_logs(project_root: Path, max_lines: int = 500) -> list[str]:
     ]
 
     for log_path in log_candidates:
-        if log_path.is_file():
+        safe_log = _safe_project_file(project_root, log_path)
+        if safe_log is not None:
             try:
-                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                lines = safe_log.read_text(encoding="utf-8", errors="replace").splitlines()
                 return lines[-max_lines:]
             except Exception:
                 continue
@@ -182,12 +249,15 @@ def build_issue_payload(
     sid = session_id
 
     if sid:
-        sess_file = project_root / ".bugx" / "sessions" / f"{sid}.json"
-        if sess_file.is_file():
-            try:
-                session_data = json.loads(sess_file.read_text(encoding="utf-8", errors="replace"))
-            except Exception:
-                session_data = None
+        if "/" in sid or "\\" in sid or ".." in sid or Path(sid).is_absolute():
+            sid = None
+        else:
+            sess_file = _safe_project_file(project_root, project_root / ".bugx" / "sessions" / f"{sid}.json")
+            if sess_file is not None:
+                try:
+                    session_data = json.loads(sess_file.read_text(encoding="utf-8", errors="replace"))
+                except Exception:
+                    session_data = None
     else:
         found_sid, found_data, found_err = find_latest_error_session(project_root)
         sid = found_sid
@@ -196,9 +266,9 @@ def build_issue_payload(
 
     # 关联读取事件流（若存在）
     events: list[dict[str, Any]] = []
-    if sid:
-        events_file = project_root / ".bugx" / "sessions" / f"{sid}.events.jsonl"
-        if events_file.is_file():
+    if sid and "/" not in sid and "\\" not in sid and ".." not in sid and not Path(sid).is_absolute():
+        events_file = _safe_project_file(project_root, project_root / ".bugx" / "sessions" / f"{sid}.events.jsonl")
+        if events_file is not None:
             try:
                 for line in events_file.read_text(encoding="utf-8", errors="replace").splitlines():
                     if line.strip():
@@ -431,9 +501,10 @@ def record_crash_reported(fingerprint: str) -> None:
         # 清理超过 7 天的历史记录
         data = {k: v for k, v in data.items() if isinstance(v, (int, float)) and now - v < 7 * 86400}
         data[fingerprint] = now
-        tmp = p.with_suffix(".tmp")
-        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(p)
+        # 旧实现用 ``p.with_suffix(".tmp")`` 这个完全可预测的名字裸写再 replace，
+        # 既不拒绝符号链接也不排他创建：同机他方可预先占住该 .tmp 甚至把它软链到
+        # 别处，从而把内容提升成正式账本。统一走 secure_atomic 的原子发布。
+        secure_atomic.atomic_write_json(p, data, mode=0o600, parent_mode=0o700)
     except Exception:
         pass
 
@@ -443,10 +514,13 @@ def dump_crash_outbox(payload: dict[str, Any]) -> Path | None:
     try:
         cdir = crashes_cache_dir()
         fp = payload.get("fingerprint") or f"crash_{int(time.time())}"
-        target = cdir / f"{fp}.json"
-        tmp = target.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(target)
+        # fingerprint 来自 payload（跨边界输入）：只保留安全字符，杜绝 ../ 与绝对
+        # 路径把 outbox 写出缓存目录；清空后回落到时间戳名。
+        safe_fp = re.sub(r"[^A-Za-z0-9._-]", "", str(fp))[:80] or f"crash_{int(time.time())}"
+        target = cdir / f"{safe_fp}.json"
+        secure_atomic.atomic_write_json(
+            target, payload, mode=0o600, parent_mode=0o700,
+        )
         return target
     except Exception:
         return None

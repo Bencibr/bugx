@@ -53,7 +53,7 @@ from .self_heal import (
     receipt_path,
     resolve_budget,
 )
-from .test_generator import (
+from .suite_generator import (
     ContextualTestSynthesizer,
     GeneratorError,
     ParameterInfo,
@@ -65,13 +65,13 @@ from .test_generator import (
     parse_type_annotation,
     verify_code_syntax,
 )
-from .test_quality_auditor import (
+from .suite_quality_auditor import (
     AuditReport,
     AuditorError,
     DimensionScore,
     TestQualityAuditor,
 )
-from .test_strategy import (
+from .audit_test_strategy import (
     StrategyError,
     build_plan as build_test_plan,
     calculate_unit_risk_score,
@@ -145,7 +145,7 @@ __all__ = [
     "plans_for",
     "receipt_path",
     "resolve_budget",
-    # test_generator
+    # suite_generator
     "ContextualTestSynthesizer",
     "GeneratorError",
     "ParameterInfo",
@@ -156,12 +156,12 @@ __all__ = [
     "generate_unittest_suite",
     "parse_type_annotation",
     "verify_code_syntax",
-    # test_quality_auditor
+    # suite_quality_auditor
     "AuditReport",
     "AuditorError",
     "DimensionScore",
     "TestQualityAuditor",
-    # test_strategy
+    # audit_test_strategy
     "StrategyError",
     "build_test_plan",
     "calculate_unit_risk_score",

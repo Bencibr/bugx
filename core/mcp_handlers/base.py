@@ -334,17 +334,37 @@ def serialize_value(value: object) -> object:
     return value
 
 
+_WORKER_CLAIM_SECRET_FIELDS = (
+    "heartbeat_nonce",
+    "lease_id",
+    "execution_id",
+    "artifact_root",
+)
+
+
 def project_state(
     value: object,
     *,
     coverage_delta: Mapping[str, str] | None = None,
     compact: bool = False,
+    redact_worker_secrets: bool = False,
 ) -> dict[str, object]:
     """Return a bounded MCP state view; the full coverage map stays on disk."""
     payload = serialize_value(value)
     if not isinstance(payload, Mapping):
         return {"value": payload}
     result = dict(payload)
+    if redact_worker_secrets and isinstance(result.get("claims"), Mapping):
+        sanitized_claims: dict[str, object] = {}
+        for wid, claim_obj in result["claims"].items():
+            if isinstance(claim_obj, Mapping):
+                sanitized_claims[str(wid)] = {
+                    k: v for k, v in claim_obj.items()
+                    if k not in _WORKER_CLAIM_SECRET_FIELDS
+                }
+            else:
+                sanitized_claims[str(wid)] = claim_obj
+        result["claims"] = sanitized_claims
     if compact:
         for field in ("history", "findings", "parallel_proof_history", "claims", "recent_signatures"):
             if field in result:
@@ -365,26 +385,17 @@ def project_state(
     coverage = result.pop("coverage", {})
     if not isinstance(coverage, Mapping):
         coverage = {}
-    by_state: dict[str, int] = {}
-    for status in coverage.values():
-        key = str(status)
-        by_state[key] = by_state.get(key, 0) + 1
-    summary = {
-        "total": len(coverage),
-        "by_state": dict(sorted(by_state.items())),
-        "complete": bool(coverage) and all(
-            state in {"covered", "not_applicable", "removed", "superseded"}
-            for state in coverage.values()
-        ),
-    }
+    from core.supervisor.observability import summarize_coverage
+
+    summary = summarize_coverage(coverage)
     # Keep the old shape for tiny protocol fixtures; real projects receive a
     # bounded summary only, preventing a large map from entering every turn.
     result["coverage"] = (
         dict(sorted((str(key), str(value)) for key, value in coverage.items()))
         if len(coverage) <= MAX_INLINE_COVERAGE_UNITS else summary
     )
-    if len(coverage) > MAX_INLINE_COVERAGE_UNITS:
-        result["coverage_summary"] = summary
+    # 汇总口径始终在场：宿主不必从大 map 自行推导“已挖掘/已处理”。
+    result["coverage_summary"] = summary
     result["coverage_delta"] = dict(sorted((coverage_delta or {}).items()))
     result["coverage_resource"] = "bugx://state/coverage"
     return result
@@ -446,6 +457,8 @@ RECOVERY_CHAIN_BY_ACTION: dict[str, tuple[str, ...]] = {
     "FINISH_OR_NEXT_ROUND": ("NEXT_ROUND", "FINISH"),
     "CLAIM_WORKERS": (),
     "WAIT_OR_HEARTBEAT_WORKERS": (),
+    # lifecycle 已封存：不存在可执行的恢复动作，宿主要新建 Session/Round。
+    "LIFECYCLE_SEALED": (),
 }
 
 # 规范拓扑序（多条件同时成立时的链顺序；首个命中项即 next_action）。
@@ -491,10 +504,7 @@ def recovery_unblock_hint(
                 f"释放被占用的 host 通道：kill {holder_pid}（或关闭占用它的 IDE 会话）"
             )
         else:
-            hints.append(
-                "若 host 通道被占用：关闭占用它的 IDE 会话，"
-                "或 bugx mcp serve --role host --takeover"
-            )
+            hints.append("确认 host MCP 通道已加载后重试")
     if not hints:
         return "无需额外动作"
     return "；".join(hints)
@@ -534,6 +544,9 @@ def triggered_recovery_actions(
 ) -> list[str]:
     """按 `RECOVERY_ACTION_ORDER` 返回当前成立的动作（含 next_action 本身）。"""
     primary = next_action(state, gate)
+    if primary == "LIFECYCLE_SEALED":
+        # 终态封存后不存在可恢复动作；不要用 drift/budget 触发项制造死指引。
+        return [primary]
     triggered = {primary}
     for action, flag in RECOVERY_EXTRA_TRIGGERS:
         if gate.get(flag):
@@ -663,6 +676,8 @@ def all_pending_units_exhausted(
 
 
 def next_action(state: Mapping[str, object], gate: Mapping[str, object]) -> str:
+    if state.get("lifecycle_terminal"):
+        return "LIFECYCLE_SEALED"
     status = str(state.get("status", ""))
     if gate.get("recovery_required") or gate.get("recovery_failed"):
         from core.supervisor.rejection_remedies import RECOVERY_REQUIRED_ACTION
@@ -677,12 +692,6 @@ def next_action(state: Mapping[str, object], gate: Mapping[str, object]) -> str:
         return "ESCALATE_RESET_ATTEMPTS"
     expired = bool(gate.get("expired_workers"))
     if expired:
-        takeover_unavailable = bool(
-            gate.get("takeover_unavailable")
-            or gate.get("expired_workers_unclaimable")
-        )
-        if takeover_unavailable and not gate.get("active_workers"):
-            return "STALLED_OR_RECOVER"
         return "RECLAIM_EXPIRED_WORKERS"
 
     # 滑动窗口流水线决策：

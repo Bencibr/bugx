@@ -12,14 +12,15 @@
 它必须早于任何 Lifecycle 存在，因此不使用 ``bugx_paths.scope()``
 （``scope()`` 要求 ``current.json`` 指向已存在的 Session/Round）。
 写盘统一走 :mod:`core.secure_atomic` 的原子替换（临时文件 + ``os.replace``），
-并发控制使用同目录锁文件；``fcntl`` 在 Windows 上不可用，导入与加锁
-双端降级为「无锁但仍是原子替换」，绝不因平台差异崩溃。
+并发控制使用同目录锁文件并由 :func:`core.secure_atomic.file_lock` 独占持有；
+平台无 ``fcntl``/``msvcrt`` 时强阻断并抛 :class:`LockUnsupported`，绝不退化为
+「无锁写」——原子替换只保证单文件不撕裂，保证不了读改写序列不丢更新。
 
 答案优先级（从高到低，与 :mod:`core.runtime.interaction` 的装配顺序一致）：
 
 1. 调用方显式参数 / CLI 显式开关（如 ``--report-policy``、``--polling``）；
 2. DEV_ONLY 交互预设文件（``test-interaction-preset.json``）；
-3. **本信箱内尚未消费的答案**（与 ``question_id`` + ``phase`` 双匹配）；
+3. 本信箱内尚未消费的答案。启动答复必须显式续接对应请求，并核对生命周期；
 4. TTY 方向键菜单 / 宿主原生提问；
 5. 结构化 ``NEEDS_DECISION``（消息里携带精确的
    ``bugx interaction answer <id> --value <v>`` 命令）。
@@ -31,6 +32,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -38,18 +40,23 @@ import os
 from pathlib import Path
 import re
 from typing import Any, Iterator, Mapping, Sequence
+from uuid import uuid4
 
-from core.secure_atomic import AtomicWriteError, atomic_write_json
-
-try:  # Windows 无 fcntl：加锁降级，原子替换仍然保证单文件一致性。
-    import fcntl
-except ImportError:  # pragma: no cover - 平台差异分支
-    fcntl = None  # type: ignore[assignment]
+from core.secure_atomic import (
+    AtomicWriteError,
+    LockUnsupported,
+    atomic_write_json,
+    file_lock,
+)
 
 STORE_SCHEMA = "bugx-interaction-store/v1"
 STORE_DIRNAME = "interaction"
 LOCK_FILENAME = ".lock"
+#: 有界等待：账本写入必须串行，但绝不无限阻塞宿主交互回合。
+LOCK_WAIT_SECONDS = 30.0
 _ID_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_REQUEST_ID_RE = re.compile(r"[0-9a-f]{32}")
+_startup_answer: ContextVar[tuple[str, Path] | None] = ContextVar("startup_answer", default=None)
 MAX_ANSWER_HISTORY = 32
 
 NONE = "none"
@@ -59,7 +66,7 @@ CANCELLED = "cancelled"
 
 
 class StoreUnavailable(RuntimeError):
-    """项目未初始化 ``.bugx`` 布局，交互信箱没有可信落盘位置。"""
+    """交互信箱没有可信落盘位置：项目未初始化 ``.bugx`` 布局，或平台无法安全串行化写入。"""
 
 
 class AnswerRejected(ValueError):
@@ -109,26 +116,88 @@ def record_path(question_id: str, root: str | Path | None = None) -> Path:
     return store_directory(root) / f"{question_id}.json"
 
 
+def _startup_scope(root: str | Path | None) -> list[str]:
+    from core import bugx_paths
+
+    project = resolve_root(root)
+    if not (project / ".bugx" / "current.json").exists():
+        return [str(project)]
+    try:
+        current = bugx_paths.read_current(project)
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise StoreUnavailable(f"无法核对启动请求的生命周期：{exc}") from exc
+    return [str(project), current["polling_id"], current["lifecycle_id"]]
+
+
+def _active_startup_request(
+    record: Mapping[str, Any], root: str | Path | None,
+) -> bool:
+    request_id = record.get("request_id")
+    return (
+        isinstance(request_id, str)
+        and request_id.startswith(f"{record.get('question_id')}:")
+        and bool(_REQUEST_ID_RE.fullmatch(request_id.rsplit(":", 1)[-1]))
+        and record.get("startup_scope") == _startup_scope(root)
+        and not record.get("cancel")
+        and not any(
+            a.get("request_id") == request_id and a.get("consumed_at")
+            for a in record.get("answers", ())
+            if isinstance(a, Mapping)
+        )
+    )
+
+
+def pending_request(record: Mapping[str, Any], root: str | Path | None = None) -> bool:
+    """An old startup question can be inspected but cannot authorize this run."""
+    if record.get("phase") == "startup":
+        return _active_startup_request(record, root)
+    return not record.get("cancel") and (
+        not record.get("answers") or any(
+            not a.get("consumed_at") for a in record["answers"] if isinstance(a, Mapping)
+        )
+    )
+
+
 @contextmanager
-def _locked(directory: Path) -> Iterator[None]:
-    """同目录排他锁；``fcntl`` 缺失或不可加锁时静默降级。"""
-    handle = None
-    if fcntl is not None:
-        try:
-            handle = open(directory / LOCK_FILENAME, "a+", encoding="utf-8")
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        except OSError:
-            if handle is not None:
-                handle.close()
-            handle = None
+def startup_answer_scope(
+    request_id: str | None, root: str | Path | None = None,
+) -> Iterator[None]:
+    """Require the caller to explicitly resume the request they answered."""
+    if request_id is not None:
+        question_id, sep, nonce = request_id.rpartition(":")
+        if not sep or not _ID_RE.fullmatch(question_id) or not _REQUEST_ID_RE.fullmatch(nonce):
+            raise AnswerRejected("启动请求标识无效")
+        record = read_record(question_id, root)
+        if (
+            record is None
+            or record.get("phase") != "startup"
+            or not record.get("request", {}).get("resume_via_mailbox")
+            or not _active_startup_request(record, root)
+            or record.get("request_id") != request_id
+            or not any(
+                a.get("request_id") == request_id and not a.get("consumed_at")
+                for a in record.get("answers", ())
+                if isinstance(a, Mapping)
+            )
+        ):
+            raise AnswerRejected("启动请求未回答、已失效或不属于当前项目生命周期")
+    token = _startup_answer.set((request_id, resolve_root(root)) if request_id is not None else None)
     try:
         yield
     finally:
-        if handle is not None:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            finally:
-                handle.close()
+        _startup_answer.reset(token)
+
+
+@contextmanager
+def _locked(directory: Path) -> Iterator[None]:
+    """同目录排他锁，一律走 D18 权威 :func:`file_lock`。
+
+    旧实现 ``fcntl`` 缺失或加锁抛 ``OSError`` 时把 handle 置空后照常写盘，等于
+    在完全没有互斥的情况下并发写同一份答案账本（Windows 平台可达）；缺失锁
+    原语属平台能力问题，必须强阻断而不是静默降级。
+    """
+    with file_lock(directory / LOCK_FILENAME, mode="wait", timeout=LOCK_WAIT_SECONDS):
+        yield
 
 
 def _read_record(path: Path) -> dict[str, Any] | None:
@@ -137,6 +206,8 @@ def _read_record(path: Path) -> dict[str, Any] | None:
     except (OSError, ValueError, UnicodeError):
         return None
     if not isinstance(payload, dict) or payload.get("schema") != STORE_SCHEMA:
+        return None
+    if not isinstance(payload.get("request"), dict):
         return None
     if not isinstance(payload.get("answers"), list):
         payload["answers"] = []
@@ -169,6 +240,7 @@ def question_payload(question: Any) -> dict[str, Any]:
     return {
         "question_id": str(payload.get("question_id") or ""),
         "phase": str(payload.get("phase") or "runtime"),
+        "resume_via_mailbox": payload.get("resume_via_mailbox") is True,
         "kind": str(payload.get("kind") or "select"),
         "title": str(payload.get("title") or ""),
         "question": str(payload.get("question") or ""),
@@ -198,10 +270,23 @@ def record_request(question: Any, root: str | Path | None = None) -> dict[str, A
             record["question_id"] = question_id
             record["phase"] = payload["phase"]
             record["request"] = payload
+            if payload["phase"] == "startup":
+                record["request_id"] = f"{question_id}:{uuid4().hex}"
+                record["startup_scope"] = _startup_scope(root)
+                record["created_at"] = _now()
+            else:
+                record.pop("request_id", None)
+                record.pop("startup_scope", None)
             # 新请求作废旧取消标记：取消只对当时那一轮有效。
             record["cancel"] = None
             record["answers"] = list(record.get("answers") or [])[-MAX_ANSWER_HISTORY:]
             _write_record(path, record)
+    except LockUnsupported as exc:
+        # 锁不可用是平台能力问题，绝不能被下面的 best-effort OSError 分支吞成
+        # 「没记上」：请求静默丢失会让宿主永远等不到答案。
+        raise StoreUnavailable(f"交互信箱无法安全串行化写入：{exc}") from exc
+    except TimeoutError as exc:
+        raise StoreUnavailable(f"交互信箱写入等待锁超时：{exc}") from exc
     except (OSError, StoreUnavailable):
         return None
     return record
@@ -293,6 +378,7 @@ def _append_answer(
     answer = {
         "value": str(value),
         "phase": record.get("phase"),
+        "request_id": record.get("request_id"),
         "answered_at": _now(),
         "channel": channel,
         "consumed_at": None,
@@ -310,6 +396,7 @@ def submit_answer(
     *,
     root: str | Path | None = None,
     channel: str = "cli",
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     """写入一条答案（先按问题契约校验）；未消费前可反复被同一 phase 的复跑使用。"""
     require_available(root)
@@ -318,13 +405,15 @@ def submit_answer(
         raise UnknownQuestion(
             f"未知的交互问题 id：{question_id}；先用 bugx interaction list 查看已发出的请求"
         )
-    reason = validate_value(record, value)
-    if reason is not None:
-        raise AnswerRejected(reason)
     directory = store_directory(root)
     path = record_path(question_id, root)
     with _locked(directory):
-        latest = _read_record(path) or record
+        latest = _read_record(path)
+        if latest is None:
+            raise UnknownQuestion(question_id)
+        _validate_request_id(latest, request_id, root)
+        if latest.get("phase") == "startup" and not latest.get("request", {}).get("resume_via_mailbox"):
+            raise AnswerRejected("此门禁需要执行当前问题的明确操作，不能用信箱作答")
         reason = validate_value(latest, value)
         if reason is not None:
             raise AnswerRejected(reason)
@@ -335,8 +424,18 @@ def submit_answer(
     return answer
 
 
+def _validate_request_id(
+    record: Mapping[str, Any], request_id: str | None, root: str | Path | None,
+) -> None:
+    if record.get("phase") == "startup" and (
+        not _active_startup_request(record, root) or record.get("request_id") != request_id
+    ):
+        raise AnswerRejected("启动请求已失效或缺少匹配的 --request-id，请查看当前启动输出")
+
+
 def cancel(
     question_id: str, *, root: str | Path | None = None, reason: str = "",
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     """写入取消标记；下一次同一 phase 的 ``ask`` 返回 ``CANCELLED`` 后即失效。"""
     require_available(root)
@@ -346,7 +445,10 @@ def cancel(
     path = record_path(question_id, root)
     marker = {"at": _now(), "reason": str(reason or ""), "consumed_at": None}
     with _locked(store_directory(root)):
-        latest = _read_record(path) or record
+        latest = _read_record(path)
+        if latest is None:
+            raise UnknownQuestion(question_id)
+        _validate_request_id(latest, request_id, root)
         latest["cancel"] = marker
         _write_record(path, latest)
     return marker
@@ -380,7 +482,24 @@ def take_answer(
         return AnswerLookup(NONE)
     path = record_path(question_id, root)
     with _locked(store_directory(root)):
-        record = _read_record(path) or record
+        record = _read_record(path)
+        if record is None:
+            return AnswerLookup(NONE)
+        target_phase = str(phase or record.get("phase") or "")
+        request_id = None
+        if record.get("phase") == "startup" or target_phase == "startup":
+            scoped = _startup_answer.get()
+            if scoped is None or scoped[1] != resolve_root(root):
+                return AnswerLookup(NONE)
+            request_id = scoped[0]
+            if (
+                target_phase != "startup"
+                or record.get("phase") != "startup"
+                or request_id != record.get("request_id")
+                or not record.get("request", {}).get("resume_via_mailbox")
+                or not _active_startup_request(record, root)
+            ):
+                return AnswerLookup(NONE)
         cancel_marker = record.get("cancel")
         if isinstance(cancel_marker, dict) and not cancel_marker.get("consumed_at"):
             cancel_marker = dict(cancel_marker)
@@ -388,11 +507,13 @@ def take_answer(
             record["cancel"] = cancel_marker
             _consume(path, record)
             return AnswerLookup(CANCELLED, reason=str(cancel_marker.get("reason") or ""))
-        target_phase = str(phase or record.get("phase") or "")
         answers = record.get("answers") or []
         pending = [
             answer for answer in answers
-            if not answer.get("consumed_at") and str(answer.get("phase") or "") == target_phase
+            if isinstance(answer, Mapping)
+            and not answer.get("consumed_at")
+            and str(answer.get("phase") or "") == target_phase
+            and answer.get("request_id") == request_id
         ]
         if not pending:
             return AnswerLookup(NONE)
@@ -406,7 +527,10 @@ def take_answer(
         return AnswerLookup(ANSWERED, value=candidate.get("value"))
 
 
-def answer_command(question_id: str, options: Sequence[Any] = (), *, root: str | Path | None = None) -> str:
+def answer_command(
+    question_id: str, options: Sequence[Any] = (), *, root: str | Path | None = None,
+    request_id: str | None = None,
+) -> str:
     """生成可直接复制执行的答案提交命令（消息里必须携带的精确命令）。"""
     sample = ""
     for option in options:
@@ -423,13 +547,18 @@ def answer_command(question_id: str, options: Sequence[Any] = (), *, root: str |
                 sample = str(option["value"])
                 break
     value_hint = f"--value {sample}" if sample else "--value <值>"
-    return f"bugx interaction answer {question_id} {value_hint}"
+    request_arg = f" --request-id {request_id}" if request_id else ""
+    return f"bugx interaction answer {question_id}{request_arg} {value_hint}"
 
 
-def answer_hint(question_id: str, options: Sequence[Any] = (), *, root: str | Path | None = None) -> str:
+def answer_hint(
+    question_id: str, options: Sequence[Any] = (), *, root: str | Path | None = None,
+    request_id: str | None = None,
+) -> str:
     """给结构化 ``NEEDS_DECISION`` 用的中文指引（含精确命令）。"""
-    return (
-        f"该问题需要人工决策；非交互宿主请先执行 "
-        f"`{answer_command(question_id, options, root=root)}`，然后重新运行 pre。"
-        "可用 bugx interaction list 查看全部待决策问题。"
+    command = answer_command(question_id, options, root=root, request_id=request_id)
+    resume = (
+        f"并在原启动命令上附加 `--startup-request-id {request_id}`"
+        if request_id else "然后重试原命令"
     )
+    return f"该问题需要人工决策。提交实际选择：`{command}`，{resume}。"

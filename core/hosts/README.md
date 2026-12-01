@@ -50,6 +50,7 @@ flowchart TD
 | `agnescode.py` | Agnes Code 宿主接入适配器，生成 MCP 配置与智能体入口 | `PLUGIN` |
 | `antigravity.py` | Google Antigravity 宿主接入适配器，生成 Plugin 插件与工作区 MCP | `PLUGIN` |
 | `base.py` | 宿主插件核心契约定义，提供探针注入、MCP 服务拉起与生命周期钩子 | `BaseHostPlugin` |
+| `catpaw.py` | CatPawAI 宿主接入适配器，声明 `AskQuestion` 原生交互、`BugX`/`BugX Worker` 自定义 Agent 与全局 `mcopilot_mcp_settings.json` MCP 配置 | `PLUGIN` |
 | `claude.py` | Claude Desktop / Claude Code 宿主接入适配器，生成 MCP 配置与技能包 | `ClaudeHostPlugin` |
 | `cline.py` | Cline 插件适配器，实现 Roo Code / Cline 的 MCP 注入与规则提示词联动 | `ClineHostPlugin` |
 | `codex.py` | OpenAI Codex 适配器，管理 Codex CLI 交互式与无头会话 | `CodexHostPlugin` |

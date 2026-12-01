@@ -382,7 +382,7 @@ def _component_from_plugin(name: str) -> HostComponent:
 #: 它随纵切推进增长；全部宿主迁移完成后本清单与 ``HOST_COMPONENTS`` 的本地字面量
 #: 会一起消失。
 PLUGIN_BACKED_HOSTS: tuple[str, ...] = (
-    "cline", "codex", "claude", "pi", "zcode", "kimi", "minimax", "antigravity", "agnescode",
+    "cline", "codex", "claude", "pi", "zcode", "kimi", "minimax", "antigravity", "agnescode", "catpaw",
 )
 
 
@@ -550,11 +550,13 @@ HOST_COMPONENTS: tuple[HostComponent, ...] = (
             availability="FunIDE 是桌面 Copilot Agent Host；当前未确认独立 AskUserQuestion 工具",
             fallback="BUGX_INTERACTION_REQUEST → FunIDE/外层控制器；无承接者则 TTY 菜单或阻断",
             failure="无结构化控件且无 TTY 时阻断",
-            custom_protocol="启动交互适配：FunIDE 当前仅声明桌面 Agent 入口与项目级 MCP；不要把普通文本输出当作结构化问答确认。",
         ),
         mcp=McpContract(config_relpaths=(".mcp.json",)),
         execution=ExecutionContract(supports_headless=False, host_surface="desktop"),
         capabilities=frozenset({CAP_NATIVE_MCP_CONFIG, CAP_USER_AGENT_REGISTRATION}),
+        # FunIDE 是 VS Code/Copilot 兼容宿主，与 GitHub Copilot 从同一 .github/agents/
+        # 加载同一份入口文件；FunIDE 的交互约定写在共用模板的宿主分列里。
+        shared_entry="copilot-family",
     ),
     HostComponent(
         name="copilot",
@@ -582,8 +584,33 @@ HOST_COMPONENTS: tuple[HostComponent, ...] = (
             CAP_USER_AGENT_REGISTRATION,
             CAP_EXTRA_TRACKED_PATHS,
         }),
+        shared_entry="copilot-family",
     ),
 )
+
+
+def _validate_shared_entries(components: tuple[HostComponent, ...]) -> None:
+    """导入期 fail-fast：同一项目级入口路径被多个宿主声明时，必须声明同一个共用模板。
+
+    物理上只有一个文件，内容只能有一份。不声明共用模板时各宿主会以不同内容互相覆盖，
+    先装配宿主的哈希登记必然陈旧，宿主入口门禁会对**所有**宿主 fail-closed。
+    """
+    owners: dict[str, list[HostComponent]] = {}
+    for component in components:
+        owners.setdefault(component.install.install_path, []).append(component)
+    for path, group in owners.items():
+        if len(group) < 2:
+            continue
+        keys = {component.shared_entry for component in group}
+        if "" in keys or len(keys) != 1:
+            names = ", ".join(component.name for component in group)
+            raise RuntimeError(
+                f"宿主 {names} 的项目级入口同为 {path}，必须声明同一个非空 shared_entry"
+                "（共用模板键），否则入口内容互不相同、互相覆盖，宿主入口门禁将永久阻断"
+            )
+
+
+_validate_shared_entries(HOST_COMPONENTS)
 
 
 def get_component(name: str) -> HostComponent:

@@ -68,6 +68,27 @@ def apply_invalidation(
         unit for unit in units if state.coverage.get(unit) == COVERAGE_COVERED
     ]
     skipped = [unit for unit in units if unit not in invalidated]
+    # DOC-20261130-E：失效前先清掉共享覆盖层的同名条目（purge-first）。
+    # 只做 covered→pending 的话，下一次 status/mutation 的
+    # ``_merge_shared_coverage`` 会拿项目级 shared-coverage.json 里的旧 covered
+    # 条目把单元复活（无本 lifecycle 证据），结算永久 ``missing=[...]`` 死锁。
+    # purge 先行：失败则整体 fail-closed（不退回）；成功后即使退回失败也
+    # 只是共享层少条目（无害，无复活窗口）。锁序 supervisor→shared 与
+    # checkpoint 记账路径一致，无死锁风险。
+    if invalidated:
+        from core.supervisor import shared_coverage as _shared_coverage
+
+        try:
+            _shared_coverage.purge_shared_coverage(
+                supervisor.workspace_root,
+                invalidated,
+                state_path=supervisor.state_path,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-closed：purge 失败不退回
+            raise InvalidCheckpoint(
+                "清除共享覆盖条目失败，拒绝退回（否则单元会被复活成无证据 covered）: "
+                f"{exc}"
+            ) from exc
     for unit in invalidated:
         state.coverage[unit] = COVERAGE_PENDING
     fenced = fence_claims_for(state, invalidated)

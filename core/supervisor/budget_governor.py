@@ -671,9 +671,19 @@ def parallel_gate_result(
     # 跨代 expired claim 已无法被接手，语义裁定：scheduler_epoch 是调度代际，上一代的过期债由新一代重新派发，
     # 不再作为本代的门禁理由。
     state_epoch = getattr(state, "scheduler_epoch", None)
+    # B1（F-20261129，--final 空轮回落）：auto 续轮拉起的后继轮没有承担任何
+    # 工作（零 claim）时，无法产生也无法伪造并发证据；并发证明债归属于最近
+    # 一个有 claim 的工作轮，--final 在空轮上收口不得因本轮 peak<2 被拒
+    # （2026-11-29 封存会话实证）。全新 life（全部轮次都无 claim）保持
+    # fail-closed 原语义：gate_round 维持当前轮，peak=0 照常 FAIL。
+    gate_round = state.round_no
+    if not any(c.round_no == gate_round for c in state.claims.values()):
+        prior_rounds = [c.round_no for c in state.claims.values()]
+        if prior_rounds:
+            gate_round = max(prior_rounds)
     latest_by_unit: dict[str, WorkerClaim] = {}
     for claim in state.claims.values():
-        if claim.round_no != state.round_no:
+        if claim.round_no != gate_round:
             continue
         claim_epoch = getattr(claim, "scheduler_epoch", None)
         if state_epoch is not None and claim_epoch not in (None, state_epoch):
@@ -720,7 +730,7 @@ def parallel_gate_result(
     )
     submitted = sorted(
         claim.worker_id for claim in state.claims.values()
-        if claim.round_no == state.round_no
+        if claim.round_no == gate_round
         and claim.state == "submitted"
         and claim.submitted_at is not None
     )
@@ -736,14 +746,14 @@ def parallel_gate_result(
     observed_peak = sum(
         1
         for claim in state.claims.values()
-        if claim.round_no == state.round_no
+        if claim.round_no == gate_round
         and claim.active
         and claim.execution_state == "running"
         and is_authentic_worker_claim(claim)
     )
     progress_workers: list[str] = []
     for claim in state.claims.values():
-        if claim.round_no != state.round_no or claim.execution_started_at is None:
+        if claim.round_no != gate_round or claim.execution_started_at is None:
             continue
         authentic = is_authentic_worker_claim(claim)
         if claim.state == "submitted" and claim.submitted_at is not None:

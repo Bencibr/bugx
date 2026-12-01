@@ -25,10 +25,10 @@ del _p
 import argparse
 import json
 import shutil
-import subprocess
 import sys
-import time
 from pathlib import Path
+
+from core.supervisor.worker_execution import WorkerExecutionError, run_bounded
 
 WIKI_DIR = "openwiki"
 META_DIR = ".openwiki"
@@ -40,35 +40,46 @@ LAST_UPDATE = "openwiki/.last-update.json"
 INSTALL_HINT = "npm install -g openwiki && openwiki --init（需 Node.js ≥ 22；模型经 OPENWIKI_PROVIDER 配置，或以 MCP 模式复用宿主 agent）"
 
 
-def _git_last_commit_time(root: Path) -> int | None:
+def _git_last_commit_time(root: Path) -> tuple[int | None, dict[str, object]]:
     try:
-        result = subprocess.run(
+        result = run_bounded(
             ["git", "log", "-1", "--format=%ct"],
-            cwd=str(root), capture_output=True, text=True,
-            timeout=10, check=False,
+            cwd=root,
+            timeout=10.0,
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
+    except (OSError, WorkerExecutionError) as exc:
+        attached_cleanup = getattr(exc, "cleanup", None)
+        return None, dict(attached_cleanup) if isinstance(attached_cleanup, dict) else {}
+    cleanup = dict(getattr(result, "cleanup", {}) or {})
+    if (
+        result.returncode != 0
+        or getattr(result, "timed_out", False)
+        or getattr(result, "output_exceeded", False)
+        or cleanup.get("recovery_required")
+    ):
+        return None, cleanup
     try:
-        return int((result.stdout or "").strip())
+        return int((result.stdout or "").strip()), cleanup
     except ValueError:
-        return None
+        return None, cleanup
 
 
-def _wiki_freshness(root: Path, wiki_time: int | None, status: str) -> tuple[str, str]:
-    """返回 (freshness, note)：fresh / stale / unknown / interrupted。"""
+def _wiki_freshness(
+    root: Path,
+    wiki_time: int | None,
+    status: str,
+) -> tuple[str, str, dict[str, object]]:
+    """返回 (freshness, note, process_cleanup)。"""
     if status == "interrupted":
-        return "interrupted", "上次生成未完成（status=interrupted），建议重跑 openwiki --init/--update"
+        return "interrupted", "上次生成未完成（status=interrupted），建议重跑 openwiki --init/--update", {}
     if wiki_time is None:
-        return "unknown", "无法读取 wiki 更新时间"
-    head_time = _git_last_commit_time(root)
+        return "unknown", "无法读取 wiki 更新时间", {}
+    head_time, cleanup = _git_last_commit_time(root)
     if head_time is None:
-        return "unknown", "仓库无 git 历史可比对"
+        return "unknown", "仓库无 git 历史可比对", cleanup
     if wiki_time >= head_time:
-        return "fresh", "wiki 晚于最近一次提交"
-    return "stale", "wiki 落后于最近一次提交（建议 openwiki --update）"
+        return "fresh", "wiki 晚于最近一次提交", cleanup
+    return "stale", "wiki 落后于最近一次提交（建议 openwiki --update）", cleanup
 
 
 def inspect(root: Path) -> dict:
@@ -78,15 +89,24 @@ def inspect(root: Path) -> dict:
 
     cli_path = shutil.which("openwiki")
     cli_version = ""
+    cleanups: list[dict[str, object]] = []
     if cli_path:
         try:
-            result = subprocess.run(
-                [cli_path, "--version"], capture_output=True, text=True,
-                timeout=10, check=False,
-            )
-            cli_version = (result.stdout or result.stderr or "").strip()[:80]
-        except (OSError, subprocess.TimeoutExpired):
+            result = run_bounded([cli_path, "--version"], cwd=root, timeout=10.0)
+            cleanup = dict(getattr(result, "cleanup", {}) or {})
+            if cleanup:
+                cleanups.append(cleanup)
+            if (
+                not getattr(result, "timed_out", False)
+                and not getattr(result, "output_exceeded", False)
+                and not cleanup.get("recovery_required")
+            ):
+                cli_version = (result.stdout or result.stderr or "").strip()[:80]
+        except (OSError, WorkerExecutionError) as exc:
             cli_version = ""
+            attached_cleanup = getattr(exc, "cleanup", None)
+            if isinstance(attached_cleanup, dict) and attached_cleanup:
+                cleanups.append(dict(attached_cleanup))
 
     wiki_dir = root / WIKI_DIR
     wiki_present = wiki_dir.is_dir() and not wiki_dir.is_symlink() and any(
@@ -129,10 +149,34 @@ def inspect(root: Path) -> dict:
     status = "ABSENT"
     freshness, note = "none", "尚未生成 wiki"
     if wiki_present:
-        freshness, note = _wiki_freshness(root, wiki_time, generation_status)
+        freshness, note, wiki_cleanup = _wiki_freshness(root, wiki_time, generation_status)
+        if wiki_cleanup:
+            cleanups.append(wiki_cleanup)
         status = "READY" if freshness in {"fresh", "unknown"} else "STALE"
     if not cli_path and not wiki_present:
         status = "ABSENT"
+
+    recovery_required = any(bool(item.get("recovery_required")) for item in cleanups)
+    residual_processes = [
+        process
+        for item in cleanups
+        for process in (item.get("residual_processes") or [])
+        if isinstance(process, dict)
+    ]
+    residual_groups = sorted({
+        int(group)
+        for item in cleanups
+        for group in (item.get("residual_process_groups") or [])
+        if isinstance(group, int)
+    })
+    cleanup_errors = [
+        str(error)
+        for item in cleanups
+        for error in (item.get("errors") or [])
+    ]
+    if recovery_required:
+        status = "RECOVERY_REQUIRED"
+        note = f"{note}；子进程清理存在残余，需要恢复"
 
     recommendations = []
     if status == "ABSENT":
@@ -149,7 +193,17 @@ def inspect(root: Path) -> dict:
     else:
         recommendations.append("wiki 可作为勘察参考与假设来源；其断言仍须以 "
                               "symbol_index/project_graph 事实核验后方可作为 Finding 依据")
+    if recovery_required:
+        recommendations.insert(
+            0,
+            "子进程清理存在残余：请按 cleanup.residual_processes / residual_process_groups "
+            "恢复后再信任本次探针",
+        )
 
+    cleanup_status = (
+        "recovery_required" if recovery_required
+        else ("observed_clean" if cleanups else "not_observed")
+    )
     return {
         "probe": "openwiki",
         "status": status,
@@ -161,6 +215,18 @@ def inspect(root: Path) -> dict:
             "last_update": last_update,
         },
         "recommendations": recommendations,
+        "cleanup_status": cleanup_status,
+        "recovery_required": recovery_required,
+        "cleanup": {
+            "status": cleanup_status,
+            "recovery_required": recovery_required,
+            "commands": cleanups,
+            "residual_processes": residual_processes,
+            "residual_process_groups": residual_groups,
+            "errors": cleanup_errors,
+            "unobserved_escape_possible": True,
+            "controller_crash_cleanup": "not_guaranteed",
+        },
     }
 
 

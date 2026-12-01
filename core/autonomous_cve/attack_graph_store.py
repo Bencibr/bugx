@@ -9,8 +9,8 @@ DOC-125 把 :mod:`attack_graph` 定义成"审计期间真实演化的活图谱"�
     不是 Round 级的 ``state_root``。图谱的价值在于跨轮累积（已发现的端点、被反驳的
     假设、回溯深度），放在 Round 层会让每一轮都从零开始。
   - 写入：一律经 :func:`coverage_evidence.attach_attack_graph_snapshot` 原子落盘，
-    并发用与证据存储同一套 ``_exclusive_lock(path.with_name(path.name + ".lock"))``
-    约定，符号链接由 ``assert_no_symlink_components`` 与 ``O_NOFOLLOW`` 双重防护。
+    并发用 :func:`core.secure_atomic.file_lock`（锁名沿用 ``<snapshot>.lock`` 约定），
+    符号链接与 0600 权限由权威统一守卫，本模块不再自建平行检查。
   - 演化：一切状态变化都通过 :func:`record_event` 走事件类型表，事件同时进入
     ``StreamingEventBus``（进程内即刻广播）和 ``graph.events``（落盘日志），
     因此"谁在什么时候把图谱改成这样"是可审计的。
@@ -205,13 +205,11 @@ def _lock_path(root: Path) -> Path:
 
 @contextmanager
 def _store_lock(directory: Path) -> Iterator[None]:
-    """复用证据存储的进程内 + 跨进程独占锁约定。
+    """统一使用权威跨进程独占锁，持锁期间绝不可重入公共 :func:`save_graph`。"""
+    from core.secure_atomic import file_lock
 
-    注意：``fcntl.flock`` 对同一进程内**第二个 fd** 也会阻塞，所以持锁期间只能调用
-    ``_*_locked`` 内部函数，绝不可重入公共 :func:`save_graph`。
-    """
     directory.mkdir(parents=True, exist_ok=True)
-    with coverage_evidence._exclusive_lock(_lock_path(directory)):  # noqa: SLF001
+    with file_lock(_lock_path(directory), shared=False, mode="wait"):
         yield
 
 

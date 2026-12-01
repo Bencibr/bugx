@@ -1363,49 +1363,25 @@ def _supervisor_deploy(root: Path) -> int:
 
 
 def _supervisor_status(root: Path) -> int:
-    """显示运行态和宿主配置状态。
+    """显示当前生命周期的 Supervisor 快照和宿主配置。"""
+    from core.supervisor.observability import read_persisted_progress
 
-    先检查是否有活跃的 legacy 运行态（audit-supervisor.json），
-    再检查 engine runtime 状态，最后才检查宿主 MCP 配置。
-    避免在运行态正常但宿主配置缺失时误导操作者。
-    """
     print("  Supervisor 状态")
     print("-" * 40)
-
-    # 1. 检查 legacy 运行态
-    legacy_state_path = root / ".bugx" / "audit-supervisor.json"
-    if legacy_state_path.is_file():
-        try:
-            import json
-            raw = json.loads(legacy_state_path.read_text(encoding="utf-8"))
-            status_val = raw.get("status", "unknown")
-            covered = len(raw.get("coverage", {}))
-            covered_count = sum(
-                1 for v in raw.get("coverage", {}).values()
-                if isinstance(v, dict) and v.get("status") == "covered"
-            ) if isinstance(raw.get("coverage"), dict) else 0
-            total_units = raw.get("total_units") or covered
-            findings = len(raw.get("findings", []))
-            print(f"  运行态: {status_val}")
-            print(f"  覆盖: {covered_count}/{total_units} 单元")
-            print(f"  Findings: {findings}")
-            if status_val in ("BUDGET_EXHAUSTED", "FAILED"):
-                print(f"  ⚠ 运行态处于 {status_val}，需要处理")
-        except (OSError, ValueError) as exc:
-            print(f"  运行态文件存在但解析失败: {exc}")
-    else:
-        print("  运行态: 未启动（无 audit-supervisor.json）")
-
-    # 2. 检查 engine runtime
-    runtime_path = root / ".bugx" / "bugx-runtime.json"
-    if runtime_path.is_file():
-        try:
-            import json
-            rt = json.loads(runtime_path.read_text(encoding="utf-8"))
-            lid = rt.get("lifecycle_id", "-")
-            print(f"  Lifecycle: {lid}")
-        except (OSError, ValueError):
-            pass
+    progress = read_persisted_progress(root)
+    status = progress["status"]
+    print(f"  Supervisor: {status}")
+    if progress.get("reason"):
+        print(f"  {progress['reason']}")
+    if progress.get("coverage"):
+        coverage = progress["coverage"]
+        print(f"  调度轮次: {progress['round_no']}")
+        print(f"  覆盖: {coverage['by_state'].get('covered', 0)}/{coverage['total']} 单元")
+        print(f"  Worker 运行: {progress['running_workers']}，有效租约: {progress['active_leases']}")
+        print(f"  Findings: {progress['findings_count']}")
+        print(f"  Lifecycle: {progress['polling_id']}/{progress['lifecycle_id']}")
+    if status in {"BUDGET_EXHAUSTED", "FAILED"}:
+        print(f"  ⚠ 运行态处于 {status}，需要处理")
 
     print("-" * 40)
 
@@ -1420,4 +1396,4 @@ def _supervisor_status(root: Path) -> int:
     print(f"  {'✓' if config_ok else '✗'} {display} 宿主 MCP 配置")
     if not config_ok:
         print(f"  {config_detail}")
-    return 0 if config_ok else 1
+    return 0 if config_ok and status != "UNVERIFIED" else 1

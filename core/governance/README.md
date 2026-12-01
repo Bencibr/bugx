@@ -45,6 +45,7 @@ flowchart TD
 | `secret_redactor.py` | 敏感 Token、API Key、身份证、银行卡等高危数据语法与正则脱敏引擎 | `SecretRedactor`, `redact_text`, `redact_payload`, `contains_unredacted_secrets` |
 | `token_budget.py` | 基于启发式规则与字符密度的 Token 消耗估算与多阶段配额台账 | `estimate_tokens`, `budget_summary` |
 | `lockdown.sh` | 敏感工作区权限锁死 (chmod 0700/0600) 与应急环境加固脚本 | `chmod 0700` |
+| `untrusted_envelope.py` | 不可信外部输入结构化包络与信任边界隔离权威 | `wrap_untrusted`, `unwrap_trusted` |
 
 ---
 

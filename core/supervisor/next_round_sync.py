@@ -27,6 +27,7 @@ try:
     from core.supervisor.lease_manager import (
         drain_dangling_claims,
         reclaim_orphan_leases,
+        release_claim_resources,
     )
 except ImportError:  # pragma: no cover
     from .supervisor_models import (
@@ -48,6 +49,7 @@ except ImportError:  # pragma: no cover
     from core.supervisor.lease_manager import (
         drain_dangling_claims,
         reclaim_orphan_leases,
+        release_claim_resources,
     )
 
 
@@ -61,6 +63,7 @@ def apply_next_round_operation(
 ) -> RunState:
     """``next_round`` 的状态变更体（DES-03）。"""
     supervisor._check_revision(state, expected_revision)
+    previously_active = list(state.active_claims.values())
     supervisor._refresh(state, now)
     # D3：refresh 已把水位推进到 max(now, 高水位)；新轮的 round_started_at
     # 等墙钟锚点必须用有效 now，否则时钟回拨会让新轮凭空多出一段时间。
@@ -73,15 +76,34 @@ def apply_next_round_operation(
             drain_dangling_claims(
                 state, now, ROUND_HEARTBEAT_TIMEOUT_SECONDS,
             )
+            release_claim_resources(
+                supervisor.workspace_root,
+                previously_active,
+                state_path=supervisor.state_path,
+                now=now,
+            )
             if state.active_claims:
                 still_active = list(state.active_claims.keys())
                 raise InvalidTransition(
                     f"仍有 active worker 无法排干 ({still_active})，必须先 serial submit"
                 )
         else:
+            release_claim_resources(
+                supervisor.workspace_root,
+                previously_active,
+                state_path=supervisor.state_path,
+                now=now,
+            )
             if state.active_claims:
                 raise InvalidTransition("仍有 active worker，必须先 serial submit")
-    ensure_live_for_work(state)
+    elif previously_active:
+        release_claim_resources(
+            supervisor.workspace_root,
+            previously_active,
+            state_path=supervisor.state_path,
+            now=now,
+        )
+    supervisor._ensure_live_for_work(state)
     parallel = close_parallel_round(state, now)
     if state.life_kind != "fix" and not parallel["satisfied"]:
         failure = ConcurrencyNotSatisfied(

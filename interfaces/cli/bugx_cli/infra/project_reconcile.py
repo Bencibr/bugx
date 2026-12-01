@@ -162,23 +162,39 @@ def auto_reconcile_project_if_needed(root: Path) -> tuple[bool, str]:
         )
         from ..commands.agent import command_agent
 
-        reconcile_args = argparse.Namespace(
-            root=root,
-            agent=installed_hosts,
-            force=True,
-            allow_missing=True,
-            non_interactive=True,
-            json=True,
-            agent_command="install",
-            docs_transport=None,
-            docs_remote_url=None,
-            locale=None,
-            _reconcile_preserve_paths=preserve_paths,
-            _reconcile_skip_deps=True,
-            _reconcile_quiet=True,
-        )
-        command_agent(reconcile_args)
-        actions.append("hosts:" + ",".join(installed_hosts))
+        def _run_host_reconcile(hosts_subset: list[str]) -> None:
+            reconcile_args = argparse.Namespace(
+                root=root,
+                agent=hosts_subset,
+                force=True,
+                allow_missing=True,
+                non_interactive=True,
+                json=True,
+                agent_command="install",
+                docs_transport=None,
+                docs_remote_url=None,
+                locale=None,
+                _reconcile_preserve_paths=preserve_paths,
+                _reconcile_skip_deps=True,
+                _reconcile_quiet=True,
+            )
+            command_agent(reconcile_args)
+
+        try:
+            _run_host_reconcile(installed_hosts)
+            actions.append("hosts:" + ",".join(installed_hosts))
+        except Exception:
+            # 单个宿主（如第三方市场托管的插件目录）拒绝覆盖时，逐宿主收敛其余宿主，绝不阻断诊断/启动
+            succeeded: list[str] = []
+            for host_name in installed_hosts:
+                try:
+                    _run_host_reconcile([host_name])
+                    succeeded.append(host_name)
+                except Exception as exc:
+                    import sys as _sys
+                    print(f"[bugx] ⚠ 宿主 {host_name} 自动收敛跳过：{exc}", file=_sys.stderr)
+            if succeeded:
+                actions.append("hosts:" + ",".join(succeeded))
 
     if not actions:
         return False, "up_to_date"

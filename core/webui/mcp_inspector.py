@@ -1332,6 +1332,21 @@ def install_skill(
         }
 
 
+def _validate_skill_name(skill_name: str) -> str:
+    """Validate skill directory name against path traversal and escapes."""
+    import re
+    cleaned = str(skill_name or "").strip()
+    if (
+        not cleaned
+        or cleaned in {".", ".."}
+        or "/" in cleaned
+        or "\\" in cleaned
+        or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}", cleaned)
+    ):
+        raise ValueError(f"非法的技能名称: {skill_name!r}")
+    return cleaned
+
+
 def uninstall_skill(
     skill_name: str,
     *,
@@ -1340,26 +1355,37 @@ def uninstall_skill(
 ) -> dict[str, Any]:
     """Uninstall a skill from global or project."""
     import shutil
-    if skill_name in ("audit", "review", "mining", "fix", "test"):
+    try:
+        safe_name = _validate_skill_name(skill_name)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if safe_name in ("audit", "review", "mining", "fix", "test"):
         return {"ok": False, "error": "核心安全审计技能不可卸载"}
+    if target not in ("global", "project"):
+        return {"ok": False, "error": f"非法的卸载目标: {target}"}
 
     if target == "global":
-        home_skills = Path.home() / ".agents" / "skills"
-        dest_dir = home_skills / skill_name
-        if dest_dir.exists():
+        home_skills = (Path.home() / ".agents" / "skills").resolve()
+        dest_dir = (home_skills / safe_name).resolve(strict=False)
+        if not dest_dir.is_relative_to(home_skills) or dest_dir == home_skills:
+            return {"ok": False, "error": "技能路径越界"}
+        if dest_dir.exists() or dest_dir.is_symlink():
             if dest_dir.is_symlink() or dest_dir.is_file():
                 dest_dir.unlink()
             else:
                 shutil.rmtree(dest_dir)
-            return {"ok": True, "message": f"已从全局卸载技能: {skill_name}"}
+            return {"ok": True, "message": f"已从全局卸载技能: {safe_name}"}
         return {"ok": True, "message": "该技能不在全局目录中"}
 
     else:
         if not target_workspace:
             return {"ok": False, "error": "未指定目标项目路径"}
         ws = Path(target_workspace).resolve()
-        dest_dir = ws / ".agents" / "skills" / skill_name
-        if dest_dir.exists():
+        proj_skills = (ws / ".agents" / "skills").resolve()
+        dest_dir = (proj_skills / safe_name).resolve(strict=False)
+        if not dest_dir.is_relative_to(proj_skills) or dest_dir == proj_skills:
+            return {"ok": False, "error": "技能路径越界"}
+        if dest_dir.exists() or dest_dir.is_symlink():
             if dest_dir.is_symlink() or dest_dir.is_file():
                 dest_dir.unlink()
             else:
@@ -1633,11 +1659,16 @@ def install_remote_skill(
     raw_url = str(source_url or "").strip()
     if not raw_url:
         return {"ok": False, "error": "远程源地址不能为空"}
+    parsed_src = urllib.parse.urlparse(raw_url)
+    if parsed_src.scheme.lower() != "https" or not parsed_src.netloc:
+        return {"ok": False, "error": "仅允许 https:// 远程源安装技能（禁止 file:// 或本地路径）"}
+    if target not in ("global", "project"):
+        return {"ok": False, "error": f"非法的安装目标: {target}"}
 
     # Determine default skill name if not provided
     name = (skill_name or "").strip()
     if not name:
-        parsed = urllib.parse.urlparse(raw_url)
+        parsed = parsed_src
         path_clean = parsed.path.rstrip("/")
         if path_clean.endswith(".git"):
             name = path_clean[:-4].split("/")[-1]
@@ -1647,9 +1678,13 @@ def install_remote_skill(
         else:
             name = path_clean.split("/")[-1] or "custom-skill"
 
-    name = re.sub(r"[^a-zA-Z0-9_\-\.]", "-", name).strip("-").lower()
+    name = re.sub(r"[^a-zA-Z0-9_\-\.]", "-", name).strip("-.").lower()
     if not name:
         name = "custom-skill"
+    try:
+        name = _validate_skill_name(name)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
 
     home_skills = Path.home() / ".agents" / "skills"
     home_skills.mkdir(parents=True, exist_ok=True)
@@ -1712,20 +1747,16 @@ def install_remote_skill(
         else:
             dest_dir.mkdir(parents=True, exist_ok=True)
             fetched_content = None
-            if (raw_url.startswith("http://") or raw_url.startswith("https://")) and not raw_url.endswith(".git"):
+            if raw_url.startswith("https://") and not raw_url.endswith(".git"):
                 try:
                     req = urllib.request.Request(raw_url, headers={"User-Agent": "BugX-Skill-Agent/1.0"})
                     with urllib.request.urlopen(req, timeout=3) as resp:
-                        fetched_content = resp.read().decode("utf-8", errors="replace")
+                        raw_bytes = resp.read(2 * 1024 * 1024 + 1)
+                        if len(raw_bytes) > 2 * 1024 * 1024:
+                            return {"ok": False, "error": "远程技能内容超过 2 MB 上限"}
+                        fetched_content = raw_bytes.decode("utf-8", errors="replace")
                 except Exception:
                     fetched_content = None
-            elif raw_url.startswith("file://") or Path(raw_url).exists():
-                fpath = Path(raw_url.replace("file://", "")).resolve()
-                if fpath.is_file():
-                    fetched_content = fpath.read_text(encoding="utf-8", errors="replace")
-                elif fpath.is_dir():
-                    shutil.copytree(fpath, dest_dir, dirs_exist_ok=True)
-                    fetched_content = "DIR_COPIED"
 
             if fetched_content == "DIR_COPIED":
                 pass

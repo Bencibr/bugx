@@ -1,6 +1,6 @@
 # BugX 架构总览
 
-> **版本**: 0.1.6 | **更新日期**: 2026-11-26 | **定位**: Diátaxis - Explanation (系统高层架构与设计白皮书)
+> **版本**: 0.1.8 | **更新日期**: 2026-12-01 | **定位**: Diátaxis - Explanation (系统高层架构与设计白皮书)
 > 本文是 BugX 生产源仓的设计入口：一张图看懂分层、框架与数据流。面向使用、集成与二次开发的工程师。
 
 > [!IMPORTANT]
@@ -71,8 +71,8 @@
 │  · 代码智能    code_analyzer（SLOC/认知复杂度/MI/克隆/SCC/Taint/   │
 │                Secret/COCOMO II）/ project_profile / project_graph │
 │  · 质量保障    mining_quality_framework（主体勘测/威胁对齐/加固）   │
-│                test_generator（五维矩阵）/ test_quality_auditor     │
-│                test_capability_verifier（微观变异沙箱杀伤测试）      │
+│                suite_generator（五维矩阵）/ suite_quality_auditor     │
+│                suite_capability_verifier（微观变异沙箱杀伤测试）      │
 │  · 动态提示词  prompt_harness（L0-L2 加载、脆弱性雷达注入、证据蒸馏）│
 │  · 探针工具箱  15 个 *_probe / probe_registry（统一注册中心）      │
 │  · 剪枝与差分  impact_pruner（AST变更波及剪枝）/ differential_oracle │
@@ -207,7 +207,8 @@
    进程边界即安全边界（每个子进程有超时与输出上限）。
 4. **证据优先**：Finding 必须带 `文件:行号` 级证据；寿命账本（verify_life）
    以七条不变量 + 自校验哈希对抗 Agent 自评刷命；知识入库受
-   finding_confirmation 门禁约束。
+   finding_confirmation 门禁约束。judge 覆盖还要求显式 behavioral
+   证据语义，符号审视即使 passed+exit0 也不能晋升 covered。
 5. **代码智能先导与全息质量闭环**：以深度代码度量、架构拓扑依赖、污点流向与机密扫描为先导驱动任务调度（+150 分高危倾斜）与动态雷达提示词靶向装配；`MiningSurfaceExplorer` 通过 Tree-sitter 原生 AST 统一提取 Python、JavaScript/TypeScript、Go、C/C++、Java 的函数/方法、类/类型、危险宏和路由端点，再映射到威胁模型。所有挖掘方案与测试用例必须经四维量化审计与 AST 语义变异击杀率验证。自动加固补入的高危主体使用带 `risk_score_source=heuristic_surface_risk_level` 的排序启发式分数，不冒充实测证据；测试质量审计只有显式场景命名才计入 Happy Path。
 6. **生命周期状态单一作用域**：项目布局下，`launch_phases` 的 Supervisor、runtime、coverage 与报告路径必须解析到当前 lifecycle 的 `state/`；运行时切换后同步所有阶段模块，禁止回退读取全局或旧生命周期状态。
 
@@ -373,6 +374,8 @@ Worker Agent、Skill、官方 `assets/bugx-avatar.svg` 和 `plugin.json` 发布�
 headless docs 调用提升为 ACP 生命周期通过。
 
 ## 3. 主数据流（一次审计的生命周期）
+
+启动器先读取当前生命周期的 Runtime 和 Supervisor 快照。已有活动会话时返回 `BUGX_STARTUP_STATUS`，由状态视图分别报告会话心跳、Worker 租约、调度轮次和生命周期覆盖。新启动的人工门禁使用各自的一次性请求标识。
 
 ```
 bugx init（初始化运行态；可用 --commit-policy life|round|none 固化项目策略）
@@ -651,7 +654,7 @@ flowchart TD
         end
 
         subgraph 防护与跨平台层
-            LEASE[_ControllerLease 跨平台互斥锁\nPOSIX fcntl / Windows msvcrt]
+            HOSTS[hosts.json 多宿主注册表\n5s 心跳续约 + detach 注销]
             VALID[深度/大小/键数 Fail-Closed 预算]
         end
     end
@@ -1520,7 +1523,7 @@ flowchart TD
     end
 
     subgraph L4["Layer 4: 自治攻防战役与自愈进化 (Campaign & Self-Healing)"]
-        R1["repair/<br/>• l7_repair_loop (L7 自愈主循环)<br/>• patch_synthesizer (Unified Diff 补丁合成)<br/>• test_generator (免疫回归测试生成)<br/>• test_quality_auditor (测试质量加固)"]
+        R1["repair/<br/>• l7_repair_loop (L7 自愈主循环)<br/>• patch_synthesizer (Unified Diff 补丁合成)<br/>• suite_generator (免疫回归测试生成)<br/>• suite_quality_auditor (测试质量加固)"]
         R2["autonomous_cve/<br/>• scout (多语言攻击表面勘测)<br/>• ghsa_advisories (真实世界通告生成)<br/>• verifier / synthesizer (三元验证闭环)"]
     end
 
@@ -2148,7 +2151,9 @@ sequenceDiagram
 FunIDE 是 VS Code 兼容的 Electron/Copilot Agent Host。安装器把通用入口写入用户级
 `~/.copilot/agents/bugx.agent.md`，同时把原生角色记录写入
 `FunIDE 用户数据目录/funide/agents.json`（设置 → 智能体页面的真实数据源），并在项目级保留
-`.github/agents/bugx.agent.md`。设置页使用的原生 Skill 写入
+`.github/agents/bugx.agent.md`（该文件与 GitHub Copilot 物理共用同一路径，安装器用
+`copilot-family` 共用模板渲染同一份内容，装配后同步刷新两个共享宿主的 `hosts.json` 登记哈希，
+卸载其一不会删除仍被另一个引用的入口）。设置页使用的原生 Skill 写入
 `FunIDE 用户数据目录/funide/skills/bugx/SKILL.md`，用户 profile
 `<User>/mcp.json` 的 `servers` 写入三条 BugX MCP，并在 `<User>/settings.json` 写入
 `chat.mcp.autostart = newAndOutdated`；根 `.mcp.json` 仍保留同一组 `mcpServers` 供
@@ -2302,8 +2307,11 @@ coverage 强制为 `unverified`，每个新入库 Finding 的 `origin_receipt` �
 `state.unit_notes` 写入同一 admission 标记；这不改变 `post`
 对当前目标一致性和 `covered` 证据的 fail-closed 门禁。缺证据、工件校验失败或写入失败时，仍禁止
 Supervisor 收敛结果单独触发 COMPLETE，清单保持原样。
-post 收据生成后若 host 执行目标重绑，MCP handler 会在返回重绑状态前原子刷新已有收据中的
-`audit-supervisor.json` 哈希，确保终态 Supervisor 与第 6 门证据保持一致；没有既有收据时不创建新收据。
+验收收据是封存时刻的证据：post 生成收据后，目标重绑（宿主经 `bugx_supervisor_rebind_target`，
+或 post 自身的自动重绑）只迁移 Supervisor 的目标指纹，不读写任何已有收据；封存后工件再发生变化，
+`verify_acceptance_receipt` 如实报告为哈希漂移（L5-C3 不可篡改），不得靠改写收据抹平。
+因此续轮（例如 INCOMPLETE 封存后恢复续挖）改写清单与 Supervisor 后的重绑不再触碰上一轮收据，
+新一轮 post 结算时才整体重写收据。
 严格核验命令还必须拒绝收据缺少标准工件键或使用 `null` SHA-256 的情况；这条约束只收紧
 `scripts/verification/verify_acceptance_evidence.py --strict`，兼容校验与非严格诊断保持原有读取行为。
 
@@ -2334,7 +2342,7 @@ MCP 激活采用会话前准备契约：项目先执行 `bugx init --root .`，�
 --agent <宿主> --non-interactive` 写入宿主配置；配置新增或变化后当前会话必须停止，用户重启宿主，
 新会话重新启动 BugX 并验证 host/worker。真实 MCP 在 `tools/list` 后为每个角色原子写入短期
 session proof；CLI 子进程只接受 `bugx-supervisor` 身份、当前引擎 `server_version`、项目根匹配且 proof PID 仍存活的记录。ACP/headless 中不得从
-shell 再启动第二个 `bugx mcp serve` 或 stdio probe，否则会与唯一 host controller lease 冲突；
+shell 再启动第二个 `bugx mcp serve` 或 stdio probe，否则只会证明另一条通道而非当前会话；
 无法证明新会话已加载时保持 `MCP_SESSION_STALE/BLOCKED`。
 
 MCP stdio 进程可能早于新的 polling/lifecycle 启动，因此 proof 不以服务启动时的 scope 为
@@ -3303,5 +3311,11 @@ flowchart TB
 2. **文件并发与占用自愈**：全局热更新使用单飞锁 `sync.lock`，仅在 SHA-256 + SQLite `PRAGMA quick_check` 通过后原子切换 `current.json`，若旧文件被锁（如 Windows `WinError 32`）写入 `.gc-pending` 延后清理；只读目录查询退化为 `:memory:` 构建而不崩溃；
 3. **绝对断网开关**：`BUGX_DOCS_OFFLINE=1`、`cloud.docs_remote_enabled=false`、`--offline` 或 `--mode local-only` 下确保零出网请求。
 4. **全链路消费统一**：`bugx guide`、所有 11+ 家宿主 `stdio`（及可选 `--docs-transport remote` HTTP URL 模式）与 WebUI `docs_session_service` 共用同一引擎，并对齐全部 43 个真实 CLI 顶层命令（零幽灵命令）。
+
+### 跨进程文件锁权威与不可信输入包络（0.1.7 Build 5）
+
+- **唯一文件锁权威（`core/secure_atomic.py::file_lock`）**：全仓文件锁统一经由 `file_lock(path, shared=..., mode="wait"|"try", timeout=...)` 获取，拒绝符号链接组件与异常权限（`0600`/`0700`），严禁 `unlink()` 破坏性删锁或基于 PID 存活猜测接管他人锁；平台缺少 `fcntl`/`msvcrt` 时抛出强类型 `LockBackendMissing(LockUnsupported)` 实行 fail-closed 阻断（`ai_advisor.DeterministicHealer.heal_stale_locks()` 仅做只读枚举）。
+- **不可信输入包络（`core/governance/untrusted_envelope.py`）**：统一约束外部宿主输入与未受信任载荷的结构化隔离边界，并纳入 `core/engine-integrity.json` 完整性签名清单。
+- **有界 no-follow 普通文件读取（`core/secure_atomic.py::read_regular_file`）**：凭据等敏感文件只接受限定大小的普通文件；POSIX 从根目录逐级 `openat(O_NOFOLLOW|O_DIRECTORY)` 固定父目录，非 dirfd 平台检查 junction/reparse point 并复核打开前后文件身份。`O_NONBLOCK` 使 FIFO 在类型校验前打开也不会阻塞，读取中大小/mtime/身份变化一律 fail-closed；飞轮凭据加载不得回退到跟随链接的路径读取。
 
 

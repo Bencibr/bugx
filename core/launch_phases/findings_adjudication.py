@@ -438,26 +438,17 @@ def receipt_observation(receipt: dict, fingerprint: str) -> dict:
     }
 
 
-def has_fully_bound_failure_observations(conf: object) -> bool:
-    """Path 1 判据：worker 提交的真实 observations 中 failure 观测全部绑定工件。"""
+def has_fully_bound_confirmation_artifacts(conf: object) -> bool:
+    """Path 1 判据（DOC-009 D5）：failure 观测与 negative_control 全部绑定工件。
+
+    判定唯一真源收敛到 ``finding_confirmation.confirmation_artifacts_declared``，
+    与确认落库/IO/同步/结算共用同一声明契约，不再本地另写一套。
+    """
     if not isinstance(conf, dict):
         return False
-    observations = conf.get("observations")
-    if not isinstance(observations, list) or not observations:
-        return False
-    failures = [
-        item for item in observations
-        if isinstance(item, dict) and item.get("outcome") == "failure"
-    ]
-    if not failures:
-        return False
     from core.ledger import finding_confirmation as _fc
-    return all(
-        isinstance(item.get("artifact_path"), str) and item["artifact_path"].strip()
-        and isinstance(item.get("artifact_sha256"), str)
-        and _fc.SHA256_RE.fullmatch(item["artifact_sha256"])
-        for item in failures
-    )
+
+    return _fc.confirmation_artifacts_declared({"confirmation": conf})
 
 
 def build_receipt_backed_confirmation(
@@ -534,6 +525,9 @@ def build_receipt_backed_confirmation(
             candidate_negative.get("artifact_path"), str,
         ) and candidate_negative["artifact_path"].strip() and isinstance(
             candidate_negative.get("artifact_sha256"), str,
+        ) and artifact_matches(
+            root, str(candidate_negative["artifact_path"]),
+            str(candidate_negative["artifact_sha256"]),
         ):
             negative_control = {
                 "outcome": "pass",
@@ -595,7 +589,13 @@ def adjudicate_candidate_findings(
             continue
         original_conf = conf if isinstance(conf, dict) else None
 
-        if has_fully_bound_failure_observations(conf):
+        if has_fully_bound_confirmation_artifacts(conf):
+            # DOC-009 D5：声明齐了还不够，Path 1 也必须走统一工件复核——
+            # 哈希对不上盘上真实文件即不确认（伪造绑定在这里现形）。
+            confirmed_view = dict(finding)
+            confirmed_view["confirmation"] = {**conf, "state": "confirmed"}
+            if _fc.verify_observation_artifacts(confirmed_view, ledger_root):
+                continue
             try:
                 _fc.transition(finding, "confirmed")
             except Exception:
@@ -660,7 +660,7 @@ _artifact_matches = artifact_matches
 _ledger_supervisor_state_paths = ledger_supervisor_state_paths
 _read_supervisor_state = read_supervisor_state_helper
 _receipt_observation = receipt_observation
-_has_fully_bound_failure_observations = has_fully_bound_failure_observations
+_has_fully_bound_confirmation_artifacts = has_fully_bound_confirmation_artifacts
 _build_receipt_backed_confirmation = build_receipt_backed_confirmation
 _adjudicate_candidate_findings = adjudicate_candidate_findings
 _compact_title = compact_title

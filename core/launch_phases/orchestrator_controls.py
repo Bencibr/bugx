@@ -357,14 +357,17 @@ def status(as_json: bool = False) -> int:
         return 1
     try:
         coverage = coverage_status()
-        runtime = attach_coverage(runtime_summary(), coverage)
+        runtime = attach_coverage(runtime_summary(reconcile=False), coverage)
     except (OSError, ValueError) as exc:
         if as_json:
             print(json.dumps({"runtime_error": str(exc)}, ensure_ascii=False))
         else:
             print(f"[launch_bugx] ✗ {exc}")
         return 1
-    legacy = legacy_supervisor_state()
+    from core.supervisor.observability import read_persisted_progress
+
+    supervisor = read_persisted_progress(resolve_project_root())
+    legacy = legacy_supervisor_state() if not uses_project_layout() else None
     try:
         todo_path = audit_todo_path()
     except (OSError, ValueError, RuntimeError):
@@ -384,6 +387,7 @@ def status(as_json: bool = False) -> int:
             print(json.dumps({
                 "runtime": runtime,
                 "coverage": coverage,
+                "supervisor": supervisor,
                 "legacy_supervisor": legacy,
                 "life": life_summary(),
                 "integrity_ok": False,
@@ -393,6 +397,7 @@ def status(as_json: bool = False) -> int:
         print(json.dumps({
             "runtime": runtime,
             "coverage": coverage,
+            "supervisor": supervisor,
             "legacy_supervisor": legacy,
             "life": life_summary(),
             "lessons": lesson_status(),
@@ -416,6 +421,18 @@ def status(as_json: bool = False) -> int:
     print_runtime(runtime)
     print("-" * 56)
     print_coverage(coverage, runtime)
+    if supervisor.get("coverage"):
+        summary = supervisor["coverage"]
+        print(
+            f"Supervisor: {supervisor['status']} · 调度轮次 {supervisor['round_no']} · "
+            f"Worker 运行 {supervisor['running_workers']} · "
+            f"有效租约 {supervisor['active_leases']} · "
+            f"已记 checkpoint 的覆盖 {summary['by_state'].get('covered', 0)}/{summary['total']}"
+        )
+    else:
+        print(f"Supervisor: {supervisor['status']}")
+        if supervisor.get("reason"):
+            print(f"  {supervisor['reason']}")
     if legacy:
         print("-" * 56)
         print(f"Legacy Supervisor 状态: {legacy['status']}")
@@ -472,9 +489,70 @@ def resume() -> int:
     print(f"[launch_bugx] 已继续运行: run_id={state['run_id']}")
     return 0
 
-def abort(reason: str | None = None) -> int:
+def _seal_lifecycle_on_abort(reason: str) -> None:
+    """显式中止：先封存 lifecycle，再关闭 runtime；失败则不关闭。"""
+    from core.supervisor import lifecycle_state
+    from core.supervisor_types.exceptions import NoRunError
+
+    import core.bugx_paths as bugx_paths
+
+    root = resolve_project_root().resolve()
+    lifecycle_path = None
+    polling_id = lifecycle_id = None
     try:
-        runtime, changed = close_runtime("aborted", reason=reason or "用户请求")
+        scope = bugx_paths.require(root)
+        lifecycle_path = scope.lifecycle_root / "state.json"
+        polling_id = scope.polling_root.name
+        lifecycle_id = scope.lifecycle_root.name
+    except Exception:
+        lifecycle_path = None
+    if lifecycle_path is not None:
+        try:
+            if lifecycle_state.is_terminal(lifecycle_path):
+                # post 已完成封存但 runtime 尚未关闭：abort 只负责关闭 runtime。
+                return
+        except Exception as exc:
+            raise ValueError(f"中止封存失败: {exc}") from exc
+    supervisor = None
+    try:
+        supervisor = get_supervisor()
+    except Exception:
+        supervisor = None
+    if supervisor is not None:
+        try:
+            supervisor.seal_lifecycle(
+                outcome="ABORTED", stop_reason=reason, force=True,
+            )
+            return
+        except NoRunError:
+            pass
+        except Exception as exc:
+            raise ValueError(f"中止封存失败: {exc}") from exc
+    if lifecycle_path is None:
+        raise ValueError("中止封存失败：无法解析当前 lifecycle 状态路径")
+    lifecycle_state.seal(
+        lifecycle_path,
+        polling_id=polling_id,
+        lifecycle_id=lifecycle_id,
+        outcome="ABORTED",
+        stop_reason=reason,
+    )
+
+
+def abort(reason: str | None = None) -> int:
+    reason_text = reason or "用户请求"
+    try:
+        runtime = load_runtime()
+    except (OSError, ValueError):
+        runtime = {}
+    if runtime.get("active") and not runtime.get("lifecycle_terminal"):
+        try:
+            _seal_lifecycle_on_abort(reason_text)
+        except Exception as exc:
+            print(f"[launch_bugx] ✗ 中止封存失败: {exc}")
+            return 1
+    try:
+        runtime, changed = close_runtime("aborted", reason=reason_text)
     except (OSError, TimeoutError, ValueError) as exc:
         print(f"[launch_bugx] ✗ 中止失败: {exc}")
         return 1
@@ -482,14 +560,14 @@ def abort(reason: str | None = None) -> int:
         print(f"[launch_bugx] 当前状态为 {runtime['state']}，没有活动运行可中止")
         return 0
     try:
-        runtime = close_session(reason="aborted", detail=reason or "用户请求")
+        runtime = close_session(reason="aborted", detail=reason_text)
     except (OSError, TimeoutError, ValueError, RuntimeError) as exc:
         print(f"[launch_bugx] ✗ Session 收尾失败: {exc}")
         return 1
-    refresh_audit_todo(runtime, "aborted", reason or "用户请求")
+    refresh_audit_todo(runtime, "aborted", reason_text)
     refresh_startup_todo(
         "end",
-        reason=f"Session 已中止并完成资源收尾：{reason or '用户请求'}",
+        reason=f"Session 已中止并完成资源收尾：{reason_text}",
         environment=detect_startup_environment(),
     )
     print(f"[launch_bugx] 已请求安全中止，累计计时: "
@@ -612,6 +690,7 @@ def print_help() -> int:
                                   设置报告留存与提交策略（仅 pre）
        --startup-interaction auto|prompt
                                   设置启动门禁人机交互策略
+       --startup-request-id <id>  续接当前结构化门禁的已提交答复
        --profile <name>          指定加载的项目配置 Profile
        --allow-serial            显式允许串行模式（需配合 --serial-reason）
        --serial-reason <reason>  声明串行调度原因
@@ -664,7 +743,8 @@ def print_help() -> int:
   手动回退或下次再说，不能静默吞错。
 
 返回码
-  0 成功   1 硬失败/门禁失败   2 需要用户决定或命令无效   124 超时
+  0 成功   1 硬失败/门禁失败   2 需要用户决定或命令无效
+  3 需要重启宿主   4 现有会话待检查（BUGX_STARTUP_STATUS）   124 超时
 
 常用示例
   bugx engine --root . pre --review-mode mcp-auto --polling manual

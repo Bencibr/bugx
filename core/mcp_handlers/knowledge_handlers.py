@@ -8,6 +8,7 @@ import json
 from typing import Any, Mapping
 
 from core.retrieval import knowledge_sources
+from core.governance import untrusted_envelope
 
 from .base import (
     McpProtocolError,
@@ -102,7 +103,10 @@ def handle_knowledge_route(service: Any, arguments: Mapping[str, object]) -> dic
         "incidents": [],
     }
     if not should_retrieve:
-        return result
+        return untrusted_envelope.wrap_untrusted(
+            result, channel="bugx_knowledge_route",
+            data_keys=("lessons", "incidents"),
+        )
     result["lessons"] = handle_lesson_retrieve(
         service,
         {"query": route["query"], "category": route["category"], "limit": 3, "token_budget": 600},
@@ -111,7 +115,10 @@ def handle_knowledge_route(service: Any, arguments: Mapping[str, object]) -> dic
         result["incidents"] = handle_incident_hints(
             service, {"signatures": signatures[:10], "limit": 1},
         )["incidents"]
-    return result
+    return untrusted_envelope.wrap_untrusted(
+        result, channel="bugx_knowledge_route",
+        data_keys=("lessons", "incidents"),
+    )
 
 
 def _collision_lesson(item: Mapping[str, object]) -> dict[str, object]:
@@ -173,10 +180,15 @@ def handle_lesson_retrieve(service: Any, arguments: Mapping[str, object]) -> dic
                     "run_id": run_id,
                 },
             )
-    return {
-        "status": "ok",
-        "lessons": [_collision_lesson(item) for item in lessons],
-    }
+    return untrusted_envelope.wrap_untrusted(
+        {
+            "status": "ok",
+            "lessons": [_collision_lesson(item) for item in lessons],
+        },
+        channel="bugx_lesson_retrieve",
+        source_path=str(scope.knowledge_seed),
+        data_keys=("lessons",),
+    )
 
 
 def handle_tool_matrix(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -212,7 +224,11 @@ def handle_tool_matrix(service: Any, arguments: Mapping[str, object]) -> dict[st
                     "run_id": run_id,
                 },
             )
-    return dict(serialize_value(matrix))
+    return untrusted_envelope.wrap_untrusted(
+        dict(serialize_value(matrix)),
+        channel="bugx_tool_matrix",
+        source_path=str(scope.knowledge_seed),
+    )
 
 
 def handle_incident_hints(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -253,29 +269,40 @@ def handle_incident_hints(service: Any, arguments: Mapping[str, object]) -> dict
                     "run_id": run_id,
                 },
             )
-    return {
-        "status": "ok",
-        "incidents": [
-            {
-                "incident_id": item.get("incident_id"),
-                "signature": item.get("signature"),
-                "summary": str(item.get("summary") or "")[:240],
-                "match_reasons": list(item.get("match_reasons") or [])[:4],
-                "knowledge_source": item.get("knowledge_source", "project"),
-                "repro_oracle": item.get("repro_oracle") or "",
-            }
-            for item in incidents
-        ],
-    }
+    return untrusted_envelope.wrap_untrusted(
+        {
+            "status": "ok",
+            "incidents": [
+                {
+                    "incident_id": item.get("incident_id"),
+                    "signature": item.get("signature"),
+                    "summary": str(item.get("summary") or "")[:240],
+                    "match_reasons": list(item.get("match_reasons") or [])[:4],
+                    "knowledge_source": item.get("knowledge_source", "project"),
+                    "repro_oracle": item.get("repro_oracle") or "",
+                }
+                for item in incidents
+            ],
+        },
+        channel="bugx_incident_hints",
+        source_path=str(scope.knowledge_seed),
+        data_keys=("incidents",),
+    )
 
 
 def handle_efficiency_card(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
     history = service._runtime_intelligence()
-    return {
-        "status": "ok",
-        "rounds_recorded": len(history),
-        "recent": history[-5:],
-    }
+    scope = service._scope()
+    return untrusted_envelope.wrap_untrusted(
+        {
+            "status": "ok",
+            "rounds_recorded": len(history),
+            "recent": history[-5:],
+        },
+        channel="bugx_efficiency_card",
+        source_path=str(getattr(scope, "runtime", "")),
+        data_keys=("recent",),
+    )
 
 
 def handle_get_stage_harness(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -331,13 +358,22 @@ def handle_distill_evidence(service: Any, arguments: Mapping[str, object]) -> di
         result_payload["structured_evidence"] = prompt_harness.parse_structured_evidence(
             raw_output, distilled=distilled,
         )
-    return result_payload
+    return untrusted_envelope.wrap_untrusted(
+        result_payload,
+        channel="bugx_distill_evidence",
+        data_keys=("distilled_evidence", "structured_evidence"),
+    )
 
 
 def handle_harness_status(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
     """Expose the session-scoped harness registry without executing it."""
     from core.contracts.engine_gap_contracts import harness_snapshot
-    return {"status": "ok", "harness": harness_snapshot(service.root)}
+    return untrusted_envelope.wrap_untrusted(
+        {"status": "ok", "harness": harness_snapshot(service.root)},
+        channel="bugx_harness_status",
+        source_path=".bugx/state/harness/registry.json",
+        data_keys=("harness",),
+    )
 
 
 def handle_oracle_suggest(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -353,12 +389,17 @@ def handle_oracle_suggest(service: Any, arguments: Mapping[str, object]) -> dict
     extracted = extract_oracle_candidates(service.root, query, limit=raw_limit)
     seen = {item.get("oracle_id") for item in stored}
     suggestions = stored + [item for item in extracted if item.get("oracle_id") not in seen]
-    return {
-        "status": "ok",
-        "advisory": True,
-        "suggestions": suggestions[:raw_limit],
-        "confirmation_required": True,
-    }
+    return untrusted_envelope.wrap_untrusted(
+        {
+            "status": "ok",
+            "advisory": True,
+            "suggestions": suggestions[:raw_limit],
+            "confirmation_required": True,
+        },
+        channel="bugx_oracle_suggest",
+        source_path=".bugx/state/oracle-library.jsonl",
+        data_keys=("suggestions",),
+    )
 
 
 TOKEN_BASE_BUDGET = 1600
@@ -471,6 +512,8 @@ def handle_inspect_source(service: Any, arguments: Mapping[str, object]) -> dict
             )
             matched_count = int(slice_res.get("total_matched") or len(slice_res.get("slices") or []) or 0)
             if slice_res.get("status") == "ok" and matched_count > 0:
+                # bugx_retrieve_slice 出口已加信封（同一实现）；此处只补路由标记，
+                # 禁止二次包裹或另写一套框定。
                 return {
                     "status": "ok",
                     "routed_to": "bugx_retrieve_slice",
@@ -500,6 +543,9 @@ def handle_inspect_source(service: Any, arguments: Mapping[str, object]) -> dict
         max_lines = int(arguments.get("max_lines", 500) or 500)
     except (ValueError, TypeError):
         max_lines = 500
+    # DOC-20261130-J：schema minimum=1 已拦 MCP 入口，但内部直调可能传
+    # 0/负值——统一钳制到 [1, 2000]，负值不再产生“切掉尾部/越界”的怪切片。
+    max_lines = max(1, min(max_lines, 2000))
 
     root = getattr(service, "root", None)
 
@@ -512,8 +558,14 @@ def handle_inspect_source(service: Any, arguments: Mapping[str, object]) -> dict
             numbered=numbered,
             max_lines=max_lines,
             root=root,
+        ).to_dict()
+        return untrusted_envelope.wrap_untrusted(
+            {"status": "ok", **result},
+            channel="bugx_inspect_source",
+            source_path=path_val.strip(),
+            source_sha256=untrusted_envelope.digest(result.get("content", "")),
+            data_keys=("content", "lines"),
         )
-        return {"status": "ok", **result.to_dict()}
     except (FileNotFoundError, PermissionError, IsADirectoryError, ValueError) as exc:
         return {"status": "error", "error": str(exc)}
     except Exception as exc:

@@ -171,7 +171,7 @@ Oracle（Overlap / Clipping / Touch Target / Safe Area / Contrast），
 "$BUGX_PYTHON" "$(bugx engine path --name behavior_graph.py)" flows --root . --json
 "$BUGX_PYTHON" "$(bugx engine path --name behavior_graph.py)" state-matrix --input observations.json --json
 "$BUGX_PYTHON" "$(bugx engine path --name module_coverage.py)" gaps --root . --json
-"$BUGX_PYTHON" "$(bugx engine path --name test_strategy.py)" plan --root . --json
+"$BUGX_PYTHON" "$(bugx engine path --name audit_test_strategy.py)" plan --root . --json
 "$BUGX_PYTHON" "$(bugx engine path --name pattern_probe.py)" scan --root . --ledger .bugx/knowledge/lesson-ledger.json --json
 bugx probe mobile check --root . --json
 bugx probe sast check --root . --json

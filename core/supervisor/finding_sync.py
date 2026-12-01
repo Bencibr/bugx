@@ -157,7 +157,9 @@ def validate_decision(
     if old_state in {"confirmed", "rejected"} and new_state != old_state:
         raise error_cls(f"Finding {key} 已有终态 {old_state}，报告决策冲突")
     if new_state == "confirmed":
-        if not finding_confirmation.is_confirmed(reported):
+        # DOC-009 D5：决策同步通道复用唯一权威 is_confirmed（带 workspace_root
+        # 的工件重算），缺绑定/篡改/逃逸工件在此同样被拒。
+        if not finding_confirmation.is_confirmed(reported, workspace_root):
             raise error_cls(f"Finding {key} 未通过 confirmed 门禁")
         remediation = finding_confirmation.validate_remediation(
             reported, workspace_root,

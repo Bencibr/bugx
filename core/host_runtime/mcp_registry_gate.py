@@ -339,10 +339,12 @@ def host_entry_status(root: Path) -> dict[str, object]:
 
     stale: list[str] = []
     hosts: list[str] = []
+    owners: dict[str, list[str]] = {}
     for record in installed:
         if not isinstance(record, dict):
             continue
-        hosts.append(str(record.get("name") or "unknown"))
+        host_name = str(record.get("name") or "unknown")
+        hosts.append(host_name)
         for item in record.get("files") or []:
             if not isinstance(item, dict):
                 continue
@@ -350,6 +352,9 @@ def host_entry_status(root: Path) -> dict[str, object]:
             expected = str(item.get("sha256") or "")
             if not rel or not expected:
                 continue
+            owners.setdefault(rel, [])
+            if host_name not in owners[rel]:
+                owners[rel].append(host_name)
             target = Path(root) / rel
             try:
                 if target.is_symlink() or not target.is_file():
@@ -364,7 +369,16 @@ def host_entry_status(root: Path) -> dict[str, object]:
     result["hosts"] = hosts
     if stale:
         result["stale_files"] = stale[:5]
-        result["reason"] = "宿主入口文件缺失或被改动：" + ", ".join(stale[:3])
+        reason = "宿主入口文件缺失或被改动：" + ", ".join(stale[:3])
+        shared = sorted({rel for rel in stale if len(owners.get(rel, [])) > 1})
+        if shared:
+            names = sorted({name for rel in shared for name in owners[rel]})
+            reason += (
+                f"（共享受管入口 {', '.join(shared[:3])} 由 {' / '.join(names)} 共用；"
+                "运行 `bugx install --root <ROOT> --agent <其中之一> --force` 重新装配，"
+                "即可把共用入口内容与全部共享宿主的登记一并刷新）"
+            )
+        result["reason"] = reason
         return result
     result["ready"] = True
     build_label = str(recorded_build) if build_matches else f"{recorded_build}→{current_build}"

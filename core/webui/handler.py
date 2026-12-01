@@ -10,17 +10,13 @@ Handles serving the AtomCode/DSH-derived WebUI SPA and all its API endpoints:
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import queue
 import shutil
-import subprocess
-import time
-import uuid
+import sys
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit
 
 from .dispatcher import LiveSessionDispatcher, sanitize_chat_text
 from .mcp_inspector import (
@@ -39,8 +35,6 @@ from .mcp_inspector import (
     toggle_project_skill,
     uninstall_skill,
 )
-
-import sys
 
 _core_dir = str(Path(__file__).resolve().parent.parent)
 if _core_dir not in sys.path:
@@ -96,7 +90,14 @@ _load_registered_projects = _ws._load_registered_projects
 _save_registered_projects = _ws._save_registered_projects
 
 class WebUIHandler:
-    """Dispatches HTTP requests for BugX Studio WebUI."""
+    """Dispatches HTTP requests for BugX Studio WebUI.
+
+    Authentication, Host/Origin policy and the request body budget are enforced
+    once, pre-dispatch, by ``core.report_engine.server._ReportSecurityContext``.
+    This class holds no credential of its own and must not add per-route auth
+    checks: a route is protected because the server gate covers every method and
+    path that is not on the declared public surface.
+    """
 
     def __init__(self, current_workspace: Optional[Path] = None):
         self.workspace = (current_workspace or Path.cwd()).resolve()
@@ -136,26 +137,63 @@ class WebUIHandler:
 
     handle_api_post = _arp.handle_api_post
 
-    def handle_static(self, path: str, req_handler: Any) -> bool:
-        """Serve static files if matched. Returns True if handled."""
-        clean_path = path.split("?")[0].lstrip("/")
+    _PUBLIC_STATIC_SUFFIXES = frozenset({
+        ".css", ".js", ".json", ".png", ".jpg", ".jpeg", ".svg",
+        ".webmanifest", ".woff", ".woff2", ".txt", ".xml", ".ico",
+    })
+
+    def _resolve_static_target(self, path: str, *, allow_spa_fallback: bool) -> Optional[Path]:
+        """Resolve a static request inside ``STATIC_DIR`` only, else ``None``."""
+        try:
+            clean_path = urlsplit(path).path.lstrip("/")
+        except ValueError:
+            return None
         if not clean_path:
             clean_path = "index.html"
-
-        target_file = (STATIC_DIR / clean_path).resolve()
-        # Security check: must reside inside STATIC_DIR
         try:
+            target_file = (STATIC_DIR / clean_path).resolve()
             target_file.relative_to(STATIC_DIR)
+        except (OSError, RuntimeError, ValueError):
+            return None
+        if target_file.is_file():
+            return target_file
+        if allow_spa_fallback and "." not in clean_path:
+            fallback = STATIC_DIR / "index.html"
+            return fallback if fallback.is_file() else None
+        return None
+
+    def is_public_static_request(self, path: str) -> bool:
+        """Declare the secret-free shell surface that may be served anonymously.
+
+        Only the SPA shell and its own assets are public. The shell carries no
+        credential: the browser obtains the HttpOnly session cookie from
+        ``POST /auth/bootstrap``. Extension-less deep links (SPA routes) and any
+        ``?view=`` report projection are *not* public because the server answers
+        them with report data.
+        """
+        try:
+            parsed = urlsplit(path)
         except ValueError:
             return False
-
-        if not target_file.is_file():
-            # If requesting subpath without extension, fallback to index.html (SPA routing)
-            if "." not in clean_path:
-                target_file = STATIC_DIR / "index.html"
-            else:
+        if parsed.path in {"", "/"}:
+            view = parse_qs(parsed.query, keep_blank_values=True).get("view", [])
+            if any(value for value in view):
                 return False
+            return (STATIC_DIR / "index.html").is_file()
+        target = self._resolve_static_target(path, allow_spa_fallback=False)
+        if target is None:
+            return False
+        if target.name == "index.html":
+            return parsed.query == ""
+        return target.suffix.casefold() in self._PUBLIC_STATIC_SUFFIXES
 
+    def handle_static(self, path: str, req_handler: Any) -> bool:
+        """Serve static files if matched. Returns True if handled."""
+        target_file = self._resolve_static_target(path, allow_spa_fallback=True)
+        if target_file is None:
+            return False
+
+        clean_path = urlsplit(path).path.lstrip("/") or "index.html"
         content_type = "text/html; charset=utf-8"
         if clean_path.endswith(".js"):
             content_type = "text/javascript; charset=utf-8"
@@ -181,11 +219,11 @@ class WebUIHandler:
             req_handler.end_headers()
             req_handler.wfile.write(data)
             return True
-        except Exception:
+        except (BrokenPipeError, ConnectionResetError, OSError):
             return False
 
     def handle_api_get(self, path: str, req_handler: Any) -> bool:
-        """Handle GET API endpoints."""
+        """Handle GET API endpoints (already gated pre-dispatch by the server)."""
         parsed = urlparse(path)
         p = parsed.path
         qs = parse_qs(parsed.query)
@@ -417,7 +455,7 @@ class WebUIHandler:
         return False
 
     def handle_api_delete(self, path: str, req_handler: Any) -> bool:
-        """Handle DELETE API endpoints."""
+        """Handle DELETE API endpoints (already gated pre-dispatch by the server)."""
         parsed = urlparse(path)
         p = parsed.path
         qs = parse_qs(parsed.query)
@@ -427,25 +465,17 @@ class WebUIHandler:
             if not raw_path:
                 self._send_json(req_handler, {"error": "路径不能为空"}, status=400)
                 return True
-            if raw_path == "~":
-                target = Path.home()
-            elif raw_path.startswith("~/"):
-                target = Path.home() / raw_path[2:]
-            else:
-                p_cand = Path(raw_path)
-                target = p_cand if p_cand.is_absolute() else (self.workspace / p_cand)
+            p_cand = Path(raw_path)
+            target = p_cand if p_cand.is_absolute() else (self.workspace / p_cand)
             try:
                 target = target.resolve()
             except Exception:
                 self._send_json(req_handler, {"error": "无法解析目标路径"}, status=400)
                 return True
 
-            home_dir = Path.home().resolve()
             ws_dir = self.workspace.resolve()
-            root_dir = Path("/").resolve()
-
-            if target in (root_dir, home_dir, ws_dir):
-                self._send_json(req_handler, {"error": "系统根目录、主目录或工作区根目录受保护，禁止直接删除"}, status=403)
+            if target == ws_dir or not target.is_relative_to(ws_dir):
+                self._send_json(req_handler, {"error": "禁止删除工作区外或工作区根目录路径"}, status=403)
                 return True
 
             for sys_name in ("/System", "/Library", "/usr", "/bin", "/sbin"):
@@ -531,7 +561,7 @@ class WebUIHandler:
         return False
 
     def handle_api_patch(self, path: str, req_handler: Any, body_bytes: bytes) -> bool:
-        """Handle PATCH API endpoints."""
+        """Handle PATCH API endpoints (already gated pre-dispatch by the server)."""
         parsed = urlparse(path)
         p = parsed.path
 
@@ -610,7 +640,6 @@ class WebUIHandler:
         req_handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
         req_handler.send_header("Cache-Control", "no-cache")
         req_handler.send_header("Connection", "keep-alive")
-        req_handler.send_header("Access-Control-Allow-Origin", "*")
         req_handler.end_headers()
 
         detail = self.dispatcher.get_session_detail(target_dir, sid, since_seq=since_seq)
@@ -666,7 +695,6 @@ class WebUIHandler:
             req_handler.send_response(status)
             req_handler.send_header("Content-Type", "application/json; charset=utf-8")
             req_handler.send_header("Content-Length", str(len(body)))
-            req_handler.send_header("Access-Control-Allow-Origin", "*")
             req_handler.end_headers()
             req_handler.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):

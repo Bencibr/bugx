@@ -194,12 +194,13 @@ from core.ledger.auto_materialization import apply_auto_materialization
 # 5. Cloud sync operations
 from core.ledger.sync_ops import (
     apply_synced_tombstone_tx,
+    commit_cloud_resync,
     import_synced_incident_tx,
     import_synced_pattern_tx,
     import_synced_records,
     metrics,
+    read_cloud_resync_intent,
     record_evidence_receipt,
-    reset_cloud_scope,
     split_sync_values,
     sync_import_content_hash,
     sync_import_receipt,

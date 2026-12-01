@@ -22,7 +22,6 @@ class InteractionContract:
     availability: str = ""
     fallback: str = ""
     ui: str = ""
-    custom_protocol: str = ""
 
     def to_dict(self) -> dict[str, str]:
         res = {
@@ -90,6 +89,11 @@ class HostComponent:
     tools_line: str = ""
     custom_title: str = ""
     custom_preamble: str = ""
+    #: 非空表示该宿主的项目级入口与其它 ``shared_entry`` 相同的宿主**物理共用同一文件**
+    #: （例如 FunIDE 与 GitHub Copilot 都从 ``.github/agents/`` 加载）。同一文件只能有一份
+    #: 内容，所以这类入口一律用共用模板渲染，各宿主的交互约定在模板内按宿主分列；
+    #: 宿主各自的用户级注册与原生通道不受影响。
+    shared_entry: str = ""
     app_markers_fn: Callable[[], tuple[Path, ...]] | None = None
     running_markers_fn: Callable[[], tuple[Path, ...]] | None = None
     custom_detector: Callable[[Path, "HostComponent"], dict[str, Any]] | None = None

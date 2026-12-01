@@ -195,49 +195,146 @@ def redact_sensitive_text(text: str, mask_source: bool = False) -> RedactedTextR
     return RedactedTextResult(out, sorted(set(categories)))
 
 
+# DOC-009 D4：敏感键统一识别。键名先做 camelCase/分隔符归一（api-key /
+# API_KEY / apiKey / x-api-key / secret_token 全部收敛到同一 normalized 形态），
+# 再按「词级命中 / compact 后缀命中 / qualifier+token 组合命中」判定——
+# 变体键名不漏，且 tokenizer/author 一类普通词键不会被整段误脱敏。
+_SENSITIVE_KEY_WORDS = frozenset({
+    "password", "passwd", "pwd", "passphrase", "secret", "secrets", "token",
+    "tokens", "credential", "credentials", "authorization", "authheader",
+    "bearer", "cookie", "cookies", "apikey", "accesskey", "secretkey",
+    "privatekey", "authtoken", "accesstoken", "refreshtoken", "sessionkey",
+    "sessionid", "csrftoken", "xsrftoken",
+})
+_SENSITIVE_KEY_SUFFIXES = frozenset({
+    "password", "passwd", "pwd", "passphrase", "secret", "token", "credential",
+    "authorization", "bearer", "cookie", "apikey", "accesskey", "secretkey",
+    "privatekey", "authtoken", "accesstoken", "refreshtoken", "sessionkey",
+    "sessionid", "csrftoken", "xsrftoken", "authheader",
+})
+_SENSITIVE_KEY_QUALIFIERS = frozenset({
+    "api", "access", "secret", "private", "refresh", "auth", "session",
+    "csrf", "xsrf", "bearer", "pass",
+    # 供应商名前缀 + key/token/secret 组合是凭据最常见落名（实测漏点：
+    # 旧词表只认 api/access/…，导致 openai_key、github_token 原样出网）。
+    "openai", "anthropic", "claude", "gemini", "google", "azure", "aws",
+    "gcp", "github", "gitlab", "huggingface", "minimax", "kimi", "moonshot",
+    "deepseek", "dashscope", "siliconflow", "together", "replicate",
+    "stability", "elevenlabs", "slack", "discord", "telegram", "sendgrid",
+    "mailgun", "twilio", "stripe", "shopify", "atlassian", "notion",
+    "cloudflare", "vercel", "netlify", "supabase", "firebase", "npm", "pypi",
+    "docker", "ssh", "pg", "mysql", "redis", "smtp", "imap",
+})
+_SENSITIVE_KEY_TOKENS = frozenset({
+    "key", "keys", "token", "tokens", "secret", "pwd",
+})
+
+_SENSITIVE_KEY_MARKER = "{{REDACTED_SENSITIVE_KEY}}"
+_CYCLE_TRUNCATION_MARKER = "{{REDACTED_CYCLE_TRUNCATED}}"
+_DEPTH_TRUNCATION_MARKER = "{{REDACTED_DEPTH_TRUNCATED}}"
+#: 递归硬顶：循环引用与超深 JSON 到界即截断（哨兵值绝不出网），
+#: 同时保证栈深度远小于解释器 recursion limit。
+_MAX_REDACT_DEPTH = 64
+#: 单次调用的容器节点访问预算，防共享子树（DAG 型）造成的指数级展开。
+_MAX_REDACT_NODES = 1_000_000
+
+
+def _is_sensitive_key(key: object) -> bool:
+    if not isinstance(key, str):
+        return False
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
+    normalized = re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+    if not normalized:
+        return False
+    parts = set(normalized.split("_"))
+    if parts & _SENSITIVE_KEY_WORDS:
+        return True
+    compact = normalized.replace("_", "")
+    if compact in _SENSITIVE_KEY_WORDS:
+        return True
+    if any(compact.endswith(suffix) for suffix in _SENSITIVE_KEY_SUFFIXES):
+        return True
+    return bool(parts & _SENSITIVE_KEY_QUALIFIERS) and bool(
+        parts & _SENSITIVE_KEY_TOKENS
+    )
+
+
+def _redact_structured_value(
+    value: Any, *, mask_source: bool, categories: set[str], counts: list[int],
+    depth: int = 0, ancestors: frozenset[int] = frozenset(),
+) -> Any:
+    """DOC-009 D4 唯一递归脱敏规则源（redact 两入口共用）。
+
+    敏感键下的值无论类型（字典、列表、数字、布尔、null）整体替换为固定
+    占位符，父键敏感性贯穿容器；容器递归携带祖先链与深度/节点预算，
+    循环引用与超深结构一律就地截断，绝不让原始值逃逸。
+    counts = [脱敏字段数, 已访问容器节点数]。
+    """
+    if isinstance(value, (Mapping, list, tuple)):
+        if id(value) in ancestors:
+            categories.add("cycle_truncated")
+            counts[0] += 1
+            return _CYCLE_TRUNCATION_MARKER
+        if depth >= _MAX_REDACT_DEPTH or counts[1] >= _MAX_REDACT_NODES:
+            categories.add("depth_truncated")
+            counts[0] += 1
+            return _DEPTH_TRUNCATION_MARKER
+        counts[1] += 1
+        path = ancestors | {id(value)}
+        if isinstance(value, Mapping):
+            cleaned: dict[Any, Any] = {}
+            for key, item in value.items():
+                if _is_sensitive_key(key):
+                    categories.add("sensitive_key")
+                    counts[0] += 1
+                    cleaned[key] = _SENSITIVE_KEY_MARKER
+                else:
+                    cleaned[key] = _redact_structured_value(
+                        item, mask_source=mask_source, categories=categories,
+                        counts=counts, depth=depth + 1, ancestors=path,
+                    )
+            return cleaned
+        return [
+            _redact_structured_value(
+                item, mask_source=mask_source, categories=categories,
+                counts=counts, depth=depth + 1, ancestors=path,
+            )
+            for item in value
+        ]
+    if isinstance(value, str):
+        redacted = redact_sensitive_text(value, mask_source=mask_source)
+        if redacted.categories:
+            categories.update(redacted.categories)
+            counts[0] += 1
+        return str(redacted)
+    return value
+
+
 def redact_diagnostics_payload(data: Any, mask_source: bool = False) -> tuple[Any, list[str]]:
-    """递归遍历并深度脱敏任意嵌套字典、列表或字符串结构。"""
+    """递归遍历并深度脱敏任意嵌套字典、列表或字符串结构（DOC-009 D4）。"""
     categories: set[str] = set()
-
-    def _walk(val: Any) -> Any:
-        if isinstance(val, dict):
-            return {k: _walk(v) for k, v in val.items()}
-        if isinstance(val, list):
-            return [_walk(v) for v in val]
-        if isinstance(val, str):
-            res = redact_sensitive_text(val, mask_source=mask_source)
-            if res.categories:
-                categories.update(res.categories)
-            return str(res)
-        return val
-
-    processed = _walk(data)
+    counts = [0, 0]
+    processed = _redact_structured_value(
+        data, mask_source=mask_source, categories=categories, counts=counts,
+    )
     return processed, sorted(categories)
 
 
 def redact_records_for_sync(records: Mapping[str, list]) -> tuple[dict[str, list], list[str], int]:
-    """字段级确定性 redact（DOC-211 §4）：无跨字段计数器，同输入恒同输出，
+    """字段级确定性 redact（DOC-211 §4 / DOC-009 D4）：无跨字段计数器，同输入恒同输出，
     保证 manifest_hash 稳定、operation_id 不漂移。返回 (records, categories, 字段数)。"""
     categories: set[str] = set()
-    total = 0
-
-    def _walk(value: Any) -> Any:
-        nonlocal total
-        if isinstance(value, dict):
-            return {key: _walk(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [_walk(item) for item in value]
-        if isinstance(value, str):
-            new_text, hits = redact_sensitive_text(value)
-            if hits:
-                categories.update(hits)
-                total += 1
-                return new_text
-        return value
-
-    redacted = {kind: [_walk(item) for item in items]
-                for kind, items in records.items()}
-    return redacted, sorted(categories), total
+    counts = [0, 0]
+    redacted = {
+        kind: [
+            _redact_structured_value(
+                item, mask_source=False, categories=categories, counts=counts,
+            )
+            for item in items
+        ]
+        for kind, items in records.items()
+    }
+    return redacted, sorted(categories), counts[0]
 
 
 def iter_record_strings(value: Any) -> "Iterator[str]":

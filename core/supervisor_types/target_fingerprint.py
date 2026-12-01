@@ -257,6 +257,113 @@ def fingerprint_for_units(root: Path, units: Iterable[str]) -> str:
     return f"workspace:{digest.hexdigest()}"
 
 
+_GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+
+
+def git_tree_oid(root: Path) -> str | None:
+    """Return raw HEAD^{tree} object id, or None when unavailable."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD^{tree}"],
+            capture_output=True, text=True, check=False, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    oid = result.stdout.strip()
+    return oid if _GIT_OID_RE.fullmatch(oid) else None
+
+
+def git_diff_paths(root: Path, old_tree: str | None, new_tree: str | None) -> set[str] | None:
+    """Return changed relative POSIX paths between two Git tree OIDs, or None if unproven."""
+    if not old_tree or not new_tree:
+        return None
+    if not _GIT_OID_RE.fullmatch(old_tree) or not _GIT_OID_RE.fullmatch(new_tree):
+        return None
+    if old_tree == new_tree:
+        return set()
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", old_tree, new_tree],
+            capture_output=True, text=False, check=False, timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode != 0:
+        return None
+    paths: set[str] = set()
+    for raw in result.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="surrogateescape").strip().replace("\\", "/").lstrip("./").rstrip("/")
+        if rel:
+            paths.add(rel)
+    return paths
+
+
+def manifest_units_digest(root: Path) -> str:
+    """Return SHA-256 digest of the coverage manifest unit set."""
+    return hashlib.sha256(_manifest_units_blob(default_coverage_manifest(root))).hexdigest()
+
+
+def unit_scope_path(unit_id: str) -> str:
+    """从单元 ID 提取仓库相对路径（``内部:3:src/a.py::f`` → ``src/a.py``）。
+
+    与 ``finding_workflow._units_in_scopes`` 同一口径的字符串解析；解析不出
+    （无 ``::``、无路径形态）返回空串，由调用方 fail-closed。
+    """
+    text = str(unit_id).strip().strip("`")
+    if not text or "::" not in text:
+        return ""
+    head = text.split("::", 1)[0]
+    candidate = head.rsplit(":", 1)[-1].strip().strip("`")
+    candidate = candidate.replace("\\", "/").lstrip("./").rstrip("/")
+    if not candidate:
+        return ""
+    last = candidate.rsplit("/", 1)[-1]
+    if "/" not in candidate and "." not in last:
+        return ""
+    return candidate
+
+
+def disjoint_scoped_units(
+    root: Path,
+    scoped_units: Iterable[str],
+    changed_files: set[str],
+) -> bool:
+    """Return True iff every scoped unit has a concrete path disjoint from changed_files."""
+    units = [str(u).strip() for u in scoped_units if str(u).strip()]
+    if not units:
+        return False
+    if not changed_files:
+        return True
+    unit_paths: dict[str, str] = {}
+    try:
+        from core.coverage import module_coverage
+        rows, errors = module_coverage.parse_manifest(default_coverage_manifest(root))
+    except (ImportError, OSError, ValueError, TypeError):
+        rows = None
+    if rows and not errors:
+        # DOC-20261130-A：清单是权威映射；缺失/不可解析时按单元 ID 的文档化
+        # 格式（阶段:行号:path::symbol）逐单元回退解析——清单无关项目（轻量
+        # 工作区）此前会整体 fail-closed 拒绝，scoped 前滚形同虚设。回退仍对
+        # 不可解析单元返回 False（保持 fail-closed）。
+        for row in rows:
+            uid = module_coverage.coverage_unit_id(row)
+            raw_path = getattr(row, "path", "").strip().strip("`").replace("\\", "/")
+            file_part = raw_path.split("::", 1)[0].lstrip("./").rstrip("/")
+            unit_paths[uid] = file_part
+    for uid in units:
+        up = unit_paths.get(uid) or unit_scope_path(uid)
+        if not up or up == "." or "*" in up or "?" in up:
+            return False
+        for cf in changed_files:
+            if cf == up or cf.startswith(up + "/") or up.startswith(cf + "/"):
+                return False
+    return True
+
+
 def git_target_fingerprint(root: Path) -> str:
     """Return a bounded Git tree identity without making Git a runtime dependency."""
     parts: list[str] = []

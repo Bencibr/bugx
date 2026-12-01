@@ -13,12 +13,17 @@ import json
 import math
 import os
 from pathlib import Path
-import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Mapping, Sequence
 
 import core.secure_atomic as secure_atomic
+from core.supervisor.worker_execution import (
+    OUTPUT_LIMIT_EXIT_CODE,
+    RECOVERY_REQUIRED_EXIT_CODE,
+    run_bounded,
+)
 
 
 PROBE_TIMEOUT_BUDGET: dict[str, float] = {
@@ -413,11 +418,51 @@ def _host_cache_key(core_path: Path, probes: list[ProbeDescriptor]) -> str:
     return digest.hexdigest()
 
 
-import tempfile
+#: D13：全局探针画像缓存的私有容器目录名（系统临时目录内，固定 ``0700``）。
+#: 此前缓存直接落在 ``<tmp>/bugx-probe-profile-<key>.json``——共享可写目录里的
+#: 可预测路径，任何本机用户都能预建同名符号链接或文件劫持画像（缓存投毒）。
+#: 现在容器目录由 ``core.secure_atomic.open_secure_directory`` 建立，文件写入
+#: 由 ``atomic_write_json``（父目录 dirfd 钉住、目标符号链接强拒绝）完成，读取
+#: 一律走 ``read_regular_file``（组件级 no-follow + 大小上限）。
+_GLOBAL_CACHE_DIR_NAME = "bugx-probe-cache"
+_GLOBAL_CACHE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _global_cache_dir() -> Path:
+    """画像缓存的私有容器目录；缺失时按 D13 primitive 建立并强制 ``0700``。"""
+    temp_root = Path(tempfile.gettempdir())
+    cache_dir = temp_root / _GLOBAL_CACHE_DIR_NAME
+    dirfd = secure_atomic.open_secure_directory(cache_dir, root=temp_root, mode=0o700)
+    try:
+        return Path(os.path.abspath(str(cache_dir)))
+    finally:
+        os.close(dirfd)
 
 
 def _global_cache_path(key: str) -> Path:
-    return Path(tempfile.gettempdir()) / f"bugx-probe-profile-{key[:16]}.json"
+    return _global_cache_dir() / f"profile-{key[:16]}.json"
+
+
+def _read_global_cache(key: str) -> dict[str, Any] | None:
+    """无跟随读取全局画像；缺失/被劫持/超限/损坏一律按「无缓存」处理。"""
+    try:
+        raw = secure_atomic.read_regular_file(
+            _global_cache_path(key), limit=_GLOBAL_CACHE_MAX_BYTES,
+        )
+    except OSError:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, ValueError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _write_global_cache(key: str, payload: Mapping[str, Any]) -> None:
+    """在已建立的私有容器目录内原子写入画像，文件固定 ``0600``、目录 ``0700``。"""
+    secure_atomic.atomic_write_json(
+        _global_cache_path(key), payload, mode=0o600, parent_mode=0o700,
+    )
 
 
 def _cached_profile(
@@ -473,10 +518,9 @@ def _cached_profile(
         if host_key:
             candidate_keys.append((host_key, "host"))
         for candidate_key, match_kind in candidate_keys:
-            global_path = _global_cache_path(candidate_key)
-            if global_path.is_file():
-                payload = json.loads(global_path.read_text(encoding="utf-8"))
-                if not isinstance(payload, dict) or not fresh(payload):
+            payload = _read_global_cache(candidate_key)
+            if payload is not None:
+                if not fresh(payload):
                     continue
                 if match_kind == "project":
                     valid = same_project(payload) and payload.get("cache_key") == key
@@ -1080,25 +1124,57 @@ def _run_single_probe(
             # Keep the probe's internal CLI deadline aligned with the outer
             # adaptive budget; otherwise the outer expansion would be fake.
             environment["BUGX_PROBE_TIMEOUT_CODEBASE_MEMORY"] = str(timeout)
-        proc = subprocess.run(
+        proc = run_bounded(
             cmd,
-            cwd=str(root),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
+            cwd=root,
             env=environment,
+            timeout=timeout,
         )
-        stdout = proc.stdout.strip()
-        payload = None
-        if stdout:
-            try:
-                payload = json.loads(stdout)
-            except json.JSONDecodeError:
-                payload = None
+        stdout = (proc.stdout or "").strip()
+        timed_out = bool(getattr(proc, "timed_out", False))
+        output_exceeded = bool(getattr(proc, "output_exceeded", False))
+        cleanup = dict(getattr(proc, "cleanup", {}) or {})
+        recovery_required = bool(cleanup.get("recovery_required"))
+        if timed_out or output_exceeded or recovery_required:
+            details: list[str] = []
+            if timed_out:
+                details.append(f"探针超时 (>{timeout}s)")
+            if output_exceeded:
+                details.append("探针输出超过有界捕获上限")
+            if recovery_required:
+                details.append(
+                    "探针进程清理存在残余，需要恢复："
+                    f"pids={cleanup.get('residual_processes', [])} "
+                    f"groups={cleanup.get('residual_process_groups', [])}"
+                )
+            payload = {
+                "status": "BLOCKED" if recovery_required else "DEGRADED",
+                "transient": timed_out,
+                "checks": [{
+                    "name": descriptor.name,
+                    "ok": False,
+                    "required": recovery_required,
+                    "detail": "；".join(details),
+                }],
+                "warnings": details,
+            }
+            returncode = (
+                124 if timed_out
+                else OUTPUT_LIMIT_EXIT_CODE if output_exceeded
+                else RECOVERY_REQUIRED_EXIT_CODE
+            )
+        else:
+            payload = None
+            if stdout:
+                try:
+                    payload = json.loads(stdout)
+                except json.JSONDecodeError:
+                    payload = None
+            returncode = proc.returncode
         report = _normalize_probe_report(
             descriptor.name,
             payload,
-            returncode=proc.returncode,
+            returncode=returncode,
             forms=forms,
             languages=languages,
             targets=targets,
@@ -1106,25 +1182,28 @@ def _run_single_probe(
         )
         report["duration_seconds"] = round(time.monotonic() - started, 3)
         report["timeout_seconds"] = timeout
-        return descriptor.name, report
-    except subprocess.TimeoutExpired:
-        report = _normalize_probe_report(
-            descriptor.name,
-            {"status": "DEGRADED", "transient": True, "checks": [{"name": descriptor.name, "ok": False, "detail": f"探针超时 (>{timeout}s)"}]},
-            returncode=124,
-            forms=forms,
-            languages=languages,
-            targets=targets,
-            frameworks=frameworks,
-        )
-        report["duration_seconds"] = round(time.monotonic() - started, 3)
-        report["timeout_seconds"] = timeout
+        report["timed_out"] = timed_out
+        report["output_exceeded"] = output_exceeded
+        report["cleanup_status"] = cleanup.get("status", "not_observed")
+        report["recovery_required"] = recovery_required
+        report["cleanup"] = cleanup
         return descriptor.name, report
     except Exception as exc:
+        attached_cleanup = getattr(exc, "cleanup", None)
+        cleanup = dict(attached_cleanup) if isinstance(attached_cleanup, dict) else {}
+        recovery_required = bool(cleanup.get("recovery_required"))
         report = _normalize_probe_report(
             descriptor.name,
-            {"status": "DEGRADED", "checks": [{"name": descriptor.name, "ok": False, "detail": f"执行异常: {exc}"}]},
-            returncode=1,
+            {
+                "status": "BLOCKED" if recovery_required else "DEGRADED",
+                "checks": [{
+                    "name": descriptor.name,
+                    "ok": False,
+                    "required": recovery_required,
+                    "detail": f"执行异常: {exc}",
+                }],
+            },
+            returncode=RECOVERY_REQUIRED_EXIT_CODE if recovery_required else 1,
             forms=forms,
             languages=languages,
             targets=targets,
@@ -1132,6 +1211,11 @@ def _run_single_probe(
         )
         report["duration_seconds"] = round(time.monotonic() - started, 3)
         report["timeout_seconds"] = timeout
+        report["timed_out"] = False
+        report["output_exceeded"] = False
+        report["cleanup_status"] = cleanup.get("status", "not_observed")
+        report["recovery_required"] = recovery_required
+        report["cleanup"] = cleanup
         return descriptor.name, report
 
 
@@ -1580,7 +1664,8 @@ def run_preflight_probes(
 
     if parallel and len(probes_to_run) > 1:
         max_workers = min(8, len(probes_to_run))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=max_workers)
+        try:
             future_map = {
                 executor.submit(
                     _run_single_probe,
@@ -1627,6 +1712,8 @@ def run_preflight_probes(
                     targets=project_targets,
                     frameworks=project_frameworks,
                 )
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
     else:
         for p in probes_to_run:
             name, rep = _run_single_probe(
@@ -1667,29 +1754,24 @@ def run_preflight_probes(
         except Exception:
             pass
         try:
-            secure_atomic.atomic_write_json(_global_cache_path(cache_key), profile)
+            _write_global_cache(cache_key, profile)
         except Exception:
             pass
         try:
             # 合并 host 级探针缓存：保留已探测到的各领域真实工具输出，避免被特定项目的 NOT_APPLICABLE 冲掉
-            global_host_path = _global_cache_path(host_key)
             merged_host_probes = dict(profile.get("probes", {}))
-            if global_host_path.is_file():
-                try:
-                    existing_host_profile = json.loads(global_host_path.read_text(encoding="utf-8"))
-                    if isinstance(existing_host_profile, dict):
-                        for p_name, p_rep in existing_host_profile.get("probes", {}).items():
-                            cur_rep = merged_host_probes.get(p_name)
-                            if (
-                                cur_rep is None
-                                or cur_rep.get("status") == "NOT_APPLICABLE"
-                            ) and isinstance(p_rep, dict) and p_rep.get("status") != "NOT_APPLICABLE":
-                                merged_host_probes[p_name] = p_rep
-                except Exception:
-                    pass
+            existing_host_profile = _read_global_cache(host_key)
+            if existing_host_profile is not None:
+                for p_name, p_rep in existing_host_profile.get("probes", {}).items():
+                    cur_rep = merged_host_probes.get(p_name)
+                    if (
+                        cur_rep is None
+                        or cur_rep.get("status") == "NOT_APPLICABLE"
+                    ) and isinstance(p_rep, dict) and p_rep.get("status") != "NOT_APPLICABLE":
+                        merged_host_probes[p_name] = p_rep
             host_profile_to_save = dict(profile)
             host_profile_to_save["probes"] = merged_host_probes
-            secure_atomic.atomic_write_json(global_host_path, host_profile_to_save)
+            _write_global_cache(host_key, host_profile_to_save)
         except Exception:
             pass
 

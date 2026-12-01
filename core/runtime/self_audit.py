@@ -108,9 +108,13 @@ def _cli_argv(data: bytes) -> list[str] | None:
 
 def _cli_environment(root: Path) -> dict[str, str]:
     env = dict(os.environ)
-    source = root / "src"
     old = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, (str(source), old)))
+    candidates = [
+        str(p) for p in (root / "interfaces" / "cli", root, root / "src") if p.is_dir()
+    ]
+    if old:
+        candidates.append(old)
+    env["PYTHONPATH"] = os.pathsep.join(candidates)
     return env
 
 
@@ -355,8 +359,13 @@ def _deadcode_scan(root: Path) -> dict:
     已知误报来源：argparse choices 字符串分发、getattr 动态引用——
     因此本报告仅提供建议，删除决策必须逐项人工确认。
     """
-    targets = sorted((root / "src").rglob("*.py")) + sorted((root / "core").rglob("*.py"))
-    corpus = targets + sorted((root / "tests").rglob("*.py"))
+    targets = sorted(
+        p
+        for base in (root / "interfaces" / "cli", root / "core", root / "src")
+        if base.is_dir()
+        for p in base.rglob("*.py")
+    )
+    corpus = targets
     references: dict[str, int] = {}
     definitions: dict[str, list[dict]] = {}
     for path in corpus:

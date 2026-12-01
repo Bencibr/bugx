@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import gzip
 import hashlib
 import json
@@ -197,60 +197,21 @@ def current_cached_db(contract_version: str | None = None) -> Path | None:
 
 @contextmanager
 def _single_flight_lock(lock_path: Path) -> Iterator[bool]:
-    """非阻塞文件单飞锁，避免并发 Worker 拉起同步踩踏。"""
-    lock_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-    if os.name == "nt":
-        # Windows 排他创建锁文件，若已存在则判定竞争跳过
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except FileExistsError:
-            try:
-                if time.time() - lock_path.stat().st_mtime > 30:
-                    lock_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            yield False
-            return
-        except OSError:
-            yield False
-            return
-        try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
-            yield True
-        finally:
-            try:
-                os.close(fd)
-            finally:
-                try:
-                    lock_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        return
+    """非阻塞单飞锁：抢不到（含平台无锁原语）yield False，调用方据此跳过本轮同步。
 
-    import fcntl
-    fd = -1
-    try:
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        yield False
-        return
-    try:
+    取锁失败与临界区异常必须分开处理：临界区里的 OSError 若被当成竞争，既会把真实
+    故障伪装成 ``locked_skip``，又会在 ``except`` 里二次 yield 触发 contextlib 的
+    ``generator didn't stop after throw()``。
+    """
+    from core.secure_atomic import file_lock
+
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file_lock(lock_path, shared=False, mode="try"))
+        except OSError:
+            yield False
+            return
         yield True
-    finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        try:
-            os.close(fd)
-        except OSError:
-            pass
 
 
 def _gc_stale_files(cache_root: Path, keep_names: set[str], pending: list[str] | None = None) -> list[str]:

@@ -7,6 +7,7 @@ import uuid
 from typing import Any
 
 from core.supervisor import adaptive_lease_seconds, claim_sync, host_registry, lease_manager
+from core.supervisor import settlement_sync
 from core.supervisor_types.exceptions import ClaimRejected
 from core.supervisor.supervisor_models import (
     COVERAGE_PENDING,
@@ -64,6 +65,26 @@ def scavenge_offline_hosts_in_state(
             state, claim, now, reason="host_offline_reclaimed",
         ):
             reclaimed_workers.append(worker_id)
+            try:
+                from core.supervisor import project_file_leases as _proj_leases
+                from core.supervisor import worktree_manager as _wt_mgr
+
+                _proj_leases.release_project_file_leases(
+                    supervisor.workspace_root,
+                    lease_ids=(claim.lease_id,),
+                    state_path=supervisor.state_path,
+                    now=now,
+                )
+                if getattr(claim, "worktree_path", None):
+                    _wt_mgr.archive_and_remove_worktree(
+                        supervisor.workspace_root,
+                        worktree_path=claim.worktree_path,
+                        worktree_branch=claim.worktree_branch,
+                        artifact_root=claim.artifact_root,
+                        delete_branch=True,
+                    )
+            except Exception:
+                pass
             supervisor._append_event(
                 state,
                 "host_claim_reclaimed",
@@ -93,11 +114,14 @@ def pull_units_for_host(
     entrypoint: str | None = None,
     preferred_domain: str | None = None,
     cluster_by_domain: bool = True,
+    write_access: bool | None = None,
+    isolate_worktree: bool = False,
 ) -> dict[str, Any]:
     """Atomically register/renew host, scavenge dead peers, and pull micro-batch units."""
     state_root = supervisor.state_path.parent
 
     def operation(state: RunState, now: float) -> dict[str, Any]:
+        supervisor._merge_shared_coverage(state)
         # 1. Refresh host registration & validate protocol compatibility under lock
         reg = host_registry.register_or_heartbeat_host(
             state_root,
@@ -112,6 +136,20 @@ def pull_units_for_host(
         # 2. Refresh RunState & reclaim claims from offline/dead hosts
         supervisor._refresh(state, now)
         scavenge_info = scavenge_offline_hosts_in_state(supervisor, state, now)
+
+        # DOC-SETTLE：结算排干期不再派发新单元（对称于 finish 的
+        # WAITING_PEER_HOSTS；在途租约不受影响）。
+        if settlement_sync.barrier_active(state, now):
+            return {
+                "status": "WAITING_SETTLE",
+                "retry_after_ms": 2000,
+                "settlement": settlement_sync.settlement_snapshot(state),
+                "pause_until": (settlement_sync.settlement_snapshot(state) or {}).get("deadline"),
+                "claims": [],
+                "active_host_count": max(1, len(scavenge_info["active_hosts"])),
+                "active_hosts": scavenge_info["active_hosts"],
+                "reclaimed_workers": scavenge_info["reclaimed_workers"],
+            }
 
         if state.status == Status.BUDGET_EXHAUSTED or state.budget_exhausted:
             raise BudgetExhausted(
@@ -133,6 +171,10 @@ def pull_units_for_host(
             else host_entry.get("active_domain")
         )
         eff_module = host_entry.get("active_module") if not preferred_domain else None
+        eff_read_only = (
+            (write_access is False)
+            or (write_access is None and str(getattr(state, "life_kind", "mine") or "mine").strip().lower() == "mine")
+        )
         available = list(
             lease_manager.claimable_units(
                 state,
@@ -140,6 +182,8 @@ def pull_units_for_host(
                 workspace_root=supervisor.workspace_root,
                 preferred_domain=eff_domain,
                 preferred_module=eff_module,
+                read_only=eff_read_only,
+                state_path=supervisor.state_path,
             )
         )
         if not available:
@@ -262,7 +306,9 @@ def pull_units_for_host(
                     requested_units=(unit,),
                     supersede_key=None,
                     worker_key=worker_id,
+                    write_access=write_access,
                     owner_host_id=host_id,
+                    isolate_worktree=isolate_worktree,
                 )
             except ClaimRejected as exc:
                 msg = str(exc)
@@ -348,6 +394,17 @@ def detach_host_from_run(
             state_root, host_id=host_id, reason=reason, now=now, use_lock=False,
         )
         scavenge_info = scavenge_offline_hosts_in_state(supervisor, state, now)
+        try:
+            from core.supervisor import project_file_leases as _proj_leases
+
+            _proj_leases.release_host_project_file_leases(
+                supervisor.workspace_root,
+                owner_host_id=host_id,
+                state_path=supervisor.state_path,
+                now=now,
+            )
+        except Exception:
+            pass
         return {
             "host_id": host_id,
             "detached": detach_info.get("detached", True),

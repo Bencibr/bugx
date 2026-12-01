@@ -45,10 +45,103 @@ def _get_pp_attr(name: str, fallback=None):
     return fallback
 
 
-def complete_lifecycle(report_path: str) -> dict:
+def _infer_outcome_from_stop(stop_reason: str | None) -> str:
+    normalized = str(stop_reason or "").strip().lower()
+    if normalized in {
+        "coverage_incomplete",
+        "lifecycle_wall_time_budget",
+        "worker_failures",
+        "budget_exhausted",
+    }:
+        return "INCOMPLETE"
+    return "COMPLETE"
+
+
+def _seal_lifecycle_before_close(
+    report_path: str | None,
+    *,
+    outcome: str,
+    stop_reason: str,
+    force: bool,
+) -> None:
+    """在关闭 runtime 之前把 supervisor 与 lifecycle state.json 一并封存。"""
+    from core.supervisor import lifecycle_state
+    from core.supervisor_types.exceptions import NoRunError
+
+    root = resolve_project_root().resolve()
+    lifecycle_path = None
+    polling_id = lifecycle_id = None
+    try:
+        scope = bugx_paths.require(root)
+        lifecycle_path = scope.lifecycle_root / "state.json"
+        polling_id = scope.polling_root.name
+        lifecycle_id = scope.lifecycle_root.name
+    except Exception:
+        lifecycle_path = None
+    try:
+        supervisor = get_supervisor()
+    except Exception:
+        supervisor = None
+    if supervisor is not None:
+        try:
+            supervisor.seal_lifecycle(
+                outcome=outcome,
+                stop_reason=stop_reason,
+                report_path=report_path,
+                force=force,
+            )
+            return
+        except NoRunError:
+            pass
+        except Exception as exc:
+            # post 的调用方只捕获 OSError/ValueError；这里统一包装成 ValueError。
+            raise ValueError(f"lifecycle 封存失败: {exc}") from exc
+    if lifecycle_path is None:
+        raise ValueError("lifecycle 封存失败：无法解析当前 lifecycle 状态路径")
+    try:
+        lifecycle_state.seal(
+            lifecycle_path,
+            polling_id=polling_id,
+            lifecycle_id=lifecycle_id,
+            outcome=outcome,
+            stop_reason=stop_reason,
+            report=report_path,
+        )
+    except Exception as exc:
+        raise ValueError(f"lifecycle 封存失败: {exc}") from exc
+
+
+def complete_lifecycle(
+    report_path: str,
+    *,
+    outcome: str | None = None,
+    stop_reason: str | None = None,
+) -> dict:
+    try:
+        snapshot = load_runtime()
+    except (OSError, ValueError):
+        snapshot = {}
+    resolved_stop = (
+        stop_reason
+        if stop_reason is not None
+        else str(snapshot.get("lifecycle_stop_reason") or "life_exhausted")
+    )
+    resolved_outcome = (
+        outcome
+        or snapshot.get("lifecycle_outcome")
+        or _infer_outcome_from_stop(resolved_stop)
+    )
+    _seal_lifecycle_before_close(
+        report_path,
+        outcome=str(resolved_outcome).upper(),
+        stop_reason=resolved_stop,
+        force=False,
+    )
     with runtime_lock():
         state = load_runtime()
         state["lifecycle_terminal"] = True
+        state["lifecycle_outcome"] = str(resolved_outcome).upper()
+        state["lifecycle_stop_reason"] = resolved_stop
         state["lifecycle_last_report"] = report_path
         state["lifecycle_history"] = [
             *state.get("lifecycle_history", []),

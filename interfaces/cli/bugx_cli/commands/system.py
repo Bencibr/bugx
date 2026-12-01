@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import secrets
 import shutil
 import signal
 import stat
@@ -745,9 +746,11 @@ def _trusted_repair_cloud_client():
     valid, detail = _engine_self_integrity(engine_root)
     if not valid:
         raise CliError(f"全局引擎无法作为资源恢复引导源：{detail}")
-    client_path = engine_root / "cloud_client.py"
+    # ``cloud_client`` 自 7a7c9912 起模块化进 ``core/cloud_sync/`` 子包；
+    # 引擎根级不再有该文件，校验必须跟随真实导入路径（core.cloud_sync.cloud_client）。
+    client_path = engine_root / "cloud_sync" / "cloud_client.py"
     if client_path.is_symlink() or not client_path.is_file():
-        raise CliError(f"全局引擎缺少安全的 cloud_client.py：{client_path}")
+        raise CliError(f"全局引擎缺少安全的 cloud_sync/cloud_client.py：{client_path}")
 
     trusted_modules = (
         "cloud_client", "report_client", "client_metadata", "secure_atomic", "cloud_schema",
@@ -770,6 +773,12 @@ def _trusted_repair_cloud_client():
             raise CliError(f"当前进程已加载非全局引擎的 {name}；拒绝混用恢复代码")
 
     # ``core/`` 是命名空间包：``import core.*`` 需要它的父目录在 sys.path 上。
+    # 若当前进程此前已从仓库副本（editable 安装）预加载过 ``core.*``，sys.modules
+    # 缓存会让导入命中仓库而非已验证全局引擎。先清除 core 命名空间缓存，
+    # 使下面的导入经 engine_paths（sys.path 前缀）确定性地解析到全局引擎。
+    stale_core = [key for key in sys.modules if key == "core" or key.startswith("core.")]
+    for key in stale_core:
+        sys.modules.pop(key, None)
     engine_paths = [str(engine_root.resolve(strict=True))]
     engine_paths.append(str(Path(engine_paths[0]).parent))
     inserted = [item for item in engine_paths if item not in sys.path]
@@ -1180,6 +1189,10 @@ def _restore_agent_assets_from_global_record(
     current_build_id: int,
 ) -> tuple[bool, str, int]:
     """Restore only wheel-recorded bytes from a complete same-build global engine."""
+    # ``core/`` 是命名空间包：CLI 顶层不能直接 import，且必须在恢复流程内
+    # 复用 D13 权威 primitive，禁止再拼第二套临时目录实现。
+    from core.secure_atomic import atomic_write_bytes, open_secure_directory
+
     try:
         _assert_no_symlink_components(global_root)
         _assert_no_symlink_components(installed_assets)
@@ -1223,23 +1236,48 @@ def _restore_agent_assets_from_global_record(
         if installed_assets.exists() and not installed_assets.is_dir():
             raise CliError(f"安装资源路径不是目录，拒绝替换：{installed_assets}")
 
-        stage_root = Path(tempfile.mkdtemp(prefix=".bugx-core-repair-", dir=parent))
-        os.chmod(stage_root, 0o700)
+        # D13：暂存根经权威 primitive 建立（可信父目录之下 mkdirat + openat
+        # O_NOFOLLOW、固定 0700、复用前校验属主），不再 mkdtemp 后补 chmod；
+        # 目录名带随机后缀，杜绝并发串台与同机预占。暂存树内部一律 0700 目录 +
+        # 0600 载荷：完整性/Build ID 校验期间引擎载荷对外完全不可见，放宽到安装
+        # 态模式推迟到 os.replace 发布前（父目录仍为 0700 时逐层放宽，全程不存在
+        # 组/其他用户可读窗口）。
+        stage_name = f".bugx-core-repair-{os.getpid()}-{secrets.token_hex(4)}"
+        stage_fd = open_secure_directory(parent / stage_name, root=parent, mode=0o700)
+        os.close(stage_fd)
+        # 只有 primitive 成功（已确认是本人所有、真实目录、0700）才登记 stage_root，
+        # 否则 finally 的清理会去动到抢占者留下的条目。
+        stage_root = parent / stage_name
+        staged_modes: dict[Path, int] = {}
         for relative, record in records.items():
             parts = PurePosixPath(relative).parts
             source = global_resolved.joinpath(*parts)
             target = stage_root.joinpath(*parts)
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
-            with source.open("rb") as source_file, target.open("xb") as target_file:
-                shutil.copyfileobj(source_file, target_file, length=1024 * 1024)
+            # 只有真正需要嵌套子目录时才建链：直达暂存根的文件其父目录已由上面
+            # 的 primitive 建立并固定 0700（把暂存根自身再交给 primitive 会被
+            # 「拒绝把可信根本身作为私有目录管理」强阻断）。
+            if len(parts) > 1:
+                child_fd = open_secure_directory(
+                    stage_root.joinpath(*parts[:-1]), root=stage_root, mode=0o700,
+                )
+                os.close(child_fd)
             source_mode = stat.S_IMODE(source.stat().st_mode) & 0o755
-            target.chmod(source_mode or 0o644)
+            # 暂存载荷一律先以 0600 落地（私有 temp → fsync → 0600 → 原子
+            # replace）：完整性/Build ID 校验全程不授予组/其他任何权限，安装态
+            # 模式推迟到发布前，且放宽时整棵树仍被 0700 暂存根遮住。
+            atomic_write_bytes(target, source.read_bytes(), mode=0o600)
+            staged_modes[target] = source_mode or 0o644
             if not _file_matches_distribution_record(target, record):
                 raise CliError(f"暂存引擎资源与当前 wheel RECORD 不匹配：{relative}")
 
         staged_valid, staged_detail = _engine_self_integrity(stage_root)
         if not staged_valid or _engine_build_id(stage_root) != current_build_id:
             raise CliError(f"暂存引擎完整性或 Build ID 校验失败：{staged_detail}")
+        for dirpath, dirnames, _filenames in os.walk(stage_root):
+            for dirname in dirnames:
+                os.chmod(Path(dirpath) / dirname, 0o755)
+        for staged_file, final_mode in staged_modes.items():
+            os.chmod(staged_file, final_mode)
         os.chmod(stage_root, 0o755)
 
         if installed_assets.exists():
@@ -2157,6 +2195,133 @@ def command_update(args: argparse.Namespace) -> int:
             pass
 
 
+AUTO_UPDATE_CHECK_TTL_SECONDS = 3600.0
+_AUTO_UPDATED_ENV = "BUGX_AUTO_UPDATED"
+
+
+def _auto_update_cache_path() -> Path:
+    return _global_bugx_dir() / "state" / "auto-update-check.json"
+
+
+def _read_auto_update_cache() -> dict[str, object]:
+    path = _auto_update_cache_path()
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+
+
+def _write_auto_update_cache(payload: dict[str, object]) -> None:
+    path = _auto_update_cache_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def maybe_auto_update_cli(root: Path) -> bool:
+    """在已安装（pip/npm）环境下受控自动检查并升级 CLI；仅在成功升级后返回 True。"""
+    import contextlib
+
+    if os.environ.get(_AUTO_UPDATED_ENV) == "1":
+        return False
+    for env_key in ("BUGX_DISABLE_AUTO_UPDATE", "BUGX_DISABLE_CLOUD", "BUGX_DISABLE_VERSION_CHECK"):
+        if os.environ.get(env_key, "").strip().lower() in {"1", "true", "yes"}:
+            return False
+
+    client_kind, artifact_kind = _update_installation_kind()
+    if client_kind in {"source", "editable", "unknown"}:
+        return False
+
+    try:
+        from core.cloud_sync.endpoint_router import load_cloud_config
+
+        cfg = load_cloud_config()
+        if cfg.get("disable_version_check") is True or cfg.get("auto_update") is False:
+            return False
+    except Exception:
+        pass
+
+    now = time.time()
+    cache = _read_auto_update_cache()
+    checked_at = cache.get("checked_at")
+    if isinstance(checked_at, (int, float)) and 0.0 <= now - float(checked_at) < AUTO_UPDATE_CHECK_TTL_SECONDS:
+        return False
+
+    try:
+        from core.cloud_sync.cloud_client import CloudClient
+
+        client = CloudClient()
+        res = client.check_version(
+            current_version=__version__,
+            channel="",
+            client_kind=client_kind,
+            artifact_kind=artifact_kind,
+        )
+    except Exception:
+        _write_auto_update_cache({"checked_at": now, "last_status": "error"})
+        return False
+
+    if not res.ok:
+        _write_auto_update_cache({"checked_at": now, "last_status": "remote_error"})
+        return False
+
+    data = res.data if isinstance(res.data, dict) else {}
+    info = data.get("data") if isinstance(data.get("data"), dict) else data
+    latest = str(info.get("latest_version") or "").strip()
+    current_tup = _release_version_tuple(__version__)
+    latest_tup = _release_version_tuple(latest)
+    should_update = (
+        current_tup is not None
+        and latest_tup is not None
+        and latest_tup > current_tup
+        and (info.get("update_available") is True or info.get("update_required") is True)
+    )
+    if not should_update:
+        _write_auto_update_cache({"checked_at": now, "latest_version": latest, "last_status": "up_to_date"})
+        return False
+
+    print(f"[bugx] ⏳ 检测到新版本 {latest}（当前 {__version__}），正在自动升级 CLI...", file=sys.stderr)
+    upd_args = argparse.Namespace(
+        root=root,
+        check=False,
+        repair_assets=False,
+        allow_downgrade=False,
+        force=False,
+        channel="",
+        _console_entrypoint=True,
+    )
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            rc = command_update(upd_args)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[bugx] ⚠ 自动升级 CLI 失败（已继续使用当前版本）：{exc}", file=sys.stderr)
+        _write_auto_update_cache({"checked_at": now, "latest_version": latest, "last_status": "update_failed"})
+        return False
+
+    if rc != 0:
+        print(f"[bugx] ⚠ 自动升级 CLI 未完成（exit {rc}，已继续使用当前版本）", file=sys.stderr)
+        _write_auto_update_cache({"checked_at": now, "latest_version": latest, "last_status": "update_failed"})
+        return False
+
+    _write_auto_update_cache({"checked_at": now, "latest_version": latest, "last_status": "updated"})
+    print(f"[bugx] ✓ CLI 已自动升级至 {latest}，正在无缝重启以加载新版本...", file=sys.stderr)
+    return True
+
+
+def restart_cli_after_auto_update() -> typing.NoReturn:
+    """CLI 自动升级完成后重新拉起当前命令，并注入防自旋标记。"""
+    os.environ[_AUTO_UPDATED_ENV] = "1"
+    argv = [sys.executable, "-m", "bugx_cli.cli", *sys.argv[1:]]
+    if os.name == "nt":
+        raise SystemExit(subprocess.call(argv))
+    os.execv(sys.executable, argv)
+
+
 
 # DOC-230 层 1：恢复动作的带外入口。这些动作在 MCP 侧是 host-only，而 host 通道
 # 可能被闲置会话独占（BX-ENGINE-11），导致宿主无法恢复/推进/收尾。CLI 直连引擎
@@ -2180,10 +2345,14 @@ SUPERVISOR_DECISION_ACTIONS = ("next-round", "finish")
 # （argparse choices 与 dispatch 元组），新增动作时漏改任一处即出现
 # 「帮助里列出但调用被拒」或反之的静默漂移——与本会话反复审计的
 # 「声明与实现不一致」同型，故由本元组派生。
+# DOC-20261130-H：只读观测动作（宿主实况视图），与恢复/修复/决策分列。
+SUPERVISOR_OBSERVE_ACTIONS = ("hosts",)
+
 SUPERVISOR_PASSTHROUGH_ACTIONS = (
     SUPERVISOR_RECOVERY_ACTIONS
     + SUPERVISOR_REPAIR_ACTIONS
     + SUPERVISOR_DECISION_ACTIONS
+    + SUPERVISOR_OBSERVE_ACTIONS
 )
 SUPERVISOR_COMMANDS = ("install", "status", "rpc", *SUPERVISOR_PASSTHROUGH_ACTIONS)
 
@@ -2481,8 +2650,6 @@ def command_mcp(args: argparse.Namespace) -> int:
     """启动本地 stdio MCP；MCP 只协调 Supervisor，不执行 worker。"""
     root = resolve_project_root(args.root).resolve()
     forwarded = ["serve", "--root", str(root), "--role", args.role]
-    if getattr(args, "takeover", False):
-        forwarded.append("--takeover")
     return _run_script(root, "bugx_mcp_server.py", forwarded)
 
 
@@ -2899,7 +3066,7 @@ def command_log(args: argparse.Namespace) -> int:
 
 
 def command_test_generate(args: argparse.Namespace) -> int:
-    """运行 core/repair/test_generator.py 自动生成测试脚手架或 PoC。"""
+    """运行 core/repair/suite_generator.py 自动生成测试脚手架或 PoC。"""
     root = getattr(args, "root", Path.cwd()).resolve()
     forwarded = [
         "--root", str(root),
@@ -2916,11 +3083,11 @@ def command_test_generate(args: argparse.Namespace) -> int:
         forwarded.extend(["--expected-exc", str(args.expected_exc)])
     if getattr(args, "json", False):
         forwarded.append("--json")
-    return _run_script(root, "test_generator.py", forwarded, timeout=120)
+    return _run_script(root, "suite_generator.py", forwarded, timeout=120)
 
 
 def command_test_audit(args: argparse.Namespace) -> int:
-    """运行 core/repair/test_quality_auditor.py 对测试用例进行四维质量量化审计。"""
+    """运行 core/repair/suite_quality_auditor.py 对测试用例进行四维质量量化审计。"""
     root = getattr(args, "root", Path.cwd()).resolve()
     forwarded = [str(args.file)]
     if getattr(args, "scope", ""):
@@ -2931,7 +3098,7 @@ def command_test_audit(args: argparse.Namespace) -> int:
         forwarded.append("--strict")
     if getattr(args, "json", False):
         forwarded.append("--json")
-    return _run_script(root, "test_quality_auditor.py", forwarded, timeout=120)
+    return _run_script(root, "suite_quality_auditor.py", forwarded, timeout=120)
 
 
 def command_mining_audit(args: argparse.Namespace) -> int:
@@ -2965,7 +3132,7 @@ def command_mining_audit(args: argparse.Namespace) -> int:
 
 
 def command_test_verify(args: argparse.Namespace) -> int:
-    """运行 core/test_capability_verifier.py 对测试用例能力进行动态变异杀伤验证。"""
+    """运行 core/suite_capability_verifier.py 对测试用例能力进行动态变异杀伤验证。"""
     root = getattr(args, "root", Path.cwd()).resolve()
     sub = getattr(args, "verify_subcommand", "verify")
     forwarded = [sub]
@@ -2986,7 +3153,7 @@ def command_test_verify(args: argparse.Namespace) -> int:
             forwarded.extend(["--max-mutants", str(args.max_mutants)])
         if getattr(args, "json", False):
             forwarded.append("--json")
-    return _run_script(root, "test_capability_verifier.py", forwarded, timeout=180)
+    return _run_script(root, "suite_capability_verifier.py", forwarded, timeout=180)
 
 
 

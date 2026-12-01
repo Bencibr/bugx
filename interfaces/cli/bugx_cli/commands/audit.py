@@ -606,8 +606,9 @@ def _command_audit_penetration(args: argparse.Namespace) -> int:
     print("=" * 80)
 
     if open_browser:
-        print("[bugx audit] 正在启动报告实时 Web 预览工作台: http://127.0.0.1:8080/ ...")
         server, thread = start_report_server(bundle, host="127.0.0.1", port=8080, run_once=False)
+        # 只输出带片段的认证入口；无 token 的裸 URL 已被服务端拒绝（有意破坏性变化）。
+        print(f"[bugx audit] 正在启动报告实时 Web 预览工作台: {server.browser_url('/')} ...")
         try:
             thread.join()
         except KeyboardInterrupt:

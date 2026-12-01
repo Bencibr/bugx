@@ -340,6 +340,9 @@ def _default_runtime() -> dict:
         "polling_round_auto_started": False,
         "polling_last_round": None,
         "polling_stop_reason": None,
+        "polling_no_progress_rounds": 0,
+        "polling_covered_units_seen": [],
+        "polling_last_settled_lifecycle_id": None,
         # Round 状态：verify_life.round/rounds_completed 表示 Round 内 Life。
         "lifecycle_no": 0,
         "lifecycle_id": None,
@@ -896,7 +899,8 @@ def runtime_lock(timeout_seconds: float = 3.0):
     锁文件本身跨进程常驻（flock 语义下 unlink 会导致锁竞争窗口），不再
     写 pid/token，也不再做 age 抢占——陈旧锁由内核在进程退出时回收。
 
-    LOG-03：打开锁文件时加 ``O_NOFOLLOW`` 并预检符号链接。若 ``runtime.lock``
+    LOG-03 / D18：符号链接预检、``O_NOFOLLOW`` 打开、父目录 0700 建目录与
+    有界等待统一由 :func:`core.secure_atomic.file_lock` 承担；若 ``runtime.lock``
     被替换成符号链接，``flock`` 会作用到链接指向的任意文件，互斥被绕过。
 
     同进程重入：flock 对同一文件的**不同 fd** 仍互斥，因此 ``runtime_lock``
@@ -914,78 +918,26 @@ def runtime_lock(timeout_seconds: float = 3.0):
             _set_runtime_lock_depth(depth)
         return
     lock_parent = RUNTIME_LOCK_FILE.parent
+    # 只保留 LayoutError 布局契约；建目录与逐层符号链接拒绝由 file_lock 负责
     bugx_paths.assert_no_symlink_components(lock_parent)
-    bugx_paths.ensure_dir(lock_parent, mode=0o700)
-    bugx_paths.assert_no_symlink_components(lock_parent)
-    if RUNTIME_LOCK_FILE.is_symlink():
-        raise ValueError(f"运行状态锁不能是符号链接: {RUNTIME_LOCK_FILE}")
-    deadline = time.monotonic() + timeout_seconds
-    fd = os.open(
-        RUNTIME_LOCK_FILE,
-        os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
+    from core.secure_atomic import AtomicWriteError, LockBackendMissing, file_lock
+
     try:
-        try:
-            import fcntl
-        except ImportError:  # pragma: no cover - Windows fallback
-            fcntl = None  # type: ignore[assignment]
-        try:
-            import msvcrt
-        except ImportError:  # pragma: no cover - POSIX fallback
-            msvcrt = None  # type: ignore[assignment]
-        if fcntl is not None:
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "运行状态正被另一进程更新，请稍后重试"
-                            f"（{RUNTIME_LOCK_FILE.name} flock 等待超过 {timeout_seconds:.0f}s）"
-                        )
-                    time.sleep(0.05)
-        elif msvcrt is not None:
-            # ``msvcrt.locking`` locks a byte range and requires the file to
-            # contain that byte.  Keep the lock file resident and use the
-            # non-blocking primitive so Windows follows the same bounded wait
-            # contract as the POSIX flock path.
-            if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\0")
-            os.lseek(fd, 0, os.SEEK_SET)
-            lock_mode = getattr(msvcrt, "LK_NBLCK", msvcrt.LK_LOCK)
-            while True:
-                try:
-                    msvcrt.locking(fd, lock_mode, 1)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "运行状态正被另一进程更新，请稍后重试"
-                            f"（{RUNTIME_LOCK_FILE.name} msvcrt 等待超过 {timeout_seconds:.0f}s）"
-                        )
-                    time.sleep(0.05)
-        else:
-            raise OSError("当前平台缺少 fcntl 和 msvcrt，无法安全锁定运行状态")
-        _set_runtime_lock_depth(depth + 1)
-        try:
-            yield
-        finally:
-            _set_runtime_lock_depth(depth)
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            elif msvcrt is not None:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-    finally:
-        os.close(fd)
+        with file_lock(RUNTIME_LOCK_FILE, shared=False, mode="wait", timeout=timeout_seconds):
+            _set_runtime_lock_depth(depth + 1)
+            try:
+                yield
+            finally:
+                _set_runtime_lock_depth(depth)
+    except LockBackendMissing as exc:
+        raise OSError("当前平台缺少 fcntl 和 msvcrt，无法安全锁定运行状态") from exc
+    except AtomicWriteError as exc:
+        raise ValueError(f"运行状态锁不能是符号链接: {RUNTIME_LOCK_FILE}") from exc
+    except TimeoutError as exc:
+        raise TimeoutError(
+            "运行状态正被另一进程更新，请稍后重试"
+            f"（{RUNTIME_LOCK_FILE.name} flock 等待超过 {timeout_seconds:.0f}s）"
+        ) from exc
 
 def save_runtime(state: dict) -> None:
     """原子写入计时状态，避免中断产生半个 JSON，并保持 .bak 容灾副本。"""
@@ -1212,6 +1164,15 @@ def start_runtime(now: float | None = None,
                 [] if new_session else list(state.get("realized_fix_incidents", []))
             ),
             "lesson_context": None if new_session else state.get("lesson_context"),
+            "polling_no_progress_rounds": (
+                0 if new_session else int(state.get("polling_no_progress_rounds", 0) or 0)
+            ),
+            "polling_covered_units_seen": (
+                [] if new_session else list(state.get("polling_covered_units_seen", []))
+            ),
+            "polling_last_settled_lifecycle_id": (
+                None if new_session else state.get("polling_last_settled_lifecycle_id")
+            ),
         }
         # DOC-RECOVERY-BINDING：恢复会话（非 new_session）时，若同 lifecycle 的
         # Supervisor 账本仍在（挖掘证据在链上），必须**收养**其 run_id——否则
@@ -1313,8 +1274,8 @@ def start_runtime(now: float | None = None,
     set_runtime_started_this_process(True)
     return state, True
 
-def runtime_summary(now: float | None = None) -> dict:
-    state = load_runtime()
+def runtime_summary(now: float | None = None, *, reconcile: bool = True) -> dict:
+    state = load_runtime(reconcile=reconcile)
     current = time.time() if now is None else now
     live = float(state["session_elapsed_seconds"])
     if state["state"] == "running":

@@ -1,7 +1,7 @@
 """core/planning - 能力规划、领域路由、代码切片、规格采集与仲裁流水线领域子系统。
 
 本子系统整合了 BugX 针对目标系统的全生命周期能力规划与上下文编排：
-1. 能力规划与验证: capability_plan, capability_planner, test_capability_verifier
+1. 能力规划与验证: capability_plan, capability_planner, suite_capability_verifier
 2. 领域路由与原型: domain_router, domain_archetype
 3. 源码探测与切片: source_inspector, prompt_harness, dynamic_flow_analyzer, impact_pruner
 4. 意图采集与裁决: spec_harvester, intent_adjudicator, judge_pipeline, logic_analysis
@@ -25,7 +25,7 @@ from core.planning import (
     source_inspector,
     spec_harvester,
     target_sandbox_manager,
-    test_capability_verifier,
+    suite_capability_verifier,
     unit_kind,
 )
 
@@ -109,7 +109,7 @@ from core.planning.target_sandbox_manager import (
     SnapshotRollbackError,
     TargetSandboxManager,
 )
-from core.planning.test_capability_verifier import (
+from core.planning.suite_capability_verifier import (
     CapabilitySummary,
     Mutant,
     MutantExecutionResult,
@@ -146,7 +146,7 @@ __all__ = [
     "source_inspector",
     "spec_harvester",
     "target_sandbox_manager",
-    "test_capability_verifier",
+    "suite_capability_verifier",
     "unit_kind",
     # capability_plan & capability_planner
     "build_plan",
@@ -220,7 +220,7 @@ __all__ = [
     "SnapshotInfo",
     "SnapshotRollbackError",
     "TargetSandboxManager",
-    # test_capability_verifier
+    # suite_capability_verifier
     "CapabilitySummary",
     "Mutant",
     "MutantExecutionResult",

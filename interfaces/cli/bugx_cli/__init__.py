@@ -2,5 +2,5 @@
 
 import os
 
-__version__ = os.environ.get("BUGX_VERSION", "0.1.7")
-__build_id__: int = 3
+__version__ = os.environ.get("BUGX_VERSION", "0.1.8")
+__build_id__: int = 2

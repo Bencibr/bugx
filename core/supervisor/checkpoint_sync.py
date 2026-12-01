@@ -110,6 +110,11 @@ def apply_checkpoint_operation(
         return state
     supervisor._check_revision(state, expected_revision)
     if existing_claim is None:
+        if salvage:
+            raise ClaimRejected(
+                f"salvage 失败：当前 supervisor 状态 (run_id={state.run_id}, round_no={state.round_no}) "
+                f"中不存在 worker claim: {worker_key}（可能已被其他宿主重新 start 或切换了 state_path）"
+            )
         raise ClaimRejected(f"worker 未 claim: {worker_key}")
     # DOC-203 D2 + 缺陷 B4：salvage 通道接受 `expired` 或 `released` 的 claim，
     # **仅当未被 `superseded_by` 接管**（released 由 drain/孤儿巡检经
@@ -234,7 +239,7 @@ def apply_checkpoint_operation(
     # is the recovery boundary for a claim already in hand: budget exhaustion or
     # a worker-reported target drift must not strand its valid artifacts.
     if not budget_exhausted and not target_drifted_units:
-        supervisor._assert_target_fingerprint(state, now)
+        supervisor._assert_target_fingerprint(state, now, scoped_units=claim.unit_ids)
     if len(incoming_coverage) > len(claim.unit_ids):
         raise InvalidCheckpoint(
             f"coverage 单元过多（>{len(claim.unit_ids)}）；当前 Worker 仅认领了 {len(claim.unit_ids)} 个单元"
@@ -315,26 +320,8 @@ def apply_checkpoint_operation(
         worker_id=claim.worker_id,
         lease_id=claim.lease_id,
         execution_id=claim.execution_id,
-        trusted_execution=(
-            # DOC-203 D2（审计员 #3 修订）：expired claim 的 execution_state
-            # 不再是 "running"，现行判定必然为 False 并拒掉全部带 receipt 的
-            # passed evidence——salvage 在其目标场景会 100% 失败。代交通道
-            # 显式以受信执行对待，正当性：工件哈希已由 validate_worker_artifacts
-            # 在盘上重算 + receipt 仍绑定 claim 自己的 execution 记录 +
-            # salvaged_at 一次性落库 + origin_receipt.salvaged_by_host 全程
-            # 留痕。这是有记录的例外，不是默认放宽；非 salvage 路径不变。
-            salvage
-            or is_grace_expired
-            or claim.execution_state == "running"
-            # F-RSI-20261110-013：judge 追加 verdict 通道（多单元 claim 的
-            # 后续单元落账）与 salvage 同强度——工件哈希盘上重算 + receipt
-            # 绑定 claim 自己的 execution 记录 + life_delta 强制 0 +
-            # coverage 键 ⊆ claim.unit_ids，state=="submitted" 即首个
-            # verdict 已合法落账、执行记录真实存在。
-            or (append_verdict and existing_claim.state == "submitted")
-            or not supervisor._parallel_required(state)
-            or budget_exhausted
-        ),
+        observed_execution_receipts=claim.observed_execution_receipts,
+        target_fingerprint=expected_target,
     )
     triage_upgrades = {
         unit for unit, note in incoming_notes.items()
@@ -493,6 +480,23 @@ def apply_checkpoint_operation(
         # the result is retained, but cannot be presented as current-target coverage.
         state.coverage[unit] = COVERAGE_UNVERIFIED
     state.coverage = dict(sorted(state.coverage.items()))
+    try:
+        from .shared_coverage import record_shared_coverage
+
+        shared_updates = {
+            u: s for u, s in applied_coverage.items()
+            if u not in target_drifted_units and s in {"covered", "not_applicable"}
+        }
+        if shared_updates:
+            record_shared_coverage(
+                supervisor.workspace_root,
+                shared_updates,
+                target_fingerprint=state.target_fingerprint or supervisor.target_fingerprint,
+                state_path=supervisor.state_path,
+                lifecycle_id=getattr(state, "round_id", None) or state.run_id,
+            )
+    except Exception:
+        pass
     claim.state = "submitted"
     claim.submitted_at = now
     # DOC-203 D2 缺陷修补（build.43）：从未 worker_start 的过期 claim
@@ -648,6 +652,20 @@ def apply_checkpoint_operation(
             Status.BUDGET_EXHAUSTED
             if budget_exhausted else Status.CHECKPOINT
         )
+    # DOC-010 S1: 无待合并写 worktree 的普通 claim 提交后立即释放项目级文件租约；
+    # 携带写 worktree 的 claim 由 merge_queue 合入清理时统一释放。
+    if not getattr(claim, "worktree_path", None):
+        try:
+            from core.supervisor import project_file_leases as _proj_leases
+
+            _proj_leases.release_project_file_leases(
+                supervisor.workspace_root,
+                lease_ids=(claim.lease_id,),
+                state_path=supervisor.state_path,
+                now=now,
+            )
+        except Exception:
+            pass
     return state
 
 __all__ = ["apply_checkpoint_operation"]

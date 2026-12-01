@@ -1237,7 +1237,9 @@ def _command_agent_impl(
             _migrate_legacy_opencode_agent_entry(root)
             entry_content = None
         else:
-            entry_content = adapter.render(project_descriptor, locale=deployment_locale)
+            # 项目级入口：被多个宿主物理共用的路径（FunIDE / GitHub Copilot 同写
+            # .github/agents/）必须用共用模板渲染，保证同一文件对每个宿主逐字节相同。
+            entry_content = adapter.render_project_entry(project_descriptor, locale=deployment_locale)
         if entry_content is None:
             copied_count, skipped_count, backup = _link_opencode_agent_entry(root)
             worker_copied, worker_skipped, _ = _link_opencode_worker_entry(root)
@@ -1317,6 +1319,7 @@ def _command_agent_impl(
                         )
         zcode_plugin: dict[str, object] | None = None
         zcode_registration_warning: str | None = None
+        zcode_global_result: dict[str, object] | None = None
         if adapter.supports(CAP_DISTRIBUTION_PLUGIN):
             # ZCode 双产物：项目级 agent 入口之外，同时生成可分发的本地
             # 插件包（.zcode-plugin 清单 + agents 目录），供用户级跨项目启用。
@@ -1334,7 +1337,7 @@ def _command_agent_impl(
                 )
 
                 _write_zcode_global_plugin(root, source, locale=deployment_locale)
-                _upsert_zcode_plugin_dirs(register=None, remove=False)
+                zcode_global_result = _upsert_zcode_plugin_dirs(register=None, remove=False)
             except Exception as exc:
                 zcode_registration_warning = f"{type(exc).__name__}: {exc}"
         record = {
@@ -1345,6 +1348,10 @@ def _command_agent_impl(
             "locale": deployment_locale,
             "bugx_build_id": _installed_engine_build_id(),
         }
+        if zcode_global_result is not None:
+            record["zcode_global_plugin"] = zcode_global_result
+        if zcode_registration_warning is not None:
+            record["zcode_registration_warning"] = zcode_registration_warning
         if adapter.supports(CAP_EXTENSION_PAYLOAD):
             pi_extension_copied, pi_extension_skipped, extension_backups = _copy_pi_extension(
                 root, args.force,
@@ -3867,6 +3874,40 @@ def _preflight_opencode_mcp_config(root: Path) -> None:
     _reject_incompatible_opencode_mcp(_incompatible_opencode_mcp_names(servers), target)
 
 
+_OPENCODE_MANAGED_MCP = ("bugx-supervisor", "bugx-supervisor-worker", "bugx-cloud")
+
+
+def _absolutize_opencode_servers(servers: dict[str, Any], root: Path) -> bool:
+    """把 opencode 管理通道 argv 的 ``--root``/``--db`` 绝对化。
+
+    宿主进程 spawn stdio MCP 时 cwd 不保证是项目根，``--root .`` 会解析到宿主
+    cwd（与 pi/dsh 同一陷阱）。opencode 走 ``custom_writer``，通用
+    ``requires_absolutize`` 骨架不接管，必须在**本写入路径**落地；否则
+    opencode.json 会长期保留相对根。返回是否发生改写。
+    """
+    root_resolved = root.resolve()
+    root_str = str(root_resolved)
+    changed = False
+    for name in _OPENCODE_MANAGED_MCP:
+        entry = servers.get(name)
+        if not isinstance(entry, dict):
+            continue
+        command = entry.get("command")
+        if not isinstance(command, list):
+            continue
+        for index, token in enumerate(command):
+            if token == "--root" and index + 1 < len(command):
+                if str(command[index + 1]) != root_str:
+                    command[index + 1] = root_str
+                    changed = True
+            elif token == "--db" and index + 1 < len(command):
+                value = str(command[index + 1])
+                if value.startswith(".bugx/"):
+                    command[index + 1] = str(root_resolved / value)
+                    changed = True
+    return changed
+
+
 def _ensure_opencode_config(
     root: Path,
     *,
@@ -3901,6 +3942,7 @@ def _ensure_opencode_config(
         bundled_servers = _opencode_v2_servers(bundled, source)
     except CliError as exc:
         raise CliError(f"OpenCode v2 配置模板无效: {exc}") from exc
+    _absolutize_opencode_servers(bundled_servers, root)
     bundled_plugins = bundled.get("plugins")
     if not isinstance(bundled_plugins, list) or _OPENCODE_REQUIRED_PLUGIN not in bundled_plugins:
         raise CliError(f"OpenCode v2 配置模板缺少 plugins 中的 {_OPENCODE_REQUIRED_PLUGIN}: {source}")
@@ -3940,6 +3982,10 @@ def _ensure_opencode_config(
             _incompatible_opencode_mcp_names(servers), target,
         )
         configuration_changed = False
+        # 相对 --root/--db 属过期形态：即使通道齐全也必须重写为绝对根，
+        # 不能以「已配置」提前返回。
+        if _absolutize_opencode_servers(servers, root):
+            configuration_changed = True
         plugins = payload.get("plugins")
         if plugins is None:
             plugins = []
@@ -4344,48 +4390,45 @@ def _check_host_mcp_config(root: Path, host_name: str, *, repair: bool = False) 
         candidates = tuple(
             (root / relative, "flat") for relative in reversed(QODER_PROJECT_MCP_PATHS)
         )
-        from .plugin_qoder import _clean_legacy_qoder_plugin_and_skills, _qoder_user_agents_dir
+        from .plugin_qoder import (
+            _qoder_user_agents_dir, _qoder_user_mcp_path, _qoder_user_plugins_dir,
+            _qoder_user_settings_path, _qoder_user_skills_dir,
+        )
 
+        # legacy 清理已随原生插件安装机制（362b11b0）移除；此处仅做只读残留检测与提示
         legacy_warning = ""
-        if repair:
-            _clean_legacy_qoder_plugin_and_skills()
-        else:
-            from .plugin_qoder import (
-                _qoder_user_mcp_path, _qoder_user_plugins_dir,
-                _qoder_user_settings_path, _qoder_user_skills_dir,
-            )
-            legacy_paths = (
-                _qoder_user_skills_dir() / "bugx",
-                _qoder_user_plugins_dir() / "cache" / "bugx-agent",
-            )
-            has_legacy = any(path.exists() or path.is_symlink() for path in legacy_paths)
-            registry_paths = (
-                _qoder_user_plugins_dir() / "installed_plugins_v2.json",
-                _qoder_user_plugins_dir() / "installed_plugins.json",
-                _qoder_user_settings_path(),
-                _qoder_user_mcp_path(),
-            )
-            for path in registry_paths:
-                if not path.is_file() or path.is_symlink():
-                    continue
-                try:
-                    payload = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, UnicodeError, json.JSONDecodeError):
-                    continue
-                if path.name.startswith("installed_plugins"):
-                    has_legacy |= "bugx@bugx-agent" in (payload.get("plugins") or {}) if isinstance(payload, dict) else False
-                elif path == _qoder_user_settings_path():
-                    has_legacy |= "bugx@bugx-agent" in (payload.get("enabledPlugins") or {}) if isinstance(payload, dict) else False
-                else:
-                    servers = payload.get("mcpServers") if isinstance(payload, dict) else None
-                    has_legacy |= isinstance(servers, dict) and any(
-                        name in {"bugx-supervisor", "bugx-supervisor-worker", "bugx-cloud"}
-                        or (isinstance(value, dict) and any("bugx" in str(arg).lower()
-                                                           for arg in value.get("args", [])))
-                        for name, value in servers.items()
-                    )
-            if has_legacy:
-                legacy_warning = "；发现用户级 Qoder 遗留配置，可运行 `bugx doctor --repair` 清理"
+        legacy_paths = (
+            _qoder_user_skills_dir() / "bugx",
+            _qoder_user_plugins_dir() / "cache" / "bugx-agent",
+        )
+        has_legacy = any(path.exists() or path.is_symlink() for path in legacy_paths)
+        registry_paths = (
+            _qoder_user_plugins_dir() / "installed_plugins_v2.json",
+            _qoder_user_plugins_dir() / "installed_plugins.json",
+            _qoder_user_settings_path(),
+            _qoder_user_mcp_path(),
+        )
+        for path in registry_paths:
+            if not path.is_file() or path.is_symlink():
+                continue
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if path.name.startswith("installed_plugins"):
+                has_legacy |= "bugx@bugx-agent" in (payload.get("plugins") or {}) if isinstance(payload, dict) else False
+            elif path == _qoder_user_settings_path():
+                has_legacy |= "bugx@bugx-agent" in (payload.get("enabledPlugins") or {}) if isinstance(payload, dict) else False
+            else:
+                servers = payload.get("mcpServers") if isinstance(payload, dict) else None
+                has_legacy |= isinstance(servers, dict) and any(
+                    name in {"bugx-supervisor", "bugx-supervisor-worker", "bugx-cloud"}
+                    or (isinstance(value, dict) and any("bugx" in str(arg).lower()
+                                                       for arg in value.get("args", [])))
+                    for name, value in servers.items()
+                )
+        if has_legacy:
+            legacy_warning = "；发现用户级 Qoder 遗留配置（旧机制残件，不影响原生插件运行，可手动清理）"
 
         ok, detail = _validate_host_supervisor_mcp(
             candidates, root, merge_servers=True, entry_is_current=_qoder_mcp_entry_is_current,
@@ -4545,7 +4588,47 @@ def _merge_host_records(path: Path, installed: list[dict[str, object]]) -> list[
             merged[str(item["name"])] = item
     for item in installed:
         merged[str(item["name"])] = item
+    _sync_shared_entry_records(merged, installed)
     return list(merged.values())
+
+
+def _sync_shared_entry_records(
+    merged: dict[str, dict[str, object]], installed: list[dict[str, object]],
+) -> None:
+    """共享入口物理上只有一个文件：以本次装配为准，刷新其它保留宿主记录里的同一入口。
+
+    FunIDE 与 GitHub Copilot 都从 ``.github/agents/`` 加载同一个项目级入口；共用模板保证
+    两者写入的内容逐字节相同，但先装配宿主的 ``files[]`` 哈希只有在该文件被重新写入时才
+    会更新。不刷新它，宿主入口门禁会永久判定先装配宿主入口陈旧并对所有宿主 fail-closed。
+    """
+    fresh: dict[str, str] = {}
+    for item in installed:
+        path = item.get("path")
+        if not isinstance(path, str):
+            continue
+        for record in item.get("files") or []:
+            if (
+                isinstance(record, dict)
+                and record.get("path") == path
+                and isinstance(record.get("sha256"), str)
+            ):
+                fresh[path] = str(record["sha256"])
+    if not fresh:
+        return
+    fresh_names = {str(item.get("name")) for item in installed}
+    for name, item in merged.items():
+        if name in fresh_names:
+            continue
+        records = item.get("files")
+        if not isinstance(records, list):
+            continue
+        for record in records:
+            if (
+                isinstance(record, dict)
+                and record.get("path") in fresh
+                and record.get("sha256") != fresh[str(record["path"])]
+            ):
+                record["sha256"] = fresh[str(record["path"])]
 
 
 def _initialize_lesson_ledger(root: Path, source: Path) -> bool:

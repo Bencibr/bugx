@@ -8,7 +8,10 @@
 from __future__ import annotations
 
 import copy
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 try:
     from core.supervisor.state_store import reanchor_fence
@@ -118,6 +121,51 @@ def recover(supervisor: Any, reset_worker_attempts: bool = False) -> Any:
             return copy.deepcopy(recovered)
 
         if not supervisor.backup_path.exists():
+            # DOC-20261130-R：孤立栅栏自愈。state 与 backup 均不存在、仅 revision
+            # fence 残留（启动在写快照前崩溃）时没有任何可恢复数据，而栅栏本身
+            # 会让后续 start 永久卡在 RECOVERY_REQUIRED（recover 也清不掉 → 死锁）。
+            # 本分支在写锁内运行；只要任一快照存在就绝不进入，避免误删可恢复状态。
+            orphan_fence = (
+                not supervisor.state_path.exists()
+                and not supervisor.backup_path.exists()
+                and (
+                    (
+                        isinstance(primary_error, PersistenceError)
+                        and str(primary_error).startswith("RECOVERY_REQUIRED")
+                    )
+                    # state/backup 均不存在时 read_primary 抛 NoRunError——
+                    # 这正是「仅 revision fence 残留」的形态，同样要自愈清栅栏，
+                    # 否则 DOC-20261130-R 承诺的 start 死锁解锁永远不会生效。
+                    or isinstance(primary_error, NoRunError)
+                )
+            )
+            if orphan_fence:
+                revision_path = getattr(
+                    getattr(supervisor, "_state_store", None),
+                    "revision_path",
+                    None,
+                )
+                if revision_path is None:
+                    revision_path = supervisor.state_path.with_name(
+                        supervisor.state_path.name + ".revision"
+                    )
+                cleared = ""
+                try:
+                    if revision_path.is_symlink():
+                        raise WorkspacePathError(
+                            f"拒绝清除符号链接栅栏: {revision_path}"
+                        )
+                    if revision_path.exists():
+                        cleared = revision_path.read_text(encoding="ascii").strip()
+                        revision_path.unlink()
+                except OSError:
+                    pass
+                else:
+                    logger.warning(
+                        "已清除无快照的孤立 revision fence: %s (revision=%s)",
+                        revision_path, cleared,
+                    )
+                    raise NoRunError(f"run state 不存在: {supervisor.state_path}")
             if isinstance(primary_error, NoRunError):
                 raise NoRunError(
                     f"run state 不存在: {supervisor.state_path}"

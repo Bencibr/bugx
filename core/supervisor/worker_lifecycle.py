@@ -3,24 +3,33 @@
 
 from __future__ import annotations
 
+import copy
+import hashlib
 import logging
+import os
+import secrets
 import time
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from .supervisor_models import (
+    MAX_ARTIFACT_BYTES,
     MAX_LEASE_SECONDS,
     MAX_LONG_CALL_SECONDS,
     MAX_WORKER_ATTEMPTS,
+    SHA256_RE,
     BudgetExhausted,
     ClaimRejected,
     InvalidCheckpoint,
     LeaseExpired,
     RunState,
     WorkerClaim,
+    WorkspacePathError,
     finite_number,
     process_start_token,
 )
+from core.supervisor_types.path_containment import confined_worker_artifact
+from core.supervisor_types.worker_claim import MAX_OBSERVED_EXECUTION_RECEIPTS
 
 from core.supervisor import (
     adaptive_lease_seconds,
@@ -65,6 +74,7 @@ def claim_worker(
     worker_role: str | None = None,
     preferred_affinity: str | None = None,
     owner_host_id: str | None = None,
+    isolate_worktree: bool = False,
 ) -> WorkerClaim:
     """领取一个 coverage unit 或一个独立 graph-stage lease。
 
@@ -162,6 +172,7 @@ def claim_worker(
             worker_role=worker_role,
             preferred_affinity=preferred_affinity,
             owner_host_id=owner_host_id,
+            isolate_worktree=isolate_worktree,
         )
 
     return self._mutate(operation)  # type: ignore[return-value]
@@ -248,11 +259,41 @@ def record_worker_failure(
         release_claim(
             state, claim, now, reason="execution_failed", error=failure_reason,
         )
+        try:
+            from core.supervisor import project_file_leases as _proj_leases
+            from core.supervisor import worktree_manager as _wt_mgr
+
+            _proj_leases.release_project_file_leases(
+                self.workspace_root, lease_ids=(claim.lease_id,),
+                state_path=self.state_path, now=now,
+            )
+            if claim.worktree_path:
+                _wt_mgr.archive_and_remove_worktree(
+                    self.workspace_root,
+                    worktree_path=claim.worktree_path,
+                    worktree_branch=claim.worktree_branch,
+                    artifact_root=claim.artifact_root,
+                    delete_branch=True,
+                )
+        except Exception:
+            pass
         graph_sync.graph_worker_failed(state, claim, now, failure_reason)
         self._reconcile_parallel(state, now)
         return claim
 
     return self._mutate(operation)  # type: ignore[return-value]
+
+def _assert_worker_nonce(
+    claim: WorkerClaim, heartbeat_nonce: str | None, *, channel: str,
+) -> None:
+    expected = claim.heartbeat_nonce
+    if (
+        not isinstance(expected, str)
+        or not expected.strip()
+        or not isinstance(heartbeat_nonce, str)
+        or not secrets.compare_digest(heartbeat_nonce, expected)
+    ):
+        raise LeaseExpired(f"worker {channel} nonce 不匹配: {claim.worker_id}")
 
 def heartbeat(
     self,
@@ -282,10 +323,12 @@ def heartbeat(
         self._check_revision(state, expected_revision)
         self._refresh(state, now)
         self._ensure_live_for_work(state)
-        self._assert_target_fingerprint(state, now)
         claim = self._active_claim(state, worker_key, now, require_running=True)
-        if claim.heartbeat_nonce is not None and heartbeat_nonce != claim.heartbeat_nonce:
-            raise LeaseExpired(f"worker heartbeat nonce 不匹配: {worker_key}")
+        # DOC-20261130-A：心跳只对本 claim 的单元文件负责；scope 外的并行提交
+        # 由 disjoint 前滚机制消化，不得误杀在途 worker（与 checkpoint/start
+        # 同一口径）。
+        self._assert_target_fingerprint(state, now, scoped_units=claim.unit_ids)
+        _assert_worker_nonce(claim, heartbeat_nonce, channel="heartbeat")
         if claim.process_pid is not None and claim.process_start_token is not None:
             current_token = process_start_token(claim.process_pid)
             if current_token != claim.process_start_token:
@@ -303,16 +346,75 @@ def heartbeat(
                         state, now, claim.unit_ids,
                         worker_id=claim.worker_id, attempt=claim.attempt,
                     )
+                from core.supervisor.lease_manager import release_claim_resources
+
+                release_claim_resources(
+                    self.workspace_root,
+                    [claim],
+                    state_path=self.state_path,
+                    now=now,
+                )
                 raise LeaseExpired(f"worker owner identity changed: {worker_key}")
-        renew_lease = lease if lease is not None else adaptive_lease_seconds(state)
-        self._apply_heartbeat_renewal(state, claim, now, renew_lease, worker_key)
-        self._append_event(
-            state, "worker_heartbeat", now, worker_id=worker_key,
-            lease_id=claim.lease_id,
-            lease_expires_at=claim.lease_expires_at,
-            renewal_count=claim.renewal_count,
-            total_lease_deadline=claim.total_lease_deadline,
-        )
+        # 阶段 B：心跳合并写。租约剩余仍充裕且调用方未显式要求新租期时，
+        # 不重写 claim 租约/不追加 worker_heartbeat 事件，避免每次心跳整篇重写
+        # 主快照；宿主注册表与文件租约仍每次续活。存盘租约最多比真实活动晚
+        # 0.5 个租期被回收。
+        coalesced = False
+        if lease is None:
+            _coalesce_window = max(60.0, 0.5 * float(adaptive_lease_seconds(state)))
+            coalesced = (float(claim.lease_expires_at) - now) > _coalesce_window
+        if not coalesced:
+            renew_lease = lease if lease is not None else adaptive_lease_seconds(state)
+            self._apply_heartbeat_renewal(state, claim, now, renew_lease, worker_key)
+        try:
+            from core.supervisor import project_file_leases as _proj_leases
+
+            _proj_leases.renew_project_file_leases(
+                self.workspace_root,
+                lease_id=claim.lease_id,
+                lease_expires_at=claim.lease_expires_at,
+                state_path=self.state_path,
+                now=now,
+            )
+        except Exception:
+            pass
+        if not coalesced:
+            self._append_event(
+                state, "worker_heartbeat", now, worker_id=worker_key,
+                lease_id=claim.lease_id,
+                lease_expires_at=claim.lease_expires_at,
+                renewal_count=claim.renewal_count,
+                total_lease_deadline=claim.total_lease_deadline,
+            )
+        # DOC-20261130-H：worker 心跳同步刷新宿主注册表条目（claim 路径注册的
+        # 宿主没有真实 PID，靠心跳续活；否则 TTL 会把在挖宿主标成 offline）。
+        _owner = str(getattr(claim, "owner_host_id", "") or "").strip()
+        if _owner:
+            try:
+                from core.supervisor import host_registry as _host_registry
+
+                _inflight = sum(
+                    1 for _claim in state.active_claims.values()
+                    if str(getattr(_claim, "owner_host_id", "") or "") == _owner
+                )
+                # DOC-20261130-A：心跳续活时同步刷新该宿主在挖模块（与 claim 注册
+                # 同一解析规则），保证 worker 长时间运行期间注册表不丢失模块信息。
+                _module = ""
+                for _uid in list(getattr(claim, "unit_ids", ()) or ()):
+                    _module = _host_registry.unit_module_path(_uid)
+                    if _module:
+                        break
+                _host_registry.register_or_heartbeat_host(
+                    self.state_path.parent,
+                    host_id=_owner,
+                    pid=0,
+                    inflight_count=_inflight,
+                    ttl_seconds=_host_registry.HOST_CLAIM_TTL_SECONDS,
+                    active_module=_module or None,
+                    use_lock=False,
+                )
+            except Exception:
+                pass
         return claim
 
     return self._mutate(operation)  # type: ignore[return-value]
@@ -322,6 +424,7 @@ def begin_long_call(
     worker_id: str,
     *,
     expected_seconds: float,
+    heartbeat_nonce: str | None = None,
     expected_revision: int | None = None,
 ) -> WorkerClaim:
     """DOC-203 D3：worker 为一次长工具调用声明保活窗口（锁内串行）。"""
@@ -337,10 +440,31 @@ def begin_long_call(
         self._check_revision(state, expected_revision)
         self._refresh(state, now)
         self._ensure_live_for_work(state)
-        self._assert_target_fingerprint(state, now)
         claim = self._active_claim(state, worker_key, now, require_running=True)
+        # DOC-20261130-A：长调用窗口更长的在途暴露，同样按本 claim 单元定界。
+        self._assert_target_fingerprint(state, now, scoped_units=claim.unit_ids)
+        _assert_worker_nonce(claim, heartbeat_nonce, channel="long_call")
         from core.supervisor.lease_manager import begin_long_call as _begin_long_call
         _begin_long_call(state, claim, now, expected, worker_key)
+        # DOC-20261130-P：host 条目 TTL 必须覆盖长调用窗口，否则 claim 注册
+        # （pid=0）的宿主会在 900s 先被判 offline，触发 host_offline_reclaimed。
+        _owner = str(getattr(claim, "owner_host_id", "") or "").strip()
+        if _owner:
+            try:
+                from core.supervisor import host_registry as _host_registry
+
+                _host_registry.register_or_heartbeat_host(
+                    self.state_path.parent,
+                    host_id=_owner,
+                    pid=0,
+                    ttl_seconds=max(
+                        _host_registry.HOST_CLAIM_TTL_SECONDS,
+                        float(expected) + 120.0,
+                    ),
+                    use_lock=False,
+                )
+            except Exception:
+                pass
         return claim
 
     return self._mutate(operation)  # type: ignore[return-value]
@@ -351,6 +475,7 @@ def record_tool_call(
     *,
     cost_units: float = 0.0,
     tool_name: str | None = None,
+    heartbeat_nonce: str | None = None,
     expected_revision: int | None = None,
 ) -> RunState:
     """记录一次工具调用；本模块不会替 worker 执行工具。"""
@@ -364,8 +489,10 @@ def record_tool_call(
         self._check_revision(state, expected_revision)
         self._refresh(state, now)
         self._ensure_live_for_work(state)
-        self._assert_target_fingerprint(state, now)
         claim = self._active_claim(state, worker_key, now, require_running=True)
+        # DOC-20261130-A：工具调用记账与心跳同口径，按本 claim 单元定界。
+        self._assert_target_fingerprint(state, now, scoped_units=claim.unit_ids)
+        _assert_worker_nonce(claim, heartbeat_nonce, channel="tool_call")
         if state.budget_tool_calls + 1 > state.budget.max_tool_calls:
             self._set_budget_exhausted(
                 state, now, ["max_tool_calls"], event_type="tool_call_rejected",
@@ -393,6 +520,142 @@ def record_tool_call(
         return state
 
     return self._mutate(operation)  # type: ignore[return-value]
+
+
+def register_observed_execution_receipt(
+    self,
+    worker_id: str,
+    *,
+    lease_id: str,
+    execution_id: str,
+    receipt: Mapping[str, object],
+    artifact_path: str,
+    artifact_sha256: str,
+    target_fingerprint: str,
+) -> dict[str, object]:
+    """Persist a receipt only after Supervisor-observed execution and rechecks."""
+    from core.supervisor.checkpoint_pipeline import (
+        assert_artifact_not_before_claim,
+        execution_receipt_sha256,
+        normalize_execution_receipt,
+    )
+
+    worker_key = self._normalize_worker_id(worker_id)
+    if not isinstance(lease_id, str) or not lease_id.strip():
+        raise ClaimRejected("lease_id 必须是非空字符串")
+    if not isinstance(execution_id, str) or not execution_id.strip():
+        raise ClaimRejected("execution_id 必须是非空字符串")
+    if not isinstance(artifact_path, str) or not artifact_path.strip():
+        raise ClaimRejected("artifact_path 必须是非空字符串")
+    if not isinstance(artifact_sha256, str) or not SHA256_RE.fullmatch(artifact_sha256):
+        raise ClaimRejected("artifact_sha256 必须是 SHA-256")
+    if (
+        not isinstance(target_fingerprint, str)
+        or not target_fingerprint.strip()
+        or len(target_fingerprint) > 1024
+    ):
+        raise ClaimRejected("target_fingerprint 无效")
+    normalized = normalize_execution_receipt(receipt, worker_key)
+
+    def operation(state: RunState, now: float) -> dict[str, object]:
+        self._refresh(state, now)
+        self._ensure_live_for_work(state)
+        claim = self._active_claim(state, worker_key, now, require_running=True)
+        # DOC-20261130-A：执行回执登记同口径，按本 claim 单元定界。
+        self._assert_target_fingerprint(state, now, scoped_units=claim.unit_ids)
+        if claim.lease_id != lease_id.strip() or claim.execution_id != execution_id.strip():
+            raise ClaimRejected("execution receipt 与当前 claim 身份不一致")
+        expected_target = state.target_fingerprint or self.target_fingerprint
+        if expected_target != target_fingerprint:
+            raise ClaimRejected("execution receipt 与当前目标指纹不一致")
+        expected_fields = {
+            "execution_id": claim.execution_id,
+            "worker_id": claim.worker_id,
+            "lease_id": claim.lease_id,
+            "artifact_path": artifact_path,
+            "artifact_sha256": artifact_sha256,
+        }
+        for field, value in expected_fields.items():
+            if normalized[field] != value:
+                raise ClaimRejected(f"execution receipt {field} 与登记请求不一致")
+        if normalized["status"] == "passed" and normalized["exit_code"] != 0:
+            raise ClaimRejected("passed execution receipt 必须 exit_code=0")
+        try:
+            artifact = confined_worker_artifact(
+                self.workspace_root, claim.artifact_root, artifact_path,
+            )
+            before = artifact.stat()
+            if before.st_size > MAX_ARTIFACT_BYTES:
+                raise ClaimRejected("execution artifact 超过大小上限")
+            assert_artifact_not_before_claim(
+                artifact=artifact,
+                claimed_at=claim.claimed_at,
+                unit=worker_key,
+                channel="observed_execution",
+            )
+            digest = hashlib.sha256()
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+            with os.fdopen(os.open(artifact, flags), "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                    raise ClaimRejected("execution artifact 在登记期间被替换")
+                total = 0
+                while True:
+                    chunk = handle.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_ARTIFACT_BYTES:
+                        raise ClaimRejected("execution artifact 超过大小上限")
+                    digest.update(chunk)
+                after_open = os.fstat(handle.fileno())
+            after = artifact.stat()
+            if (
+                after_open.st_size != opened.st_size
+                or after_open.st_mtime_ns != opened.st_mtime_ns
+                or (after.st_dev, after.st_ino) != (opened.st_dev, opened.st_ino)
+                or after.st_size != opened.st_size
+                or after.st_mtime_ns != opened.st_mtime_ns
+            ):
+                raise ClaimRejected("execution artifact 在登记期间发生变化")
+        except (OSError, WorkspacePathError) as exc:
+            raise ClaimRejected(f"execution artifact 无法验证: {exc}") from exc
+        actual_digest = digest.hexdigest()
+        if actual_digest != artifact_sha256.lower():
+            raise ClaimRejected("execution artifact 内容哈希不匹配")
+        receipt_digest = execution_receipt_sha256(normalized)
+        observed_target = claim.observed_execution_receipts.get(receipt_digest)
+        if observed_target is not None and observed_target != target_fingerprint:
+            raise ClaimRejected("execution receipt 已绑定其他目标指纹")
+        if (
+            observed_target is None
+            and len(claim.observed_execution_receipts) >= MAX_OBSERVED_EXECUTION_RECEIPTS
+        ):
+            raise ClaimRejected("当前 claim 的受信执行收据数量已达上限")
+        refreshed_at = time.time()
+        self._refresh(state, refreshed_at)
+        self._ensure_live_for_work(state)
+        self._assert_target_fingerprint(state, refreshed_at)
+        current_claim = self._active_claim(
+            state, worker_key, refreshed_at, require_running=True,
+        )
+        if current_claim is not claim:
+            raise ClaimRejected("execution receipt 登记期间 claim 已变化")
+        if (state.target_fingerprint or self.target_fingerprint) != target_fingerprint:
+            raise ClaimRejected("execution receipt 登记期间目标已变化")
+        if observed_target is None:
+            current_claim.observed_execution_receipts[receipt_digest] = target_fingerprint
+        self._append_event(
+            state, "worker_execution_observed", refreshed_at,
+            worker_id=worker_key, lease_id=claim.lease_id,
+            execution_id=claim.execution_id,
+            execution_receipt_sha256=receipt_digest,
+            artifact_path=artifact_path, status=normalized["status"],
+        )
+        return copy.deepcopy(normalized)
+
+    return self._mutate(operation)  # type: ignore[return-value]
+
 
 # DES-03：以下方法是 submit_checkpoint 的状态变更体，由原先 328 行的
 # 嵌套闭包提升而来；submit_checkpoint 只保留归一化 + 适配调用。

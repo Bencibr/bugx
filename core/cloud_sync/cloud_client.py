@@ -23,6 +23,7 @@ global/project knowledge 的 push/pull、sync/status。复用 report_client 的
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import dataclasses
 import datetime as _datetime
 import hashlib
@@ -49,7 +50,12 @@ from core.report_engine.report_client import (
     parse_response_json,
 )
 from core.infra.client_metadata import client_headers, client_marker, client_user_agent, client_version, tls_context
-from core.secure_atomic import AtomicWriteError, reject_symlink_components
+from core.secure_atomic import (
+    AtomicWriteError,
+    file_lock,
+    reject_symlink_components,
+    sidecar_lock_path,
+)
 from core.cloud_sync.cloud_schema import (
     MAX_CURSOR_LENGTH,
     SCHEMA_VERSION,
@@ -141,6 +147,7 @@ from core.cloud_sync.endpoint_router import (
     validate_base_url,
 )
 from core.cloud_sync.device_identity import (
+    CREDENTIAL_LOCK_TIMEOUT_SECONDS,
     CloudCredentials,
     LESSON_FEEDBACK_MAX_ITEMS,
     LESSON_FEEDBACK_OUTCOMES,
@@ -150,6 +157,20 @@ from core.cloud_sync.device_identity import (
     lesson_to_wire,
     token_expires_in,
 )
+
+
+@contextmanager
+def _credential_snapshot_lock(path: str | Path):
+    """Hold the cross-process lock for credential snapshot CAS via neutral file_lock."""
+    target = Path(os.path.abspath(str(path)))
+    reject_symlink_components(target)
+    with file_lock(
+        sidecar_lock_path(target),
+        shared=False,
+        mode="wait",
+        timeout=CREDENTIAL_LOCK_TIMEOUT_SECONDS,
+    ):
+        yield
 
 # Compatibility aliases
 _scan_wire_value = scan_wire_value
@@ -200,6 +221,14 @@ class CloudClient:
     ) -> None:
         self.cred_path = cred_path or CRED_PATH
         self.cred = credentials if credentials is not None else CloudCredentials.load(self.cred_path)
+        if getattr(self.cred, "load_error", None):
+            # DOC-20261130-L：凭据文件存在但不可读/损坏时不再静默按未登录回退——
+            # 明确告知（匿名报告模式保留），让「凭据坏了」与「未登录」可区分。
+            print(
+                "[cloud] ⚠ 云端凭据文件不可用，按未登录继续（匿名报告模式）："
+                f"{self.cred.load_error}；请重新登录或修复该文件",
+                file=sys.stderr,
+            )
         if base_url:
             # An explicit endpoint is authoritative. Do not inspect user sync
             # configuration or device routing before honoring it.
@@ -243,27 +272,46 @@ class CloudClient:
             expires = expires.replace(tzinfo=_datetime.timezone.utc)
         return expires.timestamp() <= time.time()
 
-    def _store_route(self, route: object) -> bool:
+    def _route_fields(self, route: object) -> dict[str, str] | None:
         if not isinstance(route, dict):
-            return False
+            return None
         region = str(route.get("region") or "").strip().lower()
         environment = str(route.get("environment") or "").strip().lower()
         api_base = str(route.get("api_base") or "").strip()
         if region not in {"cn", "global"} or environment != self._expected_environment() or not api_base:
-            return False
+            return None
         try:
             normalized = _validate_base_url(api_base)
         except ValueError:
-            return False
-        self.cred.cloud_region = region
-        self.cred.cloud_api_base = normalized
-        self.cred.cloud_route_environment = environment
-        self.cred.cloud_route_expires_at = str(route.get("expires_at") or "")
-        self.cred.cloud_route_version = str(route.get("config_version") or "")
-        if self._server_route_enabled:
-            self.base = normalized
+            return None
+        return {
+            "cloud_region": region,
+            "cloud_api_base": normalized,
+            "cloud_route_environment": environment,
+            "cloud_route_expires_at": str(route.get("expires_at") or ""),
+            "cloud_route_version": str(route.get("config_version") or ""),
+        }
+
+    @staticmethod
+    def _apply_route_fields(cred: CloudCredentials, fields: dict[str, str]) -> None:
+        cred.cloud_region = fields["cloud_region"]
+        cred.cloud_api_base = fields["cloud_api_base"]
+        cred.cloud_route_environment = fields["cloud_route_environment"]
+        cred.cloud_route_expires_at = fields["cloud_route_expires_at"]
+        cred.cloud_route_version = fields["cloud_route_version"]
+
+    def _activate_route(self, cred: CloudCredentials) -> None:
+        if self._server_route_enabled and cred.cloud_api_base:
+            self.base = cred.cloud_api_base
             if not self._custom_urlopen:
                 self._urlopen = _build_no_redirect_open(self.base)
+
+    def _store_route(self, route: object) -> bool:
+        fields = self._route_fields(route)
+        if fields is None:
+            return False
+        self._apply_route_fields(self.cred, fields)
+        self._activate_route(self.cred)
         return True
 
     def _refresh_route(self) -> bool:
@@ -297,11 +345,21 @@ class CloudClient:
 
     def _mark_auth_expired(self) -> None:
         """Keep a server-confirmed 401 visible to the next CLI process."""
-        self.cred.auth_state_override = "expired"
         try:
-            self.cred.save(self.cred_path)
+            with _credential_snapshot_lock(self.cred_path):
+                _, disk_cred = CloudCredentials._read_snapshot(self.cred_path)
+                if (
+                    (disk_cred.token and disk_cred.token != self.cred.token)
+                    or (disk_cred.refresh_token and disk_cred.refresh_token != self.cred.refresh_token)
+                ):
+                    # 并发进程已刷新出更新的凭据，禁止用旧快照覆盖新 token
+                    self.cred = disk_cred
+                    return
+                disk_cred.auth_state_override = "expired"
+                disk_cred._save_unlocked(self.cred_path)
+                self.cred = disk_cred
         except (OSError, ValueError):
-            # An unwritable cache must not hide the authoritative 401 result.
+            # An unwritable or invalid cache must not hide the authoritative 401 result.
             pass
 
     def _open_request(self, req: urllib.request.Request) -> Any:
@@ -704,18 +762,71 @@ class CloudClient:
         self.cred = CloudCredentials()
 
     def _refresh(self) -> bool:
+        """Refresh outside the lock, then CAS the response against the snapshot."""
+        path = Path(self.cred_path)
+        try:
+            with _credential_snapshot_lock(path):
+                snapshot_raw, snapshot = CloudCredentials._read_snapshot(path)
+        except (OSError, ValueError):
+            # Missing, corrupt, unsafe, or unavailable credential state must not
+            # be replaced by a response derived from an unverifiable snapshot.
+            return False
+
+        previous_token = self.cred.token
+        self.cred = snapshot
+        if (
+            snapshot.token
+            and snapshot.token != previous_token
+            and snapshot.auth_state_override != "expired"
+        ):
+            # Another process already committed a newer token before egress.
+            return True
+        if not snapshot.refresh_token:
+            return False
+
         res = self._request("POST", AUTH_REFRESH_PATH,
-                            {"refresh_token": self.cred.refresh_token}, auth=False, retry_auth=False)
+                            {"refresh_token": snapshot.refresh_token}, auth=False, retry_auth=False)
         data = self._data(res)
         new_tok = data.get("token") or data.get("access_token")
-        if res.ok and new_tok:
-            self.cred.token = new_tok
-            self.cred.refresh_token = data.get("refresh_token", self.cred.refresh_token)
-            self._store_route(data.get("route"))
-            self.cred.auth_state_override = None
-            self.cred.save(self.cred_path)
-            return True
-        return False
+        rotated = data.get("refresh_token")
+        if not isinstance(rotated, str) or not rotated:
+            rotated = snapshot.refresh_token
+
+        try:
+            with _credential_snapshot_lock(path):
+                try:
+                    current_raw, current = CloudCredentials._read_snapshot(path)
+                except (FileNotFoundError, ValueError):
+                    self.cred = CloudCredentials()
+                    return False
+                if current_raw != snapshot_raw:
+                    # A save/logout/refresh won the race.  Adopt its durable
+                    # state and never apply the stale network response.
+                    self.cred = current
+                    return bool(
+                        current.token
+                        and current.token != snapshot.token
+                        and current.auth_state_override != "expired"
+                    )
+                if not (res.ok and isinstance(new_tok, str) and new_tok):
+                    return False
+                candidate = dataclasses.replace(
+                    snapshot,
+                    token=new_tok,
+                    refresh_token=rotated,
+                    auth_state_override=None,
+                )
+                route_fields = self._route_fields(data.get("route"))
+                if route_fields is not None:
+                    self._apply_route_fields(candidate, route_fields)
+                candidate._save_unlocked(path)
+                self.cred = candidate
+                if route_fields is not None:
+                    self._activate_route(candidate)
+                return True
+        except (OSError, ValueError):
+            # Lock acquisition and durable commit failures are fail-closed.
+            return False
 
     def verify_auth(self) -> ReportResult:
         """用只读同步状态接口验证当前凭据是否被服务端接受。
@@ -731,9 +842,18 @@ class CloudClient:
             # 成功核验清除曾经持久化的拒绝；不持久化 valid，避免 opaque
             # token 在未来过期后仍被永久视为有效。
             if self.cred.auth_state_override == "expired":
-                self.cred.auth_state_override = None
                 try:
-                    self.cred.save(self.cred_path)
+                    with _credential_snapshot_lock(self.cred_path):
+                        _, disk_cred = CloudCredentials._read_snapshot(self.cred_path)
+                        if (
+                            (disk_cred.token and disk_cred.token != self.cred.token)
+                            or (disk_cred.refresh_token and disk_cred.refresh_token != self.cred.refresh_token)
+                        ):
+                            self.cred = disk_cred
+                            return result
+                        disk_cred.auth_state_override = None
+                        disk_cred._save_unlocked(self.cred_path)
+                        self.cred = disk_cred
                 except (OSError, ValueError):
                     pass
         elif result.status == 401:

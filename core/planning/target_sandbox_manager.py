@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shlex
@@ -26,6 +27,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
 
+from core.secure_atomic import (
+    AtomicWriteError,
+    open_secure_directory,
+    remove_secure_directory,
+)
+
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_IGNORES = frozenset({
     ".git",
@@ -72,6 +81,36 @@ class HealthStatus:
     latency_ms: float = 0.0
 
 
+def _trusted_anchor(path: Path) -> Path:
+    """返回 ``path`` 之上（含自身）最深的**已存在真实目录**，作为可信根。
+
+    纯路径计算：只做 ``is_dir()`` / ``is_symlink()`` 判定，不创建、不改权限。
+    目的是给 ``open_secure_directory`` 一个本身不含符号链接的锚点。
+    """
+    anchor = Path(os.path.abspath(str(path)))
+    while anchor != anchor.parent:
+        try:
+            if anchor.is_dir() and not anchor.is_symlink():
+                return anchor
+        except OSError:
+            pass
+        anchor = anchor.parent
+    raise ValueError(f"沙盒工作目录没有可用的真实目录锚点: {path}")
+
+
+def _secure_private_dir(target: Path, root: Path) -> Path:
+    """D13：在可信根内以 ``0700`` 建立/复用私有目录，返回其绝对路径。
+
+    只调用 ``core.secure_atomic.open_secure_directory`` 权威实现，
+    不在本文件重复实现 mkdir/chmod/O_NOFOLLOW。
+    """
+    dirfd = open_secure_directory(target, root=root, mode=0o700)
+    try:
+        return Path(os.path.abspath(str(target)))
+    finally:
+        os.close(dirfd)
+
+
 class TargetSandboxManager:
     """被测目标沙盒环境管理器。"""
 
@@ -80,8 +119,13 @@ class TargetSandboxManager:
         base_workdir: Path | str | None = None,
         custom_ignores: Sequence[str] | None = None,
     ) -> None:
-        self.workdir = (Path(base_workdir or tempfile.gettempdir()) / "bugx_sandboxes").resolve()
-        self.workdir.mkdir(parents=True, exist_ok=True)
+        base = Path(base_workdir).expanduser() if base_workdir is not None else Path(tempfile.gettempdir())
+        # D13：快照工作树改由权威 primitive 建立 —— 逐层 mkdirat/openat(O_NOFOLLOW)
+        # 且强制 0700（与 umask 无关），预建同名符号链接与他人目录一律强失败；
+        # 不再保留「predictable 固定路径 + mkdir(parents=True, exist_ok=True)」的
+        # 先建后改抢占窗口。self._workdir_root 是本实例所有私有目录的可信锚点。
+        self._workdir_root = _trusted_anchor(base)
+        self.workdir = _secure_private_dir(self._workdir_root / "bugx_sandboxes", self._workdir_root)
         self.ignores = set(DEFAULT_IGNORES)
         if custom_ignores:
             self.ignores.update(custom_ignores)
@@ -129,7 +173,11 @@ class TargetSandboxManager:
             raise ValueError("snapshot_id 超出沙盒目录") from exc
         # mkdir(exist_ok=False) is the atomic collision gate: never destroy a
         # previous recovery point when an explicit ID is reused or raced.
-        dest.mkdir(parents=True, exist_ok=False)
+        # mode=0o700 keeps the recovery point (a full copy of the target tree)
+        # private regardless of umask: POSIX mkdir only removes bits from mode,
+        # so group/other can never gain access, and there is no
+        # create-then-chmod window for a racer to exploit.
+        dest.mkdir(mode=0o700, exist_ok=False)
 
         file_count = 0
         try:
@@ -145,12 +193,12 @@ class TargetSandboxManager:
                     source_dir = current_path / dir_name
                     relative = source_dir.relative_to(src)
                     target_dir = dest / relative
-                    target_dir.parent.mkdir(parents=True, exist_ok=True)
+                    target_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     if source_dir.is_symlink():
                         target_dir.symlink_to(os.readlink(source_dir), target_is_directory=True)
                         file_count += 1
                         continue
-                    target_dir.mkdir(exist_ok=True)
+                    target_dir.mkdir(mode=0o700, exist_ok=True)
                     shutil.copystat(source_dir, target_dir, follow_symlinks=False)
                     walk_dirs.append(dir_name)
                 dirs[:] = walk_dirs
@@ -160,7 +208,7 @@ class TargetSandboxManager:
                     file_path = current_path / file_name
                     rel = file_path.relative_to(src)
                     target_file = dest / rel
-                    target_file.parent.mkdir(parents=True, exist_ok=True)
+                    target_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
                     if file_path.is_symlink():
                         target_file.symlink_to(os.readlink(file_path))
                     else:
@@ -168,10 +216,13 @@ class TargetSandboxManager:
                     file_count += 1
             shutil.copystat(src, dest, follow_symlinks=False)
         except BaseException:
-            # This path was created exclusively by this call. Refuse to follow
-            # a substituted symlink if another local process races the cleanup.
-            if dest.is_dir() and not dest.is_symlink() and dest.parent == self.workdir:
-                shutil.rmtree(dest, ignore_errors=True)
+            # D13：本目录由本次调用独占创建；清理走无跟随递归 purge，
+            # 符号链接替换、越出可信根一律强失败，绝不跟随删除链接指向的数据。
+            if dest.parent == self.workdir:
+                try:
+                    remove_secure_directory(dest, root=self._workdir_root)
+                except (OSError, AtomicWriteError) as exc:
+                    logger.warning("快照残留未清理 %s: %s", dest, exc)
             raise
 
         snapshot = SnapshotInfo(
@@ -289,7 +340,9 @@ class TargetSandboxManager:
         if snap_dir.exists():
             if not snap_dir.is_dir():
                 raise ValueError("snapshot 路径必须是管理器创建的目录")
-            shutil.rmtree(snap_dir)
+            # D13：物理零残留 —— 无跟随递归 purge，结束后 lstat 级断言目录
+            # 与符号链接都不复存在；不可清理时强失败而不是 ignore_errors。
+            remove_secure_directory(snap_dir, root=self._workdir_root)
         self._snapshot_targets.pop(snapshot.snapshot_id, None)
 
     def _snapshot_dir(self, snapshot: SnapshotInfo) -> Path:

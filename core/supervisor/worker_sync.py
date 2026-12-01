@@ -43,14 +43,14 @@ def apply_start_worker_operation(
     # 豁免 budget_exhausted 拦截，确保已完成的成果能够正常提交 (DOC-082)。
     if claim.execution_state not in {"claimed", "running"}:
         supervisor._ensure_live_for_work(state)
-    supervisor._assert_target_fingerprint(state, now)
+    supervisor._assert_target_fingerprint(state, now, scoped_units=claim.unit_ids)
     requested_id = (execution_id or claim.execution_id).strip()
     if requested_id != claim.execution_id:
         raise ClaimRejected("execution_id 与 claim 不一致；不能替换执行身份")
+    claim.heartbeat_nonce = claim.heartbeat_nonce or uuid.uuid4().hex
     if process_pid is not None:
         claim.process_pid = int(process_pid)
         claim.process_start_token = process_start_token(claim.process_pid)
-        claim.heartbeat_nonce = claim.heartbeat_nonce or uuid.uuid4().hex
     elif host_registry.host_requires_pid(provider):
         # DOC-239：宿主的「必须有真实 PID」是插件事实（``worker_runtime.pid_required``），
         # 调用方不再比较宿主名。

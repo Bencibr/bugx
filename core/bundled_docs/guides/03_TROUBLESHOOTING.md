@@ -345,7 +345,8 @@ doctor 不再报告 unsafe layout、identity mismatch 或 missing lifecycle；�
 - worker 看到 host-only 工具，或 Host 看到 worker 状态不一致；
 - tools/list 成功但没有 session proof；
 - MCP 启动时提示项目未初始化；
-- stale lease、重复 server 或旧 polling 残留。
+- 过期 session proof、重复 server 或旧 polling 残留；
+- status 中 `loaded=true` 但 `callable=false`，或历史冲突快照报告已被不存在的 PID 占用。
 
 ### 证据
 
@@ -361,11 +362,31 @@ doctor 不再报告 unsafe layout、identity mismatch 或 missing lifecycle；�
     bugx mcp serve --root . --role host
     bugx mcp serve --root . --role worker
 
-Host 只能执行控制面动作；Worker 应由宿主注入真实 native agent identity。claim 不是 running，worker 必须紧接 worker-start。若明确是过期的本地服务租约，先保存状态后使用：
+Host 只能执行控制面动作；Worker 应由宿主注入真实 native agent identity。claim 不是 running，worker 必须紧接 worker-start。
+
+Session proof 同时接受旧版 `mcp-session-proof-host.json` / `mcp-session-proof-worker.json`
+和 schema-2 `<state>/mcp-sessions/<uuid>/proof.json`。读取不设固定数量上限；Host/Worker
+分别优先最新有效 `ACTIVE`，只有没有 `ACTIVE` 时才接受最新 `RETIRING` 为
+`loaded=true, callable=false, healthy=false`。`CLOSED` 是审计回执，不表示通道可用。
+schema-2 活动时间读取 `written_at`，旧版读取 `updated_at`，并校验项目根、engine build、
+PID 与进程启动 token。因此不要只检查一个旧文件名，也不要仅凭 proof 文件存在判断就绪。
+
+Host proof 还受新鲜度约束：host 心跳每 5 秒重写一次 proof，因此活动时间超过 60 秒的 Host
+回执一律视为失效，不会贡献 `loaded/callable/healthy`。Worker 没有等价的心跳线程，长时间
+空闲但进程仍存活、启动 token 仍匹配的 Worker proof 依然有效——不要用 Host 的 60 秒阈值
+判断 Worker 通道。
+
+`host-channel-unavailable.json` 是历史独占会话时代遗留的冲突快照，当前多宿主架构已不再写
+入该文件，只保留读取时的自愈：TTL 过期、时间戳不可解析或位于未来越界、内容畸形/超大，
+或 `holder_pid` 已知但缺少／不匹配 `holder_process_start_token`（PID 复用）的快照会被清除。
+PID 未知的快照在 TTL 内保持原样，既不宣称持有者存活也不宣称其已死亡。自愈只清理该快照，
+不杀进程、不删除 proof。
+
+若明确是过期的本地服务实例，先保存状态后使用：
 
     bugx mcp prune --root . --older-than 1800 --yes
 
-prune 是清理动作，只在确认目标是过期实例时执行。--takeover 会改变服务所有权，不要在未知活跃会话上直接使用。
+prune 是清理动作，只在确认目标是过期实例时执行。
 
 ### 终态
 
@@ -715,13 +736,15 @@ JSON 明确给出 scope、backup、recreated、preserved、removed 和状态。�
     bugx interaction list --root . --json
     bugx interaction show QUESTION_ID --root . --json
 
-只把真实用户决定作为 answer：
+使用本次 `BUGX_INTERACTION_REQUEST` 中的 ID。若该请求支持信箱，提交用户实际选择，再把返回的 `resume_args` 附到原命令。
 
-    bugx interaction answer QUESTION_ID --value VALUE --root . --json
+    bugx interaction answer QUESTION_ID --request-id ID --value VALUE --root . --json
 
-错误或过期问题需要取消时：
+取消当前启动问题时使用同一个 ID。
 
-    bugx interaction cancel QUESTION_ID --root . --reason "stale request" --json
+    bugx interaction cancel QUESTION_ID --request-id ID --root . --json
+
+若 `pre` 返回退出码 4，查看 `BUGX_STARTUP_STATUS` 里的现有会话状态。若心跳仍在但进度没有变化，用 `engine status --json` 分别查看 Worker 活动、调度轮次和生命周期覆盖。常规日志读取不需等待引擎同步。
 
 不要让 Agent 猜测 consent、report policy、repair strategy 或 destructive action 的答案。
 
@@ -890,4 +913,9 @@ bugx feedback --mask-source --anonymous
 - **三级隐私过滤**：系统在打包前严格执行三级脱敏，自动匹配并哈希/掩码消除已知 AI API Key、Bearer Token、DSN 密码与本地敏感路径；
 - **源码与隐私保护**：使用 `--mask-source` 会强行将上下文代码块遮蔽为 `[SOURCE_CODE_REDACTED]`，使用 `--anonymous` 自动剥离设备指纹与机器名；
 - **自包含与按需控制**：默认提取最近一次发生异常的会话现场与错误日志切片，可传 `--no-logs` 排除日志。
+
+## 17. 文件锁阻塞与平台锁后端缺失（`LockUnavailable` / `LockBackendMissing`）
+
+- **锁文件不可自行删除**：`*.lock` 文件由内核 `flock`/`msvcrt` 随持有进程退出自动释放，`bugx doctor` 与 `heal_stale_locks` 仅执行只读枚举，绝不删除锁文件。若持续报锁占用，请检查是否仍有残留 `bugx` 后台进程在运行。
+- **平台锁原语缺失（`LockBackendMissing`）**：当运行环境缺少 `fcntl`（POSIX）与 `msvcrt`（Windows）时，BugX 按 fail-closed 原则拒绝在无互斥保障下写入凭据、会话状态或技能包；请切换至标准 Python 运行时环境，不要尝试绕过锁门禁。
 

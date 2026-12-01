@@ -185,8 +185,8 @@ PLUGIN = HostPlugin(
         mcp_health=None,
         host_surface="tui",
         # Recon Scout：Cline 默认读 ~/.cline/data 下已安装的 bugx-supervisor，后台
-        # hub 会拉起常驻 ``bugx mcp serve`` 并锁死项目 controller.lock。侦察必须用
-        # 隔离 data-dir（保留 providers.json 凭据、mcpServers 强制为空）。目录的
+        # hub 会拉起常驻 ``bugx mcp serve``。侦察必须用隔离 data-dir（保留
+        # providers.json 凭据、mcpServers 强制为空）。目录的
         # 创建与落盘属于引擎侧职责——插件只声明「需要隔离数据面」这个事实。
         recon_scout_argv=_recon_scout_argv,
         recon_scout_isolated_data=True,

@@ -24,6 +24,12 @@ def _get_as_attr(name: str, default: Any = None) -> Any:
         return getattr(mod, name)
     return default
 
+from core.supervisor_types.target_fingerprint import (
+    git_diff_paths,
+    git_tree_oid,
+    manifest_units_digest,
+)
+
 from .supervisor_models import (
     COVERAGE_COVERED,
     COVERAGE_NOT_APPLICABLE,
@@ -155,6 +161,10 @@ def rebind_target(
         raise InvalidCheckpoint("rebind_target 必须提供 reason")
 
     def operation(state: RunState, now: float) -> RunState:
+        from core.supervisor import lifecycle_state
+
+        if lifecycle_state.is_terminal(lifecycle_state.path_for(self.state_path)):
+            raise InvalidTransition("lifecycle 已封存，禁止重绑目标指纹")
         self._check_revision(state, expected_revision)
         wf_fn = _get_as_attr("workspace_fingerprint", workspace_fingerprint)
         current = wf_fn(self.workspace_root)
@@ -165,9 +175,26 @@ def rebind_target(
         lmu_fn = _get_as_attr("load_manifest_units", load_manifest_units)
         current_units = lmu_fn(self.workspace_root, manifest)
         coverage, migration = migrate_coverage(state.coverage, current_units)
+        current_tree = git_tree_oid(self.workspace_root)
+        current_manifest_digest = manifest_units_digest(self.workspace_root)
+        bound_tree: str | None = None
+        for event in reversed(state.history):
+            if not isinstance(event, dict):
+                continue
+            if event.get("type") in (
+                "target_fingerprint_bound",
+                "target_rebound",
+                "target_forward_rolled",
+            ):
+                raw_tree = event.get("git_tree_oid")
+                if isinstance(raw_tree, str) and raw_tree:
+                    bound_tree = raw_tree
+                break
         changed = self._rescan_changed_scopes(manifest)
         if changed is None:
-            # 没有重扫证据 ⇒ 保守：旧证据一律不认，全部重新覆盖。
+            changed = git_diff_paths(self.workspace_root, bound_tree, current_tree)
+        if changed is None:
+            # 没有重扫证据且无 git diff 证据 ⇒ 保守：旧证据一律不认，全部重新覆盖。
             demoted: set[str] = set()
             expected_target = current
         else:
@@ -184,8 +211,19 @@ def rebind_target(
         reinstated += self._restore_not_applicable(
             coverage, migration, prior=state.coverage, excluded=demoted,
         )
-        self._release_active_claims(state, now, reason="target_rebound")
-        state.scheduler_epoch += 1
+        released_any = False
+        if changed is None:
+            self._release_active_claims(state, now, reason="target_rebound")
+            released_any = True
+        elif demoted:
+            from core.supervisor.lease_manager import release_claim
+
+            for claim in state.claims.values():
+                if claim.state == "active" and (set(claim.unit_ids) & demoted):
+                    release_claim(state, claim, now, reason="target_rebound")
+                    released_any = True
+        if released_any or demoted or changed is None:
+            state.scheduler_epoch += 1
         old_coverage = dict(state.coverage)
         state.coverage = coverage
         # 授权跟着覆盖结论走：仍为 covered 的业务链路保留，作废的重议。
@@ -195,14 +233,24 @@ def rebind_target(
         }
         # BX-R4-02：记录目标身份，供 assert_target_fingerprint 做
         # "同目标换路径"前滚判定（target_forward_rolled）。
+        # DOC-PERF-02：完整旧覆盖快照（~1MB/次）不再内联进 hash-chain 事件，
+        # 否则每次 status 读取都要对其反序列化/深拷贝/重算 hash。事件只保留
+        # sha256 摘要与按状态计数；完整快照以摘要为键 append 到旁路文件，可审计可核对。
+        previous_coverage_digest = _archive_coverage_snapshot(state, old_coverage)
+        previous_coverage_counts: dict[str, int] = {}
+        for _status in old_coverage.values():
+            previous_coverage_counts[_status] = previous_coverage_counts.get(_status, 0) + 1
         self._append_event(
             state, "target_rebound", now,
             previous_target_fingerprint=previous,
             target_fingerprint=current,
             target_identity=target_identity(self.workspace_root),
+            git_tree_oid=current_tree,
+            manifest_digest=current_manifest_digest,
             reason=normalized,
             preserved_findings=len(state.findings),
-            previous_coverage=old_coverage,
+            previous_coverage_digest=previous_coverage_digest,
+            previous_coverage_counts=previous_coverage_counts,
             coverage_migration={**migration, "reinstated": reinstated},
             invalidated_units=sorted(demoted),
         )
@@ -210,6 +258,37 @@ def rebind_target(
         return state
 
     return self._mutate(operation)  # type: ignore[return-value]
+
+def _archive_coverage_snapshot(state: RunState, coverage: Mapping[str, str]) -> str:
+    """把完整覆盖快照 append 到旁路 JSONL，返回其 sha256 摘要（幂等：同摘要不重复写）。
+
+    旁路文件与 supervisor.json 同目录。写入失败必须抛错阻断 rebind，
+    否则事件里只剩摘要而无可核对的快照，属于证据丢失。
+    """
+    from core.supervisor_types.target_fingerprint import canonical_json
+    from .supervisor_models import PersistenceError
+
+    payload = {str(k): str(v) for k, v in sorted(coverage.items())}
+    digest = hashlib.sha256(canonical_json(payload)).hexdigest()
+    archive_hint = getattr(state, "_history_archive_path", None)
+    if not archive_hint:
+        raise PersistenceError("无法定位覆盖快照旁路归档目录，拒绝 rebind")
+    path = Path(archive_hint).with_name("supervisor.coverage-snapshots.jsonl")
+    try:
+        if path.is_symlink():
+            raise PersistenceError(f"拒绝写入符号链接: {path}")
+        if path.is_file():
+            with path.open("r", encoding="utf-8") as fh:
+                for line in fh:
+                    if digest in line[:80]:
+                        return digest
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"digest": digest, "coverage": payload}, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        raise PersistenceError(f"覆盖快照归档失败: {exc}") from exc
+    return digest
+
 
 def _rescan_changed_scopes(self, manifest: Path) -> set[str] | None:
     """本轮重扫判定的「字节已变 / 删除 / 重命名」scope 集合。
@@ -469,7 +548,6 @@ def _verification_precheck(
             raise InvalidTransition("旧 verification protocol 不能授予新执行资格")
         if state.active_claims:
             raise InvalidTransition("仍有 active worker，不能执行 Finding 验证")
-        self._assert_target_fingerprint(state, float(self._clock()))
         candidates = [
             item for item in state.findings
             if isinstance(item, dict) and finding in {
@@ -483,6 +561,11 @@ def _verification_precheck(
             raise InvalidCheckpoint(
                 f"finding key {'非唯一' if candidates else '不存在'}: {finding}"
             )
+        cand_unit = str(candidates[0].get("unit_id") or "").strip()
+        self._assert_target_fingerprint(
+            state, float(self._clock()),
+            scoped_units=((cand_unit,) if cand_unit else None),
+        )
         if request_id:
             previous = [
                 item for item in state.verification_runs

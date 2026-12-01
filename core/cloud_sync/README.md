@@ -53,6 +53,8 @@ flowchart TD
 | `SPEC.md` | 云端数据同步架构与安全加密设计规范文档 | 加密与脱敏规范 |
 | `sync_pull.py` | 增量拉取操作器，下载云端最新提炼的攻击特征与防御模式并合入本地 | `pull_cloud_updates` |
 | `sync_push.py` | 增量推送操作器，将本地脱敏后的成功防御经验加密推送至飞轮系统 | `push_local_lessons` |
+| `cloud_mcp_client.py` | 云端知识与文档 MCP 客户端封装 | `CloudMcpClient` |
+| `issue_uploader.py` | 脱敏诊断现场与问题工单打包上传器 | `upload_issue_bundle` |
 
 ---
 
@@ -60,3 +62,4 @@ flowchart TD
 
 1. **知情同意绝对先验 (Explicit Consent First)**：未经用户通过 `consent.py` 显式确认授权，严禁任何网络请求向公网外发数据。
 2. **源码物理零外发**：`sensitive_filter.py` 确保向云端推送的仅为抽象后的抽象语法模式与规则签名，严禁任何被测仓库的原生源代码落入上报报文。
+3. **凭据读取 fail-closed**：`flywheel_client.py::_stored_auth_token` 通过 `secure_atomic.read_regular_file` 读取凭据；符号链接、重解析点、非普通文件、超限或读取中变更均拒绝，不降级为跟随链接的读取。

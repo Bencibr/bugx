@@ -283,6 +283,10 @@ def reset_budget(
     next_budget = budget or self._configured_budget
 
     def operation(state: RunState, now: float) -> RunState:
+        from core.supervisor import lifecycle_state
+
+        if lifecycle_state.is_terminal(lifecycle_state.path_for(self.state_path)):
+            raise InvalidTransition("lifecycle 已封存，禁止重置预算续跑")
         if renew_wall_clock:
             bounded_budget = next_budget
         else:

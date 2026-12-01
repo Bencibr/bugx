@@ -7,30 +7,41 @@ global scope 写 ``~/.bugx/cloud-sync/state.sqlite3``。
 
 表：
 - ``sync_scope_state``     committed cursor / snapshot / remote_version（唯一键 account+scope+project）
-- ``sync_outbox``          operation 幂等（operation_id 主键）、重试、dead-letter
+- ``sync_outbox``          operation 幂等（operation_id 主键）、重试、dead-letter、resync 隔离
 - ``sync_inbox_snapshot``  staged → validated → imported / rejected 快照生命周期
 - ``sync_inbox_record``    每记录 payload + hash + 校验状态
 - ``sync_conflict``        同 version 不同 hash 等冲突队列
+- ``sync_resync_journal``  完整基线替换的持久 intent（prepared → quarantined →
+  ledger_committed → completed），保存 generation、baseline/import payload、
+  record states、旧 scope 指纹与受影响 outbox 行备份（D3）
+- ``sync_outbox_quarantine`` 被 resync 隔离的 pending/inflight 行与其原状态
 
-关键不变量（AD-008-02/05）：
+关键不变量（AD-008-02/05，D3）：
 - committed cursor 只在快照成功导入后随 ``inbox_commit_import`` 原子提交；
 - 相同 operation_id 重复 enqueue 不产生第二行、不改变已 acked 状态；
-- 不可重试错误或超过最大尝试次数进入 dead-letter，绝不静默丢弃。
+- 不可重试错误或超过最大尝试次数进入 dead-letter，绝不静默丢弃；
+- 未完成的全量基线替换只能存在于 journal（``prepared`` 不改任何事实/outbox），
+  任何 journal 处于非 completed 阶段时该 scope 的其它传输写入一律强阻断，
+  崩溃后由 journal 原样恢复，绝不留下半新半旧的传输状态。
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import json
 import os
+import re
 import sqlite3
 import urllib.parse
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
-STORE_SCHEMA_VERSION = 2
-OUTBOX_STATES = ("pending", "inflight", "acked", "dead_letter")
+STORE_SCHEMA_VERSION = 3
+OUTBOX_STATES = ("pending", "inflight", "acked", "dead_letter", "quarantined")
+RESYNC_STAGES = ("prepared", "quarantined", "ledger_committed", "completed")
+RESYNC_MODES = ("replace", "merge")
 SNAPSHOT_STATES = ("staged", "validated", "imported", "rejected")
 INBOX_RECORD_TYPES = (
     "patterns", "incidents", "tool_experience", "consumption_events", "tombstones",
@@ -38,6 +49,15 @@ INBOX_RECORD_TYPES = (
 CONFLICT_STATES = ("open", "resolved_local", "resolved_remote", "merged")
 DEFAULT_MAX_ATTEMPTS = 5
 _RETRY_BASE_SECONDS = 30
+_MANIFEST_HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
+# v2 库的 sync_outbox.state CHECK 不含 quarantined，必须整表重建；改名后的旧表在
+# 复制完成前保留原名副本，崩溃后重开可继续复制，绝不丢 outbox 行。
+_LEGACY_OUTBOX_TABLE = "sync_outbox_pre_v3"
+_OUTBOX_COLUMNS = (
+    "operation_id", "account_id", "scope", "project_id", "record_type", "record_id",
+    "local_version", "base_version", "payload_hash", "state", "attempts",
+    "next_retry_at", "last_error_code", "created_at", "updated_at", "acked_at",
+)
 
 
 class SyncStoreError(RuntimeError):
@@ -124,7 +144,7 @@ CREATE TABLE IF NOT EXISTS sync_outbox(
   local_version INTEGER NOT NULL DEFAULT 0,
   base_version INTEGER NOT NULL DEFAULT 0,
   payload_hash TEXT NOT NULL DEFAULT '',
-  state TEXT NOT NULL CHECK(state IN ('pending','inflight','acked','dead_letter')),
+  state TEXT NOT NULL CHECK(state IN ('pending','inflight','acked','dead_letter','quarantined')),
   attempts INTEGER NOT NULL DEFAULT 0,
   next_retry_at TEXT,
   last_error_code TEXT,
@@ -184,6 +204,41 @@ CREATE TABLE IF NOT EXISTS sync_record_state(
   remote_deleted INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL,
   PRIMARY KEY(account_id, scope, project_id, record_type, record_id));
+CREATE TABLE IF NOT EXISTS sync_resync_journal(
+  generation TEXT PRIMARY KEY,
+  account_id TEXT NOT NULL DEFAULT '',
+  scope TEXT NOT NULL,
+  project_id TEXT NOT NULL DEFAULT '',
+  mode TEXT NOT NULL CHECK(mode IN ('replace','merge')),
+  stage TEXT NOT NULL CHECK(stage IN ('prepared','quarantined','ledger_committed','completed')),
+  reason TEXT NOT NULL,
+  snapshot_id TEXT NOT NULL,
+  snapshot_version INTEGER NOT NULL,
+  cursor_before TEXT NOT NULL,
+  cursor_after TEXT NOT NULL,
+  snapshot_id_before TEXT NOT NULL DEFAULT '',
+  remote_version_before INTEGER NOT NULL DEFAULT 0,
+  expected_revision INTEGER NOT NULL,
+  expected_head_hash TEXT NOT NULL,
+  import_id TEXT NOT NULL UNIQUE,
+  manifest_hash TEXT NOT NULL,
+  baseline_json TEXT NOT NULL,
+  baseline_payload_hash TEXT NOT NULL,
+  import_payload_json TEXT NOT NULL,
+  import_payload_hash TEXT NOT NULL,
+  record_states_json TEXT NOT NULL,
+  record_states_hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  quarantined_at TEXT,
+  ledger_committed_at TEXT,
+  completed_at TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS sync_resync_one_active
+  ON sync_resync_journal(account_id, scope, project_id) WHERE stage <> 'completed';
+CREATE TABLE IF NOT EXISTS sync_outbox_quarantine(
+  operation_id TEXT PRIMARY KEY,
+  generation TEXT NOT NULL,
+  original_state TEXT NOT NULL CHECK(original_state IN ('pending','inflight')),
+  quarantined_at TEXT NOT NULL);
 """
 
 
@@ -225,12 +280,35 @@ class SyncStore:
                     f"sync store schema 版本更新({current} > {STORE_SCHEMA_VERSION})，"
                     "拒绝以旧代码写入"
                 )
+            # v2 库的 outbox.state CHECK 不接受 'quarantined'：整表重建前先改名保留
+            # 原表；复制用显式列名、以 OR IGNORE 幂等，崩溃后重开可继续，绝不丢行。
+            legacy = self._outbox_needs_rebuild()
+            if legacy:
+                self._conn.execute(
+                    f"ALTER TABLE sync_outbox RENAME TO {_LEGACY_OUTBOX_TABLE}"
+                )
             self._conn.executescript(_SCHEMA)
+            if legacy or self._table_exists(_LEGACY_OUTBOX_TABLE):
+                columns = ", ".join(_OUTBOX_COLUMNS)
+                self._conn.execute(
+                    f"INSERT OR IGNORE INTO sync_outbox({columns}) "
+                    f"SELECT {columns} FROM {_LEGACY_OUTBOX_TABLE}"
+                )
+                self._conn.execute(f"DROP TABLE {_LEGACY_OUTBOX_TABLE}")
             self._conn.execute(
                 "INSERT INTO sync_store_meta(key,value) VALUES('store_schema_version',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (str(STORE_SCHEMA_VERSION),),
             )
+
+    def _outbox_needs_rebuild(self) -> bool:
+        """按 DDL 文本（而非版本计数）判定 outbox.state 是否已允许隔离态。"""
+        if not self._table_exists("sync_outbox"):
+            return False
+        ddl = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='sync_outbox'"
+        ).fetchone()
+        return "quarantined" not in str(ddl[0] if ddl else "")
 
     def _table_exists(self, name: str) -> bool:
         return self._conn.execute(
@@ -298,6 +376,7 @@ class SyncStore:
             "outbox": {state: 0 for state in OUTBOX_STATES},
             "inbox": {state: 0 for state in SNAPSHOT_STATES},
             "conflicts": {state: 0 for state in CONFLICT_STATES},
+            "active_resync": None,
         }
         if not target.exists():
             return base
@@ -340,6 +419,17 @@ class SyncStore:
                     (account_id, scope, project_id),
                 ).fetchone()
                 base["scope_state"] = dict(row) if row else None
+                if "sync_resync_journal" in tables:
+                    # 未完成的基线替换是该 scope 当前最重要的传输事实，必须在
+                    # 只读诊断里可见（stage 停留在哪一步、generation 是什么）。
+                    active = conn.execute(
+                        "SELECT generation,stage,mode,reason,created_at "
+                        "FROM sync_resync_journal WHERE account_id=? AND scope=? "
+                        "AND project_id=? AND stage<>'completed' "
+                        "ORDER BY rowid DESC LIMIT 1",
+                        (account_id, scope, project_id),
+                    ).fetchone()
+                    base["active_resync"] = dict(active) if active else None
                 for table, key in (("sync_outbox", "outbox"),
                                    ("sync_inbox_snapshot", "inbox"),
                                    ("sync_conflict", "conflicts")):
@@ -369,6 +459,7 @@ class SyncStore:
         remote_version = _validate_nonnegative_int(remote_version, "remote_version")
         now = _now()
         with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             current = self._conn.execute(
                 "SELECT * FROM sync_scope_state WHERE account_id=? AND scope=? AND project_id=?",
                 (account_id, scope, project_id),
@@ -414,6 +505,7 @@ class SyncStore:
         remote_version = _validate_nonnegative_int(remote_version, "remote_version")
         now = _now()
         with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             current = self._conn.execute(
                 "SELECT remote_version FROM sync_scope_state "
                 "WHERE account_id=? AND scope=? AND project_id=?",
@@ -471,11 +563,15 @@ class SyncStore:
         all pending/acked outbox rows for this account/scope/project, then
         leaves an explicit empty scope row so the next pull is a baseline.
         Other accounts and scopes remain untouched.
+
+        存在未完成的全量基线替换 intent 时拒绝执行：journal 是恢复真相源，
+        绕过它清空传输状态会把 Ledger 侧已提交的 resync generation 变成孤儿。
         """
         _validate_scope(scope)
         if not isinstance(error_code, str) or not error_code.strip():
             raise SyncStoreError("error_code 必须是非空字符串")
         with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             self._conn.execute(
                 "DELETE FROM sync_inbox_record WHERE snapshot_id IN ("
                 "SELECT snapshot_id FROM sync_inbox_snapshot "
@@ -511,6 +607,387 @@ class SyncStore:
                  error_code.strip(), request_id),
             )
 
+    # ---- durable full-baseline resync journal（D3）----
+    # Ledger 与 sync store 是两个 SQLite 库，没有跨库物理原子；journal 因此是
+    # 恢复真相源：只有完整多页 baseline 通过逐页与总 manifest 双重校验后才允许
+    # 落 prepared，之后每推进一个阶段都单独可重放，任何阶段崩溃都不会留下
+    # 「半新半旧」的本地事实或丢失 pending outbox。
+    def _assert_no_active_resync_tx(self, account_id: str, scope: str,
+                                    project_id: str) -> None:
+        active = self._conn.execute(
+            "SELECT generation FROM sync_resync_journal "
+            "WHERE account_id=? AND scope=? AND project_id=? AND stage<>'completed' LIMIT 1",
+            (account_id, scope, project_id),
+        ).fetchone()
+        if active:
+            raise SyncStoreError(
+                f"scope 存在活跃 resync intent {active['generation']}，拒绝其它传输写入"
+            )
+
+    def has_active_resync(self, account_id: str, scope: str,
+                          project_id: str = "") -> bool:
+        _validate_scope(scope)
+        return self._conn.execute(
+            "SELECT 1 FROM sync_resync_journal WHERE account_id=? AND scope=? "
+            "AND project_id=? AND stage<>'completed' LIMIT 1",
+            (account_id, scope, project_id),
+        ).fetchone() is not None
+
+    def get_active_resync(self, account_id: str, scope: str,
+                          project_id: str = "") -> dict[str, Any] | None:
+        _validate_scope(scope)
+        row = self._conn.execute(
+            "SELECT * FROM sync_resync_journal WHERE account_id=? AND scope=? "
+            "AND project_id=? AND stage<>'completed' ORDER BY rowid DESC LIMIT 1",
+            (account_id, scope, project_id),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def get_resync(self, generation: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT * FROM sync_resync_journal WHERE generation=?", (generation,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    @staticmethod
+    def resync_payload_hash(payload: Any) -> str:
+        return "sha256:" + hashlib.sha256(
+            json_compact(payload).encode("utf-8")
+        ).hexdigest()
+
+    def get_resync_payload(self, generation: str) -> dict[str, Any]:
+        """反序列化并复核 journal 三段 payload；哈希/结构不符即强阻断。"""
+        journal = self.get_resync(generation)
+        if not journal:
+            raise SyncStoreError(f"resync journal 缺失: {generation}")
+        try:
+            baseline = json.loads(journal["baseline_json"])
+            import_payload = json.loads(journal["import_payload_json"])
+            record_states = json.loads(journal["record_states_json"])
+        except (TypeError, ValueError) as exc:
+            raise SyncStoreError(f"resync journal payload 损坏: {generation}") from exc
+        for value, expected, label in (
+            (baseline, journal["baseline_payload_hash"], "baseline"),
+            (import_payload, journal["import_payload_hash"], "import payload"),
+            (record_states, journal["record_states_hash"], "record states"),
+        ):
+            if self.resync_payload_hash(value) != expected:
+                raise SyncStoreError(f"resync {label} 哈希不一致: {generation}")
+        for label, value in (("baseline", baseline), ("import_payload", import_payload)):
+            if not isinstance(value, dict) or set(value) != set(INBOX_RECORD_TYPES) \
+                    or any(not isinstance(items, list) for items in value.values()):
+                raise SyncStoreError(f"resync {label} 结构损坏: {generation}")
+        if not isinstance(record_states, list):
+            raise SyncStoreError("resync record states 结构损坏")
+        if generation not in str(journal["import_id"]):
+            raise SyncStoreError(f"resync import_id 未绑定 generation: {generation}")
+        if not _MANIFEST_HASH_RE.fullmatch(str(journal["manifest_hash"])):
+            raise SyncStoreError(f"resync manifest_hash 无效: {generation}")
+        return {
+            "journal": journal,
+            "baseline": baseline,
+            "import_payload": import_payload,
+            "record_states": record_states,
+        }
+
+    def prepare_resync(self, *, account_id: str, scope: str, project_id: str,
+                       generation: str, mode: str, reason: str, snapshot_id: str,
+                       snapshot_version: int, cursor_before: str, cursor_after: str,
+                       snapshot_id_before: str = "", remote_version_before: int = 0,
+                       expected_revision: int, expected_head_hash: str,
+                       import_id: str, manifest_hash: str,
+                       baseline: dict[str, list[dict[str, Any]]],
+                       import_payload: dict[str, list[dict[str, Any]]],
+                       record_states: list[dict[str, Any]]) -> dict[str, Any]:
+        """持久化一份已完整校验的基线替换计划；本阶段不删任何本地事实。"""
+        _validate_scope(scope)
+        if mode not in RESYNC_MODES:
+            raise SyncStoreError("resync mode 必须是 replace 或 merge")
+        if not generation or generation not in import_id:
+            raise SyncStoreError("resync generation/import_id 绑定无效")
+        if not snapshot_id or not reason:
+            raise SyncStoreError("resync snapshot_id/reason 不能为空")
+        if not all(isinstance(value, str) for value in (
+            generation, cursor_before, cursor_after, snapshot_id_before,
+            expected_head_hash, manifest_hash, import_id,
+        )):
+            raise SyncStoreError("resync cursor/hash 字段必须是字符串")
+        if not _MANIFEST_HASH_RE.fullmatch(manifest_hash):
+            raise SyncStoreError("resync manifest_hash 必须是规范 SHA-256")
+        snapshot_version = _validate_nonnegative_int(snapshot_version, "snapshot_version")
+        remote_version_before = _validate_nonnegative_int(
+            remote_version_before, "remote_version_before")
+        expected_revision = _validate_nonnegative_int(expected_revision, "expected_revision")
+        for label, value in (("baseline", baseline), ("import_payload", import_payload)):
+            if not isinstance(value, dict) or set(value) != set(INBOX_RECORD_TYPES) \
+                    or any(not isinstance(items, list) for items in value.values()):
+                raise SyncStoreError(f"resync {label} 结构无效")
+            for items in value.values():
+                for item in items:
+                    if not isinstance(item, dict):
+                        raise SyncStoreError(f"resync {label} 记录必须是对象")
+        if not isinstance(record_states, list):
+            raise SyncStoreError("resync record_states 必须是数组")
+        for item in record_states:
+            if not isinstance(item, dict) or not item.get("record_type") \
+                    or not item.get("record_id"):
+                raise SyncStoreError("resync record_states 记录缺少 record_type/record_id")
+        try:
+            baseline_json = json_compact(baseline)
+            import_json = json_compact(import_payload)
+            states_json = json_compact(record_states)
+        except (TypeError, ValueError) as exc:
+            raise SyncStoreError("resync payload 无法规范化序列化") from exc
+        now = _now()
+        with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
+            current = self._conn.execute(
+                "SELECT * FROM sync_scope_state WHERE account_id=? AND scope=? AND project_id=?",
+                (account_id, scope, project_id),
+            ).fetchone()
+            actual_cursor = str(current["committed_cursor"]) if current else ""
+            actual_snapshot = str(current["committed_snapshot_id"]) if current else ""
+            actual_version = int(current["remote_version"]) if current else 0
+            if (actual_cursor, actual_snapshot, actual_version) != (
+                    cursor_before, snapshot_id_before, remote_version_before):
+                raise SyncStoreError(
+                    "resync 拉取期间 scope 传输状态已变化，拒绝以旧基线覆盖"
+                )
+            self._conn.execute(
+                "INSERT INTO sync_resync_journal("
+                "generation,account_id,scope,project_id,mode,stage,reason,snapshot_id,"
+                "snapshot_version,cursor_before,cursor_after,snapshot_id_before,"
+                "remote_version_before,expected_revision,expected_head_hash,import_id,"
+                "manifest_hash,baseline_json,baseline_payload_hash,import_payload_json,"
+                "import_payload_hash,record_states_json,record_states_hash,created_at) "
+                # 24 columns: 23 bound parameters + the literal 'prepared' stage.
+                "VALUES(?,?,?,?,?,'prepared',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    generation, account_id, scope, project_id, mode, reason, snapshot_id,
+                    snapshot_version, cursor_before, cursor_after, snapshot_id_before,
+                    remote_version_before, expected_revision, expected_head_hash,
+                    import_id, manifest_hash, baseline_json,
+                    self.resync_payload_hash(baseline), import_json,
+                    self.resync_payload_hash(import_payload), states_json,
+                    self.resync_payload_hash(record_states), now,
+                ),
+            )
+        return self.get_resync(generation) or {}
+
+    def quarantine_resync(self, generation: str) -> dict[str, Any]:
+        """把受影响 pending/inflight 行改为可观察隔离态；不删除、不丢 payload 意图。"""
+        now = _now()
+        with self._tx():
+            journal = self._conn.execute(
+                "SELECT * FROM sync_resync_journal WHERE generation=?", (generation,)
+            ).fetchone()
+            if not journal:
+                raise SyncStoreError(f"resync journal 缺失: {generation}")
+            if journal["stage"] not in {"prepared", "quarantined"}:
+                raise SyncStoreError(
+                    f"resync {generation} 当前阶段不能隔离: {journal['stage']}")
+            rows = self._conn.execute(
+                "SELECT operation_id,state FROM sync_outbox WHERE account_id=? AND scope=? "
+                "AND project_id=? AND state IN ('pending','inflight')",
+                (journal["account_id"], journal["scope"], journal["project_id"]),
+            ).fetchall()
+            for row in rows:
+                previous = self._conn.execute(
+                    "SELECT generation FROM sync_outbox_quarantine WHERE operation_id=?",
+                    (row["operation_id"],),
+                ).fetchone()
+                if previous and previous["generation"] != generation:
+                    raise SyncStoreError(
+                        f"operation {row['operation_id']} 已被其它 resync 隔离")
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO sync_outbox_quarantine("
+                    "operation_id,generation,original_state,quarantined_at) VALUES(?,?,?,?)",
+                    (row["operation_id"], generation, row["state"], now),
+                )
+                self._conn.execute(
+                    # 隔离必须是「可完整撤销」的状态：只改 state，不碰 updated_at /
+                    # last_error_code，否则 abort 或 merge 完成后 pending 行不再是
+                    # 原字节，违反失败零丢失契约。隔离时间由 quarantine 表记录。
+                    "UPDATE sync_outbox SET state='quarantined' WHERE operation_id=? "
+                    "AND state IN ('pending','inflight')",
+                    (row["operation_id"],),
+                )
+            self._conn.execute(
+                "UPDATE sync_resync_journal SET stage='quarantined',"
+                "quarantined_at=COALESCE(quarantined_at,?) WHERE generation=?",
+                (now, generation),
+            )
+            total = self._conn.execute(
+                "SELECT COUNT(*) FROM sync_outbox_quarantine WHERE generation=?",
+                (generation,),
+            ).fetchone()[0]
+        return {"generation": generation, "quarantined": int(total)}
+
+    def mark_resync_ledger_committed(self, generation: str) -> None:
+        """Ledger 事务已持久：推进 journal 阶段（幂等）。"""
+        with self._tx():
+            changed = self._conn.execute(
+                "UPDATE sync_resync_journal SET stage='ledger_committed',"
+                "ledger_committed_at=COALESCE(ledger_committed_at,?) "
+                "WHERE generation=? AND stage IN ('quarantined','ledger_committed')",
+                (_now(), generation),
+            ).rowcount
+            if not changed:
+                raise SyncStoreError(f"resync {generation} 不能标记 ledger_committed")
+
+    def abort_resync(self, generation: str, *, reason: str) -> dict[str, Any]:
+        """放弃未提交 Ledger 的 intent：恢复隔离行原状态并清除 journal。
+
+        只允许在 ``prepared``/``quarantined`` 阶段中止。一旦 Ledger 已提交，
+        journal 只能向前完成（``ledger_committed`` 之后本地事实已是新基线，
+        回滚 intent 会伪造出「旧事实还在」的假象）。
+        """
+        if not isinstance(reason, str) or not reason.strip():
+            raise SyncStoreError("abort reason 必须是非空字符串")
+        with self._tx():
+            journal = self._conn.execute(
+                "SELECT * FROM sync_resync_journal WHERE generation=?", (generation,)
+            ).fetchone()
+            if not journal:
+                raise SyncStoreError(f"resync journal 缺失: {generation}")
+            if journal["stage"] not in {"prepared", "quarantined"}:
+                raise SyncStoreError(
+                    f"resync {generation} 阶段 {journal['stage']} 不可中止")
+            restored = self._conn.execute(
+                # 逐字节还原：quarantine 只改 state，因此这里也只还原 state，
+                # 中止后的 pending 行与隔离前完全一致（不丢任何上传意图）。
+                "UPDATE sync_outbox SET state=(SELECT original_state FROM "
+                "sync_outbox_quarantine q WHERE q.operation_id=sync_outbox.operation_id "
+                "AND q.generation=?) "
+                "WHERE state='quarantined' AND operation_id IN ("
+                "SELECT operation_id FROM sync_outbox_quarantine WHERE generation=?)",
+                (generation, generation),
+            ).rowcount
+            self._conn.execute(
+                "DELETE FROM sync_outbox_quarantine WHERE generation=?", (generation,)
+            )
+            self._conn.execute(
+                "DELETE FROM sync_resync_journal WHERE generation=?", (generation,)
+            )
+            self._conn.execute(
+                "INSERT INTO sync_scope_state(account_id,scope,project_id,"
+                "last_error_code) VALUES(?,?,?,?) "
+                "ON CONFLICT(account_id,scope,project_id) DO UPDATE SET "
+                "last_error_code=excluded.last_error_code",
+                (journal["account_id"], journal["scope"], journal["project_id"],
+                 reason.strip()),
+            )
+        return {"generation": generation, "restored": restored, "reason": reason.strip()}
+
+    def count_quarantined_operations(self, generation: str) -> int:
+        return int(self._conn.execute(
+            "SELECT COUNT(*) FROM sync_outbox_quarantine WHERE generation=?",
+            (generation,),
+        ).fetchone()[0])
+
+    def commit_resync(self, generation: str) -> dict[str, Any]:
+        """Ledger 提交持久后，单事务替换传输状态并完成 journal。
+
+        同一事务内复核 generation 与「旧 scope 未被替换」栅栏、保留 baseline
+        journal 作为恢复真相、清理旧传输元数据、提交新 cursor/version，并按
+        mode 收敛隔离行（merge 恢复 pending；replace 转 dead-letter 留痕）。
+        """
+        now = _now()
+        with self._tx():
+            payload = self.get_resync_payload(generation)
+            journal = payload["journal"]
+            if journal["stage"] == "completed":
+                return self.get_scope_state(
+                    journal["account_id"], journal["scope"],
+                    journal["project_id"]) or {}
+            if journal["stage"] != "ledger_committed":
+                raise SyncStoreError(f"resync {generation} 尚未提交 Ledger")
+            params = (journal["account_id"], journal["scope"], journal["project_id"])
+            current = self._conn.execute(
+                "SELECT * FROM sync_scope_state WHERE account_id=? AND scope=? AND project_id=?",
+                params,
+            ).fetchone()
+            actual_cursor = str(current["committed_cursor"]) if current else ""
+            actual_snapshot = str(current["committed_snapshot_id"]) if current else ""
+            actual_version = int(current["remote_version"]) if current else 0
+            if (actual_cursor, actual_snapshot, actual_version) != (
+                    str(journal["cursor_before"]), str(journal["snapshot_id_before"]),
+                    int(journal["remote_version_before"] or 0)):
+                raise SyncStoreError(
+                    f"resync {generation} 提交期间旧 scope 状态已被替换，拒绝覆盖新状态")
+            self._conn.execute(
+                "DELETE FROM sync_inbox_record WHERE snapshot_id IN ("
+                "SELECT snapshot_id FROM sync_inbox_snapshot "
+                "WHERE account_id=? AND scope=? AND project_id=?)",
+                params,
+            )
+            self._conn.execute(
+                "DELETE FROM sync_inbox_snapshot "
+                "WHERE account_id=? AND scope=? AND project_id=?", params)
+            self._conn.execute(
+                "DELETE FROM sync_record_state WHERE account_id=? AND scope=? AND project_id=?",
+                params,
+            )
+            self._conn.execute(
+                "DELETE FROM sync_conflict WHERE account_id=? AND scope=? AND project_id=?",
+                params,
+            )
+            self._upsert_record_states_tx(*params, payload["record_states"], now)
+            # resync 由服务端明确判定旧 cursor/version 不可恢复后触发：基线版本即
+            # 新真相，直接置位（不按 MAX 抬高），旧值只作为上面的 scope 栅栏依据。
+            remote_version = int(journal["snapshot_version"] or 0)
+            self._conn.execute(
+                "INSERT INTO sync_scope_state(account_id,scope,project_id,committed_cursor,"
+                "committed_snapshot_id,remote_version,last_success_at,last_error_code,"
+                "last_request_id,protocol_version) VALUES(?,?,?,?,?,?,?,NULL,NULL,2) "
+                "ON CONFLICT(account_id,scope,project_id) DO UPDATE SET "
+                "committed_cursor=excluded.committed_cursor,"
+                "committed_snapshot_id=excluded.committed_snapshot_id,"
+                "remote_version=excluded.remote_version,"
+                "last_success_at=excluded.last_success_at,"
+                "last_error_code=NULL,last_request_id=NULL",
+                (*params, str(journal["cursor_after"]), str(journal["snapshot_id"]),
+                 remote_version, now),
+            )
+            if str(journal["mode"]) == "merge":
+                # 本地事实未被替换，pending 上传意图逐字节原样恢复（含此前的
+                # last_error_code/updated_at），因此只还原 state。
+                self._conn.execute(
+                    "UPDATE sync_outbox SET state=(SELECT original_state FROM "
+                    "sync_outbox_quarantine q WHERE q.operation_id=sync_outbox.operation_id "
+                    "AND q.generation=?) "
+                    "WHERE state='quarantined' AND operation_id IN ("
+                    "SELECT operation_id FROM sync_outbox_quarantine WHERE generation=?)",
+                    (generation, generation),
+                )
+            else:
+                # 本地事实已由权威基线替换：隔离行进入可治理的 dead-letter，
+                # 保留留痕且不静默丢弃（list_dead_letters/purge 均可达）。
+                self._conn.execute(
+                    "UPDATE sync_outbox SET state='dead_letter',last_error_code="
+                    "'SYNC_RESYNC_SUPERSEDED',updated_at=? WHERE state='quarantined' "
+                    "AND operation_id IN ("
+                    "SELECT operation_id FROM sync_outbox_quarantine WHERE generation=?)",
+                    (now, generation),
+                )
+            self._conn.execute(
+                "DELETE FROM sync_outbox_quarantine WHERE generation=?", (generation,)
+            )
+            self._conn.execute(
+                "UPDATE sync_resync_journal SET stage='completed',completed_at=? "
+                "WHERE generation=? AND stage='ledger_committed'",
+                (now, generation),
+            )
+            # journal 保存完整 baseline payload，只保留每个 scope 最近一次已完成
+            # 记录作为恢复真相，历史行物理删除，避免无界磁盘增长。
+            self._conn.execute(
+                "DELETE FROM sync_resync_journal WHERE account_id=? AND scope=? "
+                "AND project_id=? AND stage='completed' AND generation<>?",
+                (*params, generation),
+            )
+        return self.get_scope_state(
+            journal["account_id"], journal["scope"], journal["project_id"]) or {}
+
     # ---- per-record remote metadata ----
     def get_record_state(self, account_id: str, scope: str,
                          project_id: str, record_type: str,
@@ -545,12 +1022,8 @@ class SyncStore:
         if not records:
             return
         now = _now()
-        for item in records:
-            record_type = str(item.get("record_type") or "")
-            record_id = str(item.get("record_id") or "")
-            if not record_type or not record_id:
-                raise SyncStoreError("远端记录元数据缺少 record_type/record_id")
-        with self._conn:
+        with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             self._upsert_record_states_tx(account_id, scope, project_id, records, now)
 
     def clear_record_state(self, account_id: str, scope: str,
@@ -566,7 +1039,8 @@ class SyncStore:
         if not record_type or not record_id:
             raise SyncStoreError("清除记录元数据缺少 record_type/record_id")
         deleted = 0
-        with self._conn:
+        with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             for alias in _record_type_aliases(record_type):
                 deleted += self._conn.execute(
                     "DELETE FROM sync_record_state "
@@ -624,6 +1098,7 @@ class SyncStore:
         base_version = _validate_nonnegative_int(base_version, "base_version")
         now = _now()
         with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             existing = self._conn.execute(
                 "SELECT * FROM sync_outbox WHERE operation_id=?", (operation_id,)
             ).fetchone()
@@ -703,7 +1178,15 @@ class SyncStore:
         return [dict(r) for r in rows]
 
     def outbox_mark_inflight(self, operation_id: str) -> None:
-        with self._conn:
+        with self._tx():
+            row = self._conn.execute(
+                "SELECT account_id,scope,project_id FROM sync_outbox WHERE operation_id=?",
+                (operation_id,),
+            ).fetchone()
+            if not row:
+                raise SyncStoreError(f"operation 不存在: {operation_id}")
+            self._assert_no_active_resync_tx(
+                row["account_id"], row["scope"], row["project_id"])
             changed = self._conn.execute(
                 "UPDATE sync_outbox SET state='inflight',updated_at=? "
                 "WHERE operation_id=? AND state IN ('pending','inflight')",
@@ -721,13 +1204,16 @@ class SyncStore:
         但保留 ``last_error_code`` 作为诊断证据。
         """
         now = _now()
-        with self._conn:
+        with self._tx():
             row = self._conn.execute(
-                "SELECT state FROM sync_outbox WHERE operation_id=?",
+                "SELECT state,account_id,scope,project_id FROM sync_outbox "
+                "WHERE operation_id=?",
                 (operation_id,),
             ).fetchone()
             if not row:
                 raise SyncStoreError(f"operation 不存在: {operation_id}")
+            self._assert_no_active_resync_tx(
+                row["account_id"], row["scope"], row["project_id"])
             if row["state"] != "dead_letter":
                 raise SyncStoreError(
                     f"operation {operation_id} 状态 {row['state']} 不是 dead_letter，不能重放"
@@ -744,13 +1230,15 @@ class SyncStore:
         if remote_version is not None:
             remote_version = _validate_nonnegative_int(remote_version, "remote_version")
         now = _now()
-        with self._conn:
+        with self._tx():
             row = self._conn.execute(
                 "SELECT state,account_id,scope,project_id FROM sync_outbox "
                 "WHERE operation_id=?", (operation_id,),
             ).fetchone()
             if not row:
                 raise SyncStoreError(f"operation 不存在: {operation_id}")
+            self._assert_no_active_resync_tx(
+                row["account_id"], row["scope"], row["project_id"])
             if row["state"] in {"dead_letter"}:
                 raise SyncStoreError(f"operation {operation_id} 已进入 dead_letter，不能 ack")
             changed = self._conn.execute(
@@ -784,7 +1272,8 @@ class SyncStore:
         """
         _validate_scope(scope)
         remote_version = _validate_nonnegative_int(remote_version, "remote_version")
-        with self._conn:
+        with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             self._conn.execute(
                 "INSERT INTO sync_scope_state(account_id,scope,project_id,"
                 "remote_version,protocol_version) VALUES(?,?,?,?,2) "
@@ -807,7 +1296,10 @@ class SyncStore:
             return self._conn.execute(
                 "UPDATE sync_outbox SET state='pending',next_retry_at=?,"
                 "last_error_code=?,updated_at=? "
-                "WHERE state='inflight' AND updated_at<?",
+                "WHERE state='inflight' AND updated_at<? AND NOT EXISTS ("
+                "SELECT 1 FROM sync_resync_journal j WHERE j.account_id=sync_outbox.account_id "
+                "AND j.scope=sync_outbox.scope AND j.project_id=sync_outbox.project_id "
+                "AND j.stage<>'completed')",
                 (now, error_code, now, cutoff),
             ).rowcount
 
@@ -816,12 +1308,14 @@ class SyncStore:
                     max_attempts: int | None = DEFAULT_MAX_ATTEMPTS) -> dict[str, Any]:
         """可重试错误按退避排队；网络故障可保持 pending 等待恢复。"""
         now = _now()
-        with self._conn:
+        with self._tx():
             row = self._conn.execute(
                 "SELECT * FROM sync_outbox WHERE operation_id=?", (operation_id,)
             ).fetchone()
             if not row:
                 raise SyncStoreError(f"operation 不存在: {operation_id}")
+            self._assert_no_active_resync_tx(
+                row["account_id"], row["scope"], row["project_id"])
             if row["state"] not in {"pending", "inflight"}:
                 raise SyncStoreError(
                     f"operation {operation_id} 状态 {row['state']} 不能重试或进入 dead_letter"
@@ -909,7 +1403,8 @@ class SyncStore:
             raise SyncStoreError(f"inbox 含未知 record type: {', '.join(sorted(unknown_types))}")
         now = _now()
         total = 0
-        with self._conn:
+        with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             existing = self._conn.execute(
                 "SELECT * FROM sync_inbox_snapshot WHERE snapshot_id=?",
                 (snapshot_id,),
@@ -1020,13 +1515,15 @@ class SyncStore:
         return [dict(r) for r in rows]
 
     def inbox_mark_validated(self, snapshot_id: str) -> None:
-        with self._conn:
+        with self._tx():
             snap = self._conn.execute(
-                "SELECT state FROM sync_inbox_snapshot WHERE snapshot_id=?",
-                (snapshot_id,),
+                "SELECT state,account_id,scope,project_id FROM sync_inbox_snapshot "
+                "WHERE snapshot_id=?", (snapshot_id,),
             ).fetchone()
             if not snap:
                 raise SyncStoreError(f"snapshot 不存在: {snapshot_id}")
+            self._assert_no_active_resync_tx(
+                snap["account_id"], snap["scope"], snap["project_id"])
             invalid = self._conn.execute(
                 "SELECT record_type,record_id,validation_state FROM sync_inbox_record "
                 "WHERE snapshot_id=? AND validation_state NOT IN ('staged','validated')",
@@ -1078,6 +1575,7 @@ class SyncStore:
         remote_version = _validate_nonnegative_int(remote_version, "remote_version")
         now = _now()
         with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             snap = self._conn.execute(
                 "SELECT * FROM sync_inbox_snapshot WHERE snapshot_id=?",
                 (snapshot_id,),
@@ -1239,7 +1737,7 @@ class SyncStore:
         if resolution not in ("resolved_local", "resolved_remote", "merged"):
             raise SyncStoreError(f"非法冲突解决状态: {resolution}")
         now = _now()
-        with self._conn:
+        with self._tx():
             conflict_row = self._conn.execute(
                 "SELECT account_id,scope,project_id,record_type,record_id,remote_version,remote_hash "
                 "FROM sync_conflict WHERE conflict_id=? AND state='open'",
@@ -1247,6 +1745,9 @@ class SyncStore:
             ).fetchone()
             if not conflict_row:
                 raise SyncStoreError(f"冲突 {conflict_id} 不存在或已解决")
+            self._assert_no_active_resync_tx(
+                conflict_row["account_id"], conflict_row["scope"],
+                conflict_row["project_id"])
             changed = self._conn.execute(
                 "UPDATE sync_conflict SET state=?,resolved_at=?,resolver_identity=? "
                 "WHERE conflict_id=? AND state='open'",
@@ -1278,6 +1779,33 @@ class SyncStore:
                          conflict_row["project_id"], alias, conflict_row["record_id"]),
                     )
 
+    def _close_converged_conflict_tx(self, now: str, resolver_identity: str, *,
+                                     conflict_id: str = "",
+                                     account_id: str = "", scope: str = "",
+                                     project_id: str = "", record_type: str = "",
+                                     record_id: str = "") -> int:
+        """按 conflict_id 或 scope+record 身份关闭一个 open 冲突（单条 UPDATE）。
+
+        resolve 与 prune 两条收敛路径共用同一份语义，避免各写一份 SQL：
+        只允许从 ``open`` 迁移，重复收敛恒为幂等 0 行。
+        """
+        if conflict_id:
+            clause = "conflict_id=?"
+            params: list[Any] = [conflict_id]
+        else:
+            record_types = _record_type_aliases(record_type)
+            placeholders = ",".join("?" for _ in record_types)
+            clause = (
+                "account_id=? AND scope=? AND project_id=? AND record_id=? "
+                f"AND record_type IN ({placeholders})"
+            )
+            params = [account_id, scope, project_id, record_id, *record_types]
+        return self._conn.execute(
+            "UPDATE sync_conflict SET state='resolved_remote',resolved_at=?,"
+            "resolver_identity=? WHERE " + clause + " AND state='open'",
+            [now, resolver_identity, *params],
+        ).rowcount
+
     def resolve_remote_conflicts(self, account_id: str, scope: str,
                                  project_id: str,
                                  records: list[dict[str, Any]], *,
@@ -1294,17 +1822,10 @@ class SyncStore:
         _validate_scope(scope)
         if not records:
             return 0
-        aliases = {
-            "pattern": ("pattern", "patterns"),
-            "patterns": ("pattern", "patterns"),
-            "incident": ("incident", "incidents"),
-            "incidents": ("incident", "incidents"),
-            "tool": ("tool", "tool_experience"),
-            "tool_experience": ("tool", "tool_experience"),
-        }
         changed_total = 0
         now = _now()
-        with self._conn:
+        with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             for item in records:
                 record_type = str(item.get("record_type") or "")
                 record_id = str(item.get("record_id") or "")
@@ -1319,7 +1840,7 @@ class SyncStore:
                 remote_hash = str(item.get("remote_hash") or "")
                 if remote_version <= 0 and not remote_hash:
                     continue
-                record_types = aliases.get(record_type, (record_type,))
+                record_types = _record_type_aliases(record_type)
                 placeholders = ",".join("?" for _ in record_types)
                 params: list[Any] = [
                     now, resolver_identity, account_id, scope, project_id,
@@ -1353,7 +1874,8 @@ class SyncStore:
         """
         _validate_scope(scope)
         now = _now()
-        with self._conn:
+        with self._tx():
+            self._assert_no_active_resync_tx(account_id, scope, project_id)
             open_conflicts = self._conn.execute(
                 "SELECT conflict_id, record_type, record_id, local_version, remote_version, "
                 "local_hash, remote_hash, reason FROM sync_conflict "
@@ -1365,14 +1887,6 @@ class SyncStore:
 
             states = self.get_record_states(account_id, scope, project_id)
             pruned = 0
-            aliases = {
-                "pattern": ("pattern", "patterns"),
-                "patterns": ("pattern", "patterns"),
-                "incident": ("incident", "incidents"),
-                "incidents": ("incident", "incidents"),
-                "tool": ("tool", "tool_experience"),
-                "tool_experience": ("tool", "tool_experience"),
-            }
             for conf in open_conflicts:
                 cid = conf["conflict_id"]
                 rtype = conf["record_type"]
@@ -1383,16 +1897,12 @@ class SyncStore:
                 reason = conf["reason"] or ""
 
                 if c_lhash and c_rhash and c_lhash == c_rhash:
-                    self._conn.execute(
-                        "UPDATE sync_conflict SET state='resolved_remote', resolved_at=?, resolver_identity=? "
-                        "WHERE conflict_id=? AND state='open'",
-                        (now, resolver_identity, cid),
-                    )
-                    pruned += 1
+                    pruned += self._close_converged_conflict_tx(
+                        now, resolver_identity, conflict_id=cid)
                     continue
 
                 curr_state = None
-                for alias in aliases.get(rtype, (rtype,)):
+                for alias in _record_type_aliases(rtype):
                     if (alias, rid) in states:
                         curr_state = states[(alias, rid)]
                         break
@@ -1400,22 +1910,16 @@ class SyncStore:
                     curr_rver = int(curr_state.get("remote_version") or 0)
                     curr_rhash = curr_state.get("remote_hash") or ""
                     if (reason == "stale_version" and curr_rver >= c_rver) or (c_lhash and curr_rhash == c_lhash):
-                        self._conn.execute(
-                            "UPDATE sync_conflict SET state='resolved_remote', resolved_at=?, resolver_identity=? "
-                            "WHERE conflict_id=? AND state='open'",
-                            (now, resolver_identity, cid),
-                        )
-                        pruned += 1
+                        pruned += self._close_converged_conflict_tx(
+                            now, resolver_identity, conflict_id=cid)
             return pruned
 
 
 
 # ---- 小工具（避免循环依赖 cloud_schema）----
 def json_canonical(value: Any) -> str:
-    import json
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 def json_compact(value: Any) -> str:
-    import json
     return json.dumps(value, ensure_ascii=False, sort_keys=False, separators=(",", ":"))

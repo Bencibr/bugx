@@ -213,12 +213,20 @@ def load_lock(lock_path: Path) -> dict:
                 f"lock server {server} 的 package 必须带生态前缀（npm:/pypi:）: {package!r}"
             )
         ecosystem, package_name = match.group(1), match.group(2)
+        args = meta.get("args")
+        if args is not None:
+            if not isinstance(args, list) or not args or any(
+                not isinstance(item, str) or not item.strip() for item in args
+            ):
+                raise McpRuntimeError(
+                    f"lock server {server} 的 args 必须是非空字符串数组"
+                )
         if ecosystem == ECOSYSTEM_NPM:
             if package not in packages:
                 raise McpRuntimeError(
                     f"lock server {server} 引用了未锁定的包: {package!r}"
                 )
-            unknown = sorted(set(meta) - {"package", "enabled", "disabled_reason"})
+            unknown = sorted(set(meta) - {"package", "enabled", "args", "disabled_reason"})
             if unknown:
                 raise McpRuntimeError(
                     f"lock server {server} 含未知字段: {', '.join(unknown)}"
@@ -229,14 +237,6 @@ def load_lock(lock_path: Path) -> dict:
                 raise McpRuntimeError(
                     f"lock server {server} 含未知字段: {', '.join(unknown)}"
                 )
-            args = meta.get("args")
-            if args is not None:
-                if not isinstance(args, list) or not args or any(
-                    not isinstance(item, str) or not item.strip() for item in args
-                ):
-                    raise McpRuntimeError(
-                        f"lock server {server} 的 args 必须是非空字符串数组"
-                    )
             entry = meta.get("entry")
             if (
                 not isinstance(entry, str) or not entry

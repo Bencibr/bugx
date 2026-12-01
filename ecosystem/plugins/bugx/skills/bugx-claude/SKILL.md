@@ -39,7 +39,7 @@ bugx engine path --name contracts/bugx-runtime-contract.md   # 342 行，claim/r
 |---|---|---|
 | 门禁单选 | `AskUserQuestion` | 生命周期门禁 `multiSelect=false`；`question_id=tooling:batch` 必须 `multiSelect=true` |
 | Worker 并发 | `Task` / 原生 subagent | `subagent_type="bugx-worker"`；**不要传 `process_pid`** |
-| 协议通道 | `bugx-supervisor` MCP（host）+ `bugx-supervisor-worker` MCP（worker） | 两个 server 角色分离，host 持 `controller.lock` 单例 |
+| 协议通道 | `bugx-supervisor` MCP（host）+ `bugx-supervisor-worker` MCP（worker） | 两个 server 角色分离，host 通道经 `hosts.json` 并发注册 |
 | MCP 配置 | `.mcp.json`（项目级）+ `.claude/mcp.json`（镜像） | `container_key=mcpServers` |
 | 无头调用 | `claude -p <prompt>` | 自治加 `--output-format json --permission-mode bypassPermissions` |
 | 断点续跑 | `claude --resume <session>` | |
@@ -171,7 +171,7 @@ bugx supervisor rpc --root . --role worker --tool bugx_supervisor_claim \
 顺序：`claim` → `worker_start` → `run_sandboxed_probe` → `checkpoint`。
 `run_sandboxed_probe` 必须原样带 claim 返回的 `lease_id` + `execution_id`。
 
-**注意**：`--role host` 拿不到主控租约（fail-closed，非缺陷），host 写操作走宿主 MCP。
+**注意**：`supervisor rpc --role host` 证明的是 RPC 子进程自己那条通道，不代表当前宿主会话已加载；host 写操作走宿主 MCP。
 
 ### 坑 7：cycle-review 字段格式
 

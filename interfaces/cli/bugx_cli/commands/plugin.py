@@ -295,14 +295,23 @@ def _remove_owned_record(
     preserved: list[str],
     backup_dir: Path | None = None,
     force: bool = False,
+    retained_paths: frozenset[str] = frozenset(),
 ) -> None:
-    """Remove only recorded files unless the caller enables forced cleanup."""
+    """Remove only recorded files unless the caller enables forced cleanup.
+
+    ``retained_paths`` 是其它**保留**宿主仍登记的路径（物理共用入口，例如
+    ``.github/agents/bugx.agent.md`` 由 FunIDE 与 GitHub Copilot 共用）：删除会让
+    保留宿主的入口缺失，因此一律保留并如实报告。
+    """
     if not isinstance(record, dict):
         return
     relative = record.get("path")
     expected = record.get("sha256")
     if not isinstance(relative, str) or not isinstance(expected, str):
         preserved.append(f"{relative or '<unknown>'}（清单缺少哈希）")
+        return
+    if relative in retained_paths:
+        preserved.append(f"{relative}（仍由其它保留宿主使用）")
         return
     target = _safe_record_target(root, relative)
     if target.is_symlink():
@@ -373,6 +382,7 @@ def _sweep_unrecorded_host_entry(
     root: Path, adapter, removed: list[str], preserved: list[str],
     backup_dir: Path | None = None,
     force: bool = False,
+    retained_paths: frozenset[str] = frozenset(),
 ) -> None:
     """无安装记录的宿主入口：按当前渲染模板比对清理（0.6.79）。
 
@@ -380,11 +390,15 @@ def _sweep_unrecorded_host_entry(
     没有记录的宿主（旧版本安装或登记丢失），入口文件内容与当前模板渲染
     逐字一致才认定为 BugX 自有并删除；有出入一律保留并报告，不冒充归属。
     启用 `--force` 后，才对已识别但内容已变化的目标进行强制备份并删除。
+    ``retained_paths`` 中仍被其它保留宿主登记的物理共用入口一律跳过。
     """
     if adapter.name not in _SWEEPABLE_SKILL_ADAPTERS:
         return
 
     def _sweep_rendered(relative: str, rendered: str) -> None:
+        if relative in retained_paths:
+            preserved.append(f"{relative}（仍由其它保留宿主使用）")
+            return
         target = root / relative
         if target.is_symlink() or not target.is_file():
             return
@@ -1121,6 +1135,10 @@ def _absolute_entry_is_current(
     expected = desired.get(name)
     if expected is None:
         return _host_mcp_entry_is_current(name, entry)
+    want_url = expected.get("url")
+    if isinstance(want_url, str) and want_url.strip():
+        got_url = entry.get("url")
+        return isinstance(got_url, str) and got_url.strip() == want_url.strip()
     got_cmd = entry.get("command")
     want_cmd = expected.get("command")
     if not isinstance(got_cmd, str) or not isinstance(want_cmd, str):
@@ -2722,6 +2740,50 @@ def _reset_forbidden_targets(root: Path, scope: str) -> list[Path]:
     return [path for path in forbidden if path.is_dir()]
 
 
+def _private_reset_backup_container(temp_root: Path) -> Path:
+    """在系统临时根内建立私有 ``0700`` 归档容器（与引擎 ``open_secure_directory`` 同语义）。
+
+    CLI 侧不能硬依赖已安装引擎（``core.*`` 只在自举后可用），因此这里复用 CLI
+    自身的权威符号链接门 ``_assert_no_symlink_components``（含 Windows
+    junction/reparse 分支）＋独占 ``mkdir(mode=0o700)``：POSIX 上 ``mkdir`` 的
+    模式只会被 umask 减位，组/其他位不可能被授予，且独占创建本身即为抢占门。
+    """
+    container = temp_root / "bugx-reset-backups"
+    try:
+        container.mkdir(mode=0o700, parents=False, exist_ok=True)
+    except OSError as exc:
+        raise CliError(_i18n_exc(
+            "plugin.reset_backup_invalid",
+            f"无法建立私有重置备份容器: {container}: {exc}",
+            candidate=container,
+        )) from exc
+    if container.is_symlink():
+        raise CliError(_i18n_exc(
+            "plugin.reset_backup_invalid",
+            f"重置备份容器不得是符号链接: {container}",
+            candidate=container,
+        ))
+    _assert_no_symlink_components(container)
+    try:
+        mode = stat.S_IMODE(container.stat().st_mode)
+    except OSError as exc:
+        raise CliError(_i18n_exc(
+            "plugin.reset_backup_invalid",
+            f"重置备份容器权限不可判定: {container}: {exc}",
+            candidate=container,
+        )) from exc
+    if mode & 0o077:
+        try:
+            container.chmod(0o700)
+        except OSError as exc:
+            raise CliError(_i18n_exc(
+                "plugin.reset_backup_invalid",
+                f"重置备份容器权限收紧失败: {container}: {exc}",
+                candidate=container,
+            )) from exc
+    return container
+
+
 def _external_reset_backup_root(root: Path, scope: str) -> Path:
     """Return a reset archive outside every path that may be reset."""
     override = os.environ.get("BUGX_RESET_BACKUP_ROOT")
@@ -2729,7 +2791,13 @@ def _external_reset_backup_root(root: Path, scope: str) -> Path:
     project_id = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:16]
 
     def _candidate(base_dir: Path) -> Path:
-        return base_dir.resolve() / scope / project_id / str(time.time_ns())
+        # 备份树含被重置项目的全量状态：先断言未解析基目录，再解析并复验。
+        # ``base_dir.resolve()`` 会把符号链接段折叠进目标，只在解析后断言等于
+        # 从不检验（旧实现的空转门）。
+        _assert_no_symlink_components(base_dir)
+        resolved_base = base_dir.resolve()
+        _assert_no_symlink_components(resolved_base)
+        return resolved_base / scope / project_id / str(time.time_ns())
 
     def _blocked(candidate: Path) -> bool:
         return any(candidate == path or candidate.is_relative_to(path)
@@ -2744,52 +2812,41 @@ def _external_reset_backup_root(root: Path, scope: str) -> Path:
         # Forbidden targets are named directories under ~/.bugx, and the
         # platform tempdir is outside all of them on Windows, macOS and Linux,
         # so this fallback can no longer defeat itself (N1).
-        candidate = _candidate(Path(tempfile.gettempdir()) / "bugx-reset-backups")
+        temp_root = Path(tempfile.gettempdir())
+        # 回退分支同样必须落在私有容器里：系统临时目录世界可写，直接在其下
+        # 放固定名 ``bugx-reset-backups`` 可被他人预建同名目录/链接劫持归档。
+        _assert_no_symlink_components(temp_root / "bugx-reset-backups")
+        candidate = _candidate(_private_reset_backup_container(temp_root))
         if _blocked(candidate):
             raise CliError(_i18n_exc("plugin.reset_backup_invalid", f"重置备份目录不能位于待清理目录内: {candidate}", candidate=candidate))
     _assert_no_symlink_components(candidate.parent)
-
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=False)
     return candidate
 
 
 def _reset_lock_is_held(path: Path) -> bool:
-    """Check a persisted lock without treating stale lock files as active."""
-    if not path.exists() or path.is_symlink():
-        return False
-    try:
-        import fcntl
-        backend = fcntl
-    except ImportError:
-        try:
-            import msvcrt
-            backend = msvcrt
-        except ImportError as exc:  # pragma: no cover - unsupported platform
-            raise CliError("当前平台无法检查 BugX 运行锁，已拒绝重置") from exc
-    try:
-        handle = path.open("a+b")
-    except OSError:
+    """探测持久化锁是否真被占用；陈旧锁文件不算占用。
+
+    ``flock`` 随进程退出由内核自动释放，因此「文件还在但拿得到」即无人持有。锁路径
+    本身是符号链接时按占用处理：那是劫持向量，宁可拒绝一次重置，也不能在没有有效
+    互斥的前提下删运行态。
+    """
+    if path.is_symlink():
         return True
-    try:
-        try:
-            if backend.__name__ == "msvcrt":
-                handle.seek(0)
-                if handle.tell() == 0 and handle.read(1) == b"":
-                    handle.write(b"\0")
-                    handle.flush()
-                    handle.seek(0)
-                backend.locking(handle.fileno(), backend.LK_NBLCK, 1)
-            else:
-                backend.flock(handle.fileno(), backend.LOCK_EX | backend.LOCK_NB)
-        except OSError:
-            return True
-        if backend.__name__ == "msvcrt":
-            handle.seek(0)
-            backend.locking(handle.fileno(), backend.LK_UNLCK, 1)
-        else:
-            backend.flock(handle.fileno(), backend.LOCK_UN)
+    if not path.exists():
         return False
-    finally:
-        handle.close()
+    from core.secure_atomic import LockUnsupported, LockUnavailable, file_lock
+
+    try:
+        with file_lock(path, mode="try"):
+            return False
+    except LockUnavailable:
+        return True
+    except LockUnsupported as exc:
+        raise CliError("当前平台无法检查 BugX 运行锁，已拒绝重置") from exc
+    except OSError:
+        # 打不开锁文件（权限、被并发删除）时无法证明空闲，一律按占用处理。
+        return True
 
 
 def _is_pid_alive_cli(pid: object) -> bool:

@@ -347,6 +347,7 @@ from .hosts import (
     HOST_COMPONENTS,
     get_component,
     render_host_entry,
+    render_shared_project_entry,
     interaction_protocol,
 )
 
@@ -1398,6 +1399,16 @@ class HostAdapter:
         # 生成的宿主入口统一以换行结尾，避免签入副本出现 no-newline-at-eof 漂移。
         return rendered if rendered.endswith("\n") else rendered + "\n"
 
+    def render_project_entry(self, source: Path, *, locale: str | None = None) -> str:
+        """项目级入口内容：被多个宿主物理共用的入口走共用模板，其余与 ``render`` 相同。"""
+        component = get_component(self.name)
+        if component.shared_entry:
+            rendered = add_locale_marker(
+                render_shared_project_entry(component, locale=locale), locale,
+            )
+            return rendered if rendered.endswith("\n") else rendered + "\n"
+        return self.render(source, locale=locale)
+
     def _render_entry(self, source: Path, *, locale: str | None = None) -> str:
         """生成宿主入口；source 是公开 Agent 的绝对路径。"""
         try:
@@ -1602,7 +1613,7 @@ class AntigravityAdapter(HostAdapter):
     ) -> dict[str, object]:
         from .commands.plugin_antigravity import install_review_plugin
 
-        return install_review_plugin()
+        return install_review_plugin(root=root)
 
     @property
     def installed_components(self) -> list[str]:
@@ -1643,6 +1654,393 @@ class ZCodeAdapter(HostAdapter):
     ) -> dict[str, object] | None:
         from .commands.plugin_zcode import _ensure_zcode_user_agents
         return _ensure_zcode_user_agents(root, source, locale=locale)
+
+
+def _catpaw_app_markers() -> tuple[Path, ...]:
+    home = Path.home()
+    system = platform.system()
+    if system == "Darwin":
+        return (
+            Path("/Applications/CatPawAI.app"),
+            home / "Applications" / "CatPawAI.app",
+        )
+    if system == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")
+        return (Path(local_app) / "Programs" / "CatPawAI" / "CatPawAI.exe",)
+    return (home / ".local" / "share" / "applications" / "catpawai.desktop",)
+
+
+def _catpaw_global_storage_dir() -> Path:
+    override = os.environ.get("CATPAW_DATA_DIR", "").strip()
+    if override:
+        return Path(override).expanduser()
+    rel = Path("CatPawAI") / "User" / "globalStorage" / "mt-idekit.mt-idekit-code"
+    system = platform.system()
+    if system == "Darwin":
+        return Path.home() / "Library" / "Application Support" / rel
+    if system == "Windows":
+        appdata = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
+        return Path(appdata) / rel
+    xdg = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(xdg) / rel
+
+
+def _catpaw_user_skill_paths() -> tuple[Path, ...]:
+    # ``globalStorage/.../skills-catpaw`` 是 CatPawAI 扩展自有的内置技能目录：
+    # 扩展初始化与每 6 小时更新都会对它执行 clearDirectory（整目录 rm -rf）后
+    # 重灌官方技能包，任何写入其中的第三方 Skill 都会被清掉。CatPawAI 原生扫描
+    # 的用户技能目录是 ``~/.catpaw`` + ``skills/SKILL.md``（SUPPORTED_DIRS 含
+    # ``.catpaw``），因此这里只认这一处持久入口，不再写入/校验应用自有目录。
+    return (Path.home() / ".catpaw" / "skills" / "bugx" / "SKILL.md",)
+
+
+def _catpaw_state_db_path() -> Path:
+    override = os.environ.get("CATPAW_STATE_DB_PATH", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return _catpaw_global_storage_dir().parent / "state.vscdb"
+
+
+_CATPAW_CUSTOM_AGENT_TOOLS: tuple[str, ...] = (
+    "read_file",
+    "edit_file",
+    "string_replace",
+    "write_to_file",
+    "write_file",
+    "delete_file",
+    "list_dir",
+    "list_files",
+    "file_search",
+    "glob_file_search",
+    "grep",
+    "codebase_search",
+    "run_terminal_cmd",
+    "execute_command",
+    "todo_write",
+    "task",
+    "AskQuestion",
+)
+
+
+def _is_catpaw_running() -> bool:
+    try:
+        if platform.system() == "Windows":
+            proc = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq CatPawAI.exe"],
+                capture_output=True, text=True, timeout=2, check=False,
+            )
+            return "CatPawAI.exe" in (proc.stdout or "")
+        proc = subprocess.run(
+            ["pgrep", "-x", "CatPawAI"],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def _ensure_catpaw_custom_agents(
+    root: Path,
+    bugx_prompt: str,
+    worker_prompt: str,
+) -> tuple[dict[str, object] | None, Path | None, bool]:
+    """Inject BugX and BugX Worker into CatPawAI's state.vscdb CUSTOM_AGENT list."""
+    import sqlite3
+    import time
+    from .common import _backup_host_resource
+
+    state_db = _catpaw_state_db_path()
+    if not state_db.exists():
+        return None, None, False
+    if state_db.is_symlink():
+        raise ValueError(f"拒绝修改符号链接 CatPawAI state.vscdb: {state_db}")
+
+    conn = sqlite3.connect(str(state_db), timeout=5.0)
+    try:
+        row = conn.execute(
+            "SELECT value FROM ItemTable WHERE key = 'mt-idekit.mt-idekit-code'",
+        ).fetchone()
+        if not row or not isinstance(row[0], str):
+            return None, None, False
+        ext_state = json.loads(row[0])
+        if not isinstance(ext_state, dict):
+            return None, None, False
+
+        config_key = next(
+            (k for k in ext_state if k.startswith("mcopilot_agent_context_state__CATPAW_AGENT_CONFIG_")),
+            "mcopilot_agent_context_state__CATPAW_AGENT_CONFIG_test123prod",
+        )
+        raw_cfg = ext_state.get(config_key)
+        if isinstance(raw_cfg, str) and raw_cfg.strip():
+            cfg = json.loads(raw_cfg)
+        elif isinstance(raw_cfg, dict):
+            cfg = dict(raw_cfg)
+        else:
+            cfg = {}
+        if not isinstance(cfg, dict):
+            cfg = {}
+
+        agent_list = cfg.get("agentModeConfigList")
+        if not isinstance(agent_list, list):
+            agent_list = []
+
+        # initializeData() skips cached agentModeConfigList when currentAgentId is empty.
+        if not cfg.get("currentAgentId"):
+            cfg["currentAgentId"] = "general-agent"
+
+        default_model = {"default": 107, "maxMode": True, "autoMode": False, "customModelIdentifier": None}
+        for item in agent_list:
+            if isinstance(item, dict) and item.get("id") == "general-agent" and isinstance(item.get("model"), dict):
+                default_model = dict(item["model"])
+                default_model.setdefault("customModelIdentifier", None)
+                break
+
+        base_tools = [
+            {"tooluseName": name, "toolUseName": name, "enable": True}
+            for name in _CATPAW_CUSTOM_AGENT_TOOLS
+        ]
+        mcp_tool_entry: dict[str, object] = {
+            "tooluseName": "use_mcp_tool",
+            "toolUseName": "use_mcp_tool",
+            "enable": True,
+            "mcpServers": [
+                {"serverName": "bugx-supervisor"},
+                {"serverName": "bugx-supervisor-worker"},
+                {"serverName": "bugx-cloud"},
+            ],
+        }
+        base_tools.append(mcp_tool_entry)
+        base_tool_names = {str(t.get("tooluseName")) for t in base_tools}
+
+        now_ms = int(time.time() * 1000)
+        existing_by_id = {
+            item.get("id"): item
+            for item in agent_list
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        }
+
+        def _merged_tools(prev: dict[str, object]) -> list[dict[str, object]]:
+            merged = [dict(t) for t in base_tools]
+            prev_tools = prev.get("tools")
+            if isinstance(prev_tools, list):
+                for item in prev_tools:
+                    if not isinstance(item, dict):
+                        continue
+                    tname = item.get("tooluseName") or item.get("toolUseName")
+                    if isinstance(tname, str) and tname and tname not in base_tool_names:
+                        merged.append(dict(item))
+            return merged
+
+        def _build_entry(
+            agent_id: str,
+            name: str,
+            desc: str,
+            prompt: str,
+            subagents: list[str],
+        ) -> dict[str, object]:
+            prev = existing_by_id.get(agent_id, {})
+            created_at = prev.get("createdAt") if isinstance(prev.get("createdAt"), int) else now_ms
+            return {
+                "id": agent_id,
+                "name": name,
+                "type": "CUSTOM_AGENT",
+                "evaluationMode": True,
+                "enableProjectLayout": True,
+                "reportAgentTaskFinished": True,
+                "restoreVisible": True,
+                "const": {"trigger": "AGENT", "applyTrigger": "AGENT_APPLY"},
+                "model": dict(default_model),
+                "shortcut": prev.get("shortcut", "") if isinstance(prev.get("shortcut"), str) else "",
+                "defaultDocs": prev.get("defaultDocs", []) if isinstance(prev.get("defaultDocs"), list) else [],
+                "tools": _merged_tools(prev if isinstance(prev, dict) else {}),
+                "autoRun": True,
+                "autoLints": False,
+                "useMemory": True,
+                "searchCodebase": True,
+                "systemPrompt": prompt,
+                "agentDescription": desc,
+                "selectedSubAgents": subagents,
+                "configVisible": {"editName": True},
+                "createdAt": created_at,
+            }
+
+        desired_entries = [
+            _build_entry(
+                "bugx",
+                "BugX",
+                "BugX autonomous security & bug auditing coordinator",
+                bugx_prompt,
+                ["bugx-worker"],
+            ),
+            _build_entry(
+                "bugx-worker",
+                "BugX Worker",
+                "BugX bounded audit worker",
+                worker_prompt,
+                [],
+            ),
+        ]
+
+        def _semantic_equal(a: dict[str, object], b: dict[str, object]) -> bool:
+            a_cmp = {k: v for k, v in a.items() if k != "createdAt"}
+            b_cmp = {k: v for k, v in b.items() if k != "createdAt"}
+            return a_cmp == b_cmp
+
+        changed = False
+        new_list = [
+            item for item in agent_list
+            if not (isinstance(item, dict) and item.get("id") in {"bugx", "bugx-worker"})
+        ]
+        for entry in desired_entries:
+            prev = existing_by_id.get(entry["id"])
+            if not isinstance(prev, dict) or not _semantic_equal(prev, entry):
+                changed = True
+            new_list.append(entry)
+
+        subagent_keys = [
+            k for k in ext_state if k.startswith("mcopilot_agent_context_state__enableSubAgentMode")
+        ]
+        if not subagent_keys:
+            subagent_keys = ["mcopilot_agent_context_state__enableSubAgentModeprod"]
+        subagent_changed = any(ext_state.get(k) is not True for k in subagent_keys)
+        if subagent_changed:
+            for k in subagent_keys:
+                ext_state[k] = True
+            changed = True
+
+        if not changed and ext_state.get(config_key) == json.dumps({**cfg, "agentModeConfigList": new_list}, ensure_ascii=False, separators=(",", ":")):
+            return {
+                "path": f"{state_db}#mt-idekit.mt-idekit-code",
+                "status": "unchanged",
+                "backup": None,
+                "created": False,
+            }, None, False
+
+        cfg["agentModeConfigList"] = new_list
+        ext_state[config_key] = json.dumps(cfg, ensure_ascii=False, separators=(",", ":"))
+        new_ext_raw = json.dumps(ext_state, ensure_ascii=False, separators=(",", ":"))
+
+        backup = _backup_host_resource(root, "catpaw", state_db)
+        conn.execute(
+            "UPDATE ItemTable SET value = ? WHERE key = 'mt-idekit.mt-idekit-code'",
+            (new_ext_raw,),
+        )
+        conn.commit()
+        had_prev = "bugx" in existing_by_id
+        return {
+            "path": f"{state_db}#mt-idekit.mt-idekit-code",
+            "status": "upgraded" if had_prev else "created",
+            "backup": str(backup) if backup is not None else None,
+            "created": not had_prev,
+        }, backup, _is_catpaw_running()
+    finally:
+        conn.close()
+
+
+def render_catpaw_worker_entry(*, locale: str | None = None) -> str:
+    """生成 CatPawAI 的 bugx-worker 子智能体入口（按 locale 从单一真源生成正文）。"""
+    desc = get_worker_description(locale)
+    rendered = (
+        "---\n"
+        "name: bugx-worker\n"
+        f"description: {desc}\n"
+        "---\n"
+        + _worker_body("catpaw_worker", locale)
+    )
+    rendered = add_locale_marker(rendered, locale)
+    return rendered if rendered.endswith("\n") else rendered + "\n"
+
+
+class CatPawAdapter(HostAdapter):
+    """CatPawAI desktop/CLI host adapter."""
+
+    def _user_marker(self) -> bool:
+        return any(p.is_file() for p in _catpaw_user_skill_paths())
+
+    def detect(self, root: Path) -> dict[str, object]:
+        commands = ("catpawai", "catpaw")
+        command_paths = tuple(
+            (name, Path(found)) for name in commands
+            if (found := shutil.which(name))
+        )
+        fallback_bin = Path.home() / ".catpawai" / "bin" / "catpawai"
+        app_markers = _catpaw_app_markers()
+        app_marker = next((path for path in app_markers if path.exists()), None)
+        executable_path = (
+            command_paths[0][1] if command_paths
+            else fallback_bin if fallback_bin.exists()
+            else app_marker
+        )
+        project_marker = (root / ".catpaw" / "skills" / "bugx" / "SKILL.md").is_file()
+        user_marker = self._user_marker()
+        return {
+            "name": self.name,
+            "label": self.label,
+            "executable": str(executable_path) if executable_path else None,
+            "installed": bool(executable_path or app_marker or project_marker or user_marker or (Path.home() / ".catpawai").is_dir()),
+            "project_marker": project_marker,
+            "user_marker": user_marker,
+            "app_path": str(app_marker) if app_marker else None,
+            "discovery_source": (
+                "project-config" if project_marker else
+                "user-config" if user_marker else
+                "path" if command_paths else
+                "default-path" if (app_marker or fallback_bin.exists()) else None
+            ),
+            "install_path": self.install_path,
+            "install_kind": self.install_kind,
+            "required_paths": list(self.required_paths),
+            "interaction": dict(INTERACTION_CONTRACTS.get(self.name, {})),
+        }
+
+    def ensure_user_agents(
+        self, root: Path, source: Path, *, locale: str | None = None,
+    ) -> dict[str, object] | None:
+        from .common import _atomic_write_global_file, _backup_host_resource, _resolve_locale_name, global_engine_root
+        from .commands.plugin_zcode import _assert_no_symlink_components
+
+        del source
+        loc = _resolve_locale_name(locale)
+        engine = Path(global_engine_root())
+        bugx_prompt = self.render(engine / "bugx.md", locale=loc)
+        worker_prompt = render_catpaw_worker_entry(locale=loc)
+        body = bugx_prompt.encode("utf-8")
+        written: list[dict[str, object]] = []
+        backups: list[Path] = []
+        targets = _catpaw_user_skill_paths()
+        for target in targets:
+            if target.is_symlink():
+                raise ValueError(f"拒绝覆盖符号链接 CatPawAI Skill 文件: {target}")
+            _assert_no_symlink_components(target.parent)
+            if target.is_file() and target.read_bytes() == body:
+                written.append({"path": str(target), "status": "unchanged", "backup": None, "created": False})
+                continue
+            backup = _backup_host_resource(root, "catpaw", target) if target.exists() else None
+            if backup is not None:
+                backups.append(backup)
+            _atomic_write_global_file(target, body)
+            written.append({
+                "path": str(target),
+                "status": "created" if backup is None else "upgraded",
+                "backup": str(backup) if backup is not None else None,
+                "created": backup is None,
+            })
+        agent_entry, agent_backup, restart_required = _ensure_catpaw_custom_agents(
+            root, bugx_prompt, worker_prompt,
+        )
+        if agent_entry is not None:
+            written.append(agent_entry)
+        if agent_backup is not None:
+            backups.append(agent_backup)
+        result: dict[str, object] = {
+            "dir": str(targets[0].parent.parent),
+            "written": written,
+            "backups": backups,
+        }
+        if restart_required:
+            result["restart_required"] = True
+            result["notice"] = "CatPawAI 正在运行，已注入自定义 Agent 到 state.vscdb；请完全退出并重启 CatPawAI 使其生效（若重启前 CatPawAI 保存配置可能覆盖，建议退出后重跑一次 bugx install --agent catpaw）。"
+        return result
 
 
 class WorkBuddyAdapter(HostAdapter):
@@ -2162,6 +2560,7 @@ HOST_ADAPTERS: tuple[HostAdapter, ...] = (
     *_plugin_backed_adapters(MiniMaxAdapter),
     *_plugin_backed_adapters(AntigravityAdapter),
     *_plugin_backed_adapters(AgnesCodeAdapter),
+    *_plugin_backed_adapters(CatPawAdapter),
     WorkBuddyAdapter(
         "workbuddy", "WorkBuddy AI", "workbuddy", ".workbuddy",
         WORKBUDDY_PROJECT_PATHS[0], "skill", WORKBUDDY_PROJECT_PATHS,

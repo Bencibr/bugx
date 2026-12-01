@@ -30,6 +30,15 @@ from pathlib import Path
 from typing import Any
 
 import core.hosts as host_plugins
+from core.secure_atomic import (
+    AtomicWriteError,
+    atomic_write_bytes_at,
+    atomic_write_text,
+    open_secure_directory,
+    read_regular_file,
+    reject_symlink_components,
+    remove_secure_directory,
+)
 
 from .common import (
     WorkerRuntimeError,
@@ -47,6 +56,7 @@ __all__ = [
     "prepare_worker_sandbox",
     "resolve_model_and_provider",
     "resolve_sandbox_data_dir",
+    "resolve_sandbox_layout",
 ]
 
 logger = logging.getLogger(__name__)
@@ -74,6 +84,8 @@ _MODEL_ENVS = (f"BUGX_{_NAME.upper()}_MODEL", f"{_NAME.upper()}_MODEL")
 _DATA_DIR_ENV = f"{_NAME.upper()}_DATA_DIR"
 #: 凭据存在性探测（含第三方 provider 的通用 key；与宿主无关）。
 _CREDENTIAL_ENVS = (*_PROVIDER_ENVS, f"{_NAME.upper()}_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY")
+#: 同步进 claim 沙箱的宿主凭据/配置文件读取上限；超限视为异常宿主状态，拒绝拷贝。
+_SYNC_FILE_MAX_BYTES = 4 * 1024 * 1024
 
 
 def _first_env(names: tuple[str, ...]) -> str | None:
@@ -88,19 +100,109 @@ def clean_legacy_workspace_sandbox(workspace_root: Path) -> list[Path]:
     """Scan and remove legacy sandbox directories from workspace_root to prevent credential leaks."""
 
     cleaned: list[Path] = []
-    bugx_dir = (workspace_root / ".bugx").resolve()
+    root = workspace_root.resolve()
+    bugx_link = root / ".bugx"
+    # .bugx 是指向工作区外的符号链接时，rglob/rmtree 会删除 workspace_root
+    # 之外的目录。清理范围必须严格限定在本工作区，拒绝符号链接入口。
+    if bugx_link.is_symlink():
+        return cleaned
+    bugx_dir = bugx_link.resolve()
+    if root not in bugx_dir.parents and bugx_dir != root:
+        return cleaned
     if bugx_dir.is_dir():
         try:
             for path in list(bugx_dir.rglob(SANDBOX_DIR)):
-                if path.is_dir() and not path.is_symlink():
-                    shutil.rmtree(path, ignore_errors=True)
-                    if not path.exists():
-                        cleaned.append(path)
-                    else:
-                        logger.warning("未能彻底删除遗留 %s: %s", SANDBOX_DIR, path)
+                if not path.is_dir() or path.is_symlink():
+                    continue
+                try:
+                    # D13：无跟随递归清理 + lstat 级物理不存在断言；目标是符号链接
+                    # 或他人目录时强失败，绝不误删链接指向的受害者数据。
+                    remove_secure_directory(path, root=bugx_dir)
+                    cleaned.append(path)
+                except (OSError, AtomicWriteError) as exc:
+                    logger.warning("未能彻底删除遗留 %s: %s", SANDBOX_DIR, exc)
         except OSError as exc:
             logger.warning("清理遗留 %s 失败: %s", SANDBOX_DIR, exc)
     return cleaned
+
+
+def _writable_probe(dirfd: int) -> bool:
+    """在已钉住的 dirfd 内做一次原子写探针，验证该目录真的能落盘。"""
+    probe = f"probe-write-{os.getpid()}"
+    try:
+        atomic_write_bytes_at(dirfd, probe, b"", mode=0o600)
+    except OSError:
+        return False
+    try:
+        os.unlink(probe, dir_fd=dirfd)
+    except OSError:
+        pass
+    return True
+
+
+def _sandbox_base() -> tuple[Path, Path]:
+    """D13：返回 ``(沙箱基目录, 可信根)``，基目录已由安全 primitive 建立为 ``0700``。
+
+    优先 ``~/.bugx/sandboxes/<host>``（HOME 可写时），否则退化到系统临时目录内
+    的 ``bugx-sandboxes/<host>``。两条路径都经 ``open_secure_directory`` 建立：
+    预建同名符号链接强失败、复用目录必须属当前 euid、最终权限强制 ``0700``
+    （与 umask 无关），不再保留「mkdir + chmod」的先建后改抢占窗口。
+    """
+    temp_root = Path(tempfile.gettempdir())
+    candidates = (
+        (Path.home() / ".bugx" / "sandboxes" / _NAME, Path.home()),
+        (temp_root / "bugx-sandboxes" / _NAME, temp_root),
+    )
+    last_error = "候选基目录均不可用"
+    for base, root in candidates:
+        try:
+            dirfd = open_secure_directory(base, root=root, mode=0o700)
+        except (OSError, AtomicWriteError) as exc:
+            last_error = f"{base}: {type(exc).__name__}: {exc}"
+            continue
+        try:
+            if _writable_probe(dirfd):
+                return base, root
+            last_error = f"沙箱基目录不可写: {base}"
+        finally:
+            os.close(dirfd)
+    raise WorkerRuntimeError(f"Cline 无法建立私有沙箱基目录: {last_error}")
+
+
+def _sandbox_anchor(path: Path) -> Path:
+    """显式覆盖路径的可信根：``path`` 之上最深的已存在真实目录。"""
+    anchor = Path(os.path.abspath(str(path)))
+    while anchor != anchor.parent:
+        try:
+            if anchor.is_dir() and not anchor.is_symlink():
+                return anchor
+        except OSError:
+            pass
+        anchor = anchor.parent
+    raise WorkerRuntimeError(f"Cline 沙箱基目录没有可用的真实目录锚点: {path}")
+
+
+def resolve_sandbox_layout(
+    workspace_root: Path,
+    artifact_dir: Path,
+    *,
+    sandbox_base_dir: Path | None = None,
+) -> tuple[Path, Path]:
+    """``(claim 级 data_dir, 可信根)``；data_dir 本身尚未创建。"""
+    base: Path | None = sandbox_base_dir
+    if base is None and os.environ.get(_SANDBOX_DIR_ENV):
+        base = Path(os.environ[_SANDBOX_DIR_ENV]).expanduser()
+    if base is None:
+        base, root = _sandbox_base()
+    else:
+        root = _sandbox_anchor(base)
+
+    ws_hash = hashlib.sha256(str(workspace_root.resolve()).encode("utf-8")).hexdigest()[:12]
+    try:
+        rel_claim = artifact_dir.resolve().relative_to(workspace_root.resolve())
+    except ValueError:
+        rel_claim = Path(artifact_dir.name)
+    return Path(os.path.abspath(str(base / ws_hash / rel_claim / SANDBOX_DIR))), root
 
 
 def resolve_sandbox_data_dir(
@@ -111,26 +213,9 @@ def resolve_sandbox_data_dir(
 ) -> Path:
     """Resolve an isolated host data sandbox directory outside the target repository workspace."""
 
-    base: Path | None = sandbox_base_dir
-    if base is None and os.environ.get(_SANDBOX_DIR_ENV):
-        base = Path(os.environ[_SANDBOX_DIR_ENV]).expanduser()
-    if base is None:
-        home_base = Path.home() / ".bugx" / "sandboxes" / _NAME
-        try:
-            home_base.mkdir(parents=True, exist_ok=True)
-            test_probe = home_base / ".probe_write"
-            test_probe.touch()
-            test_probe.unlink(missing_ok=True)
-            base = home_base
-        except (OSError, PermissionError):
-            base = Path(tempfile.gettempdir()) / "bugx-sandboxes" / _NAME
-
-    ws_hash = hashlib.sha256(str(workspace_root.resolve()).encode("utf-8")).hexdigest()[:12]
-    try:
-        rel_claim = artifact_dir.resolve().relative_to(workspace_root.resolve())
-    except ValueError:
-        rel_claim = Path(artifact_dir.name)
-    return (base / ws_hash / rel_claim / SANDBOX_DIR).resolve()
+    return resolve_sandbox_layout(
+        workspace_root, artifact_dir, sandbox_base_dir=sandbox_base_dir,
+    )[0]
 
 
 def _mcp_payload(workspace_root: Path) -> dict[str, Any]:
@@ -179,50 +264,83 @@ def prepare_worker_sandbox(
     ensure_workspace_gitignores_bugx(workspace_root)
     clean_legacy_workspace_sandbox(workspace_root)
 
-    data_dir = resolve_sandbox_data_dir(
+    data_dir, sandbox_root = resolve_sandbox_layout(
         workspace_root, artifact_dir, sandbox_base_dir=sandbox_base_dir
     )
     settings_dir = data_dir / "settings"
-    if data_dir.is_symlink() or settings_dir.is_symlink():
+    # D13：整棵沙箱树从可信锚点起逐层 mkdirat/openat(O_NOFOLLOW|O_DIRECTORY)
+    # 建立并强制 0700；预建同名符号链接、他人目录、越出锚点一律强失败。
+    # 不再保留 mkdir + chmod 的先建后改窗口，也不再做「is_symlink 预检 + mkdir」
+    # 这种可被 TOCTOU 绕过的乐观检查。
+    try:
+        data_fd = open_secure_directory(data_dir, root=sandbox_root, mode=0o700)
+        settings_fd = open_secure_directory(settings_dir, root=sandbox_root, mode=0o700)
+    except (OSError, AtomicWriteError) as exc:
         raise WorkerRuntimeError(
-            f"Cline artifact_root 内的 {SANDBOX_DIR}/settings 不得是符号链接"
-        )
-    settings_dir.mkdir(parents=True, exist_ok=True)
-    data_dir.chmod(0o700)
-    settings_dir.chmod(0o700)
+            f"Cline 无法安全建立 {SANDBOX_DIR} 沙箱目录: {type(exc).__name__}: {exc}"
+        ) from exc
 
-    # 安全同步宿主已认证的 provider、模型与首选项白名单文件，严格禁止软链接
-    source_base = (
-        source_data_dir
-        or (
-            Path(os.environ[_SOURCE_DATA_ENV]).expanduser()
-            if os.environ.get(_SOURCE_DATA_ENV)
-            else None
+    try:
+        # 安全同步宿主已认证的 provider、模型与首选项白名单文件，严格禁止软链接
+        source_base = (
+            source_data_dir
+            or (
+                Path(os.environ[_SOURCE_DATA_ENV]).expanduser()
+                if os.environ.get(_SOURCE_DATA_ENV)
+                else None
+            )
+            or (Path.home() / f".{_NAME}" / "data")
         )
-        or (Path.home() / f".{_NAME}" / "data")
-    )
-    if source_base.is_dir():
-        for rel_path in SANDBOX_SYNC_FILES:
-            src_file = source_base / rel_path
-            if src_file.is_file():
-                dest_file = data_dir / rel_path
-                dest_file.parent.mkdir(parents=True, exist_ok=True)
-                dest_file.parent.chmod(0o700)
+        if source_base.is_dir():
+            for rel_path in SANDBOX_SYNC_FILES:
+                src_file = source_base / rel_path
+                if not src_file.is_file():
+                    continue
+                dest_parent = data_dir / Path(rel_path).parent
+                dest_name = Path(rel_path).name
                 try:
-                    # 实体拷贝内容（不保留外部所有者，解析链接目标后写入实体），权限收紧至 0o600
-                    shutil.copy2(src_file.resolve(), dest_file, follow_symlinks=True)
-                    dest_file.chmod(0o600)
-                except OSError as exc:
-                    logger.warning("Cline 沙箱凭据同步失败 %s -> %s: %s", src_file, dest_file, exc)
+                    # 读源：只接受有界的普通文件（解析宿主自己的链接别名，
+                    # 但绝不把 FIFO/字符设备当内容拷贝，避免挂死与越权读取）。
+                    resolved_source = reject_symlink_components(src_file.resolve())
+                    payload = read_regular_file(resolved_source, limit=_SYNC_FILE_MAX_BYTES)
+                    # 写目标：在已钉住的私有 dirfd 内原子落盘，固定 0600，
+                    # 预建符号链接目标强拒绝，不受 umask 影响。
+                    target_fd = (
+                        settings_fd if dest_parent == settings_dir
+                        else open_secure_directory(dest_parent, root=sandbox_root, mode=0o700)
+                    )
+                    owns_target_fd = target_fd is not settings_fd
+                    try:
+                        atomic_write_bytes_at(target_fd, dest_name, payload, mode=0o600)
+                    finally:
+                        if owns_target_fd:
+                            os.close(target_fd)
+                except (OSError, AtomicWriteError) as exc:
+                    logger.warning("Cline 沙箱凭据同步失败 %s -> %s: %s", src_file, data_dir / rel_path, exc)
 
-    settings_path = settings_dir / MCP_SETTINGS_NAME
-    if settings_path.is_symlink():
-        raise WorkerRuntimeError("Cline MCP 配置不得是符号链接")
-    settings_path.write_text(
-        json.dumps(_mcp_payload(workspace_root), ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    settings_path.chmod(0o600)
+        settings_payload = (
+            json.dumps(_mcp_payload(workspace_root), ensure_ascii=False, indent=2) + "\n"
+        ).encode("utf-8")
+        try:
+            atomic_write_bytes_at(settings_fd, MCP_SETTINGS_NAME, settings_payload, mode=0o600)
+        except (OSError, AtomicWriteError) as exc:
+            raise WorkerRuntimeError(
+                f"Cline 无法安全写入 {MCP_SETTINGS_NAME}: {type(exc).__name__}: {exc}"
+            ) from exc
+    except BaseException:
+        os.close(settings_fd)
+        os.close(data_fd)
+        settings_fd = data_fd = -1
+        try:
+            remove_secure_directory(data_dir, root=sandbox_root)
+        except (OSError, AtomicWriteError):
+            pass
+        raise
+    finally:
+        if settings_fd != -1:
+            os.close(settings_fd)
+        if data_fd != -1:
+            os.close(data_fd)
     return data_dir
 
 
@@ -242,15 +360,19 @@ def resolve_model_and_provider(
     providers_data: dict[str, Any] = {}
     if providers_path.is_file():
         try:
-            providers_data = json.loads(providers_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            providers_data = json.loads(
+                read_regular_file(providers_path, limit=_SYNC_FILE_MAX_BYTES).decode("utf-8")
+            )
+        except (OSError, UnicodeError, ValueError):
             pass
 
     models_data: dict[str, Any] = {}
     if models_path.is_file():
         try:
-            models_data = json.loads(models_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            models_data = json.loads(
+                read_regular_file(models_path, limit=_SYNC_FILE_MAX_BYTES).decode("utf-8")
+            )
+        except (OSError, UnicodeError, ValueError):
             pass
 
     prov_map: dict[str, Any] = providers_data.get("providers", {}) if isinstance(providers_data, dict) else {}
@@ -294,11 +416,11 @@ def resolve_model_and_provider(
                 modified = True
         if modified:
             try:
-                providers_path.write_text(
+                atomic_write_text(
+                    providers_path,
                     json.dumps(providers_data, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
+                    mode=0o600,
                 )
-                providers_path.chmod(0o600)
             except OSError as exc:
                 logger.warning("更新 Cline providers.json 失败: %s", exc)
 

@@ -51,7 +51,7 @@ except ImportError:
 _SHARED_APPROVAL_MODE = "build"
 
 def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> bool:
-    """Handle POST API endpoints."""
+    """Handle POST API endpoints (already gated pre-dispatch by the server)."""
     parsed = urlparse(path)
     p = parsed.path
 
@@ -85,11 +85,21 @@ def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> boo
         target_files = data.get("target_files")
         images = data.get("images") if isinstance(data.get("images"), list) else None
 
+        # Same confinement rule as /live/message: reject before any SSE header or
+        # dispatcher call so a rejected path never starts a host session.
+        try:
+            target_dir = _ws.resolve_confined_workspace(
+                self.workspace,
+                data.get("working_dir") or self.workspace,
+            )
+        except _ws.WorkspaceConfinementError as exc:
+            self._send_json(req_handler, {"error": str(exc)}, status=403)
+            return True
+
         req_handler.send_response(200)
         req_handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
         req_handler.send_header("Cache-Control", "no-cache")
         req_handler.send_header("Connection", "close")
-        req_handler.send_header("Access-Control-Allow-Origin", "*")
         req_handler.end_headers()
 
         q = self.dispatcher.register_client(sid)
@@ -100,7 +110,7 @@ def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> boo
             session_id=sid,
             message=msg,
             provider=provider,
-            working_dir=data.get("working_dir") or str(self.workspace),
+            working_dir=str(target_dir),
             mode=appr_mode,
             model=model,
             reasoning_effort=effort,
@@ -133,7 +143,16 @@ def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> boo
         provider = data.get("provider", "codex")
         sid = data.get("session_id", "session-default-01")
         proj_hash = data.get("project_hash")
-        target_dir = Path(data["working_dir"]).resolve() if data.get("working_dir") else self._resolve_target_project_dir(proj_hash)
+        if data.get("working_dir"):
+            try:
+                target_dir = _ws.resolve_confined_workspace(
+                    self.workspace, data["working_dir"]
+                )
+            except _ws.WorkspaceConfinementError as exc:
+                self._send_json(req_handler, {"error": str(exc)}, status=403)
+                return True
+        else:
+            target_dir = self._resolve_target_project_dir(proj_hash)
         images = data.get("images") if isinstance(data.get("images"), list) else None
         appr_mode = str(data.get("approval_mode") or data.get("mode") or getattr(self, "_approval_mode", _SHARED_APPROVAL_MODE) or "build").strip().lower()
         receipt = self.dispatcher.dispatch(
@@ -286,15 +305,11 @@ def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> boo
             return True
         enabled = bool(data.get("enabled", True))
         mount = bool(data.get("mount", enabled))
-        cmd = data.get("command")
-        args = data.get("args")
         res = toggle_project_mcp(
             target_dir,
             srv_name,
             enabled=enabled,
             mount=mount,
-            command=str(cmd) if cmd else None,
-            args=[str(a) for a in args] if isinstance(args, list) else None,
         )
         self._send_json(req_handler, {"ok": True, "mcps": res})
         return True
@@ -325,10 +340,10 @@ def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> boo
     if p == "/api/skills/install":
         sk_name = str(data.get("name") or data.get("skill") or data.get("skill_name") or "").strip()
         target = str(data.get("target") or "project").strip()
-        target_path_str = data.get("target_path") or data.get("project_path")
+        if target not in ("project", "global"):
+            self._send_json(req_handler, {"error": "Invalid target"}, status=400)
+            return True
         target_dir = self._resolve_target_project_dir(data.get("project_hash"))
-        if target_path_str:
-            target_dir = Path(target_path_str).resolve()
         if not sk_name:
             self._send_json(req_handler, {"error": "Missing skill name"}, status=400)
             return True
@@ -340,10 +355,10 @@ def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> boo
         url = str(data.get("url") or data.get("source_url") or "").strip()
         sk_name = str(data.get("name") or data.get("skill_name") or "").strip() or None
         target = str(data.get("target") or "project").strip()
-        target_path_str = data.get("target_path") or data.get("project_path")
+        if target not in ("project", "global"):
+            self._send_json(req_handler, {"error": "Invalid target"}, status=400)
+            return True
         target_dir = self._resolve_target_project_dir(data.get("project_hash"))
-        if target_path_str:
-            target_dir = Path(target_path_str).resolve()
         if not url:
             self._send_json(req_handler, {"error": "Missing remote URL"}, status=400)
             return True
@@ -354,10 +369,10 @@ def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> boo
     if p == "/api/skills/uninstall":
         sk_name = str(data.get("name") or data.get("skill") or data.get("skill_name") or "").strip()
         target = str(data.get("target") or "project").strip()
-        target_path_str = data.get("target_path") or data.get("project_path")
+        if target not in ("project", "global"):
+            self._send_json(req_handler, {"error": "Invalid target"}, status=400)
+            return True
         target_dir = self._resolve_target_project_dir(data.get("project_hash"))
-        if target_path_str:
-            target_dir = Path(target_path_str).resolve()
         if not sk_name:
             self._send_json(req_handler, {"error": "Missing skill name"}, status=400)
             return True

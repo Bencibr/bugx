@@ -731,78 +731,27 @@ class DiagnosticAIArbitrator:
             return None
 
 
-def _is_pid_alive(pid: int) -> bool:
-    """跨平台安全检测进程 PID 是否存活。"""
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError as err:
-        return err.errno == errno.EPERM
-
-
 class DeterministicHealer:
-    """只清理已确认失效的 BugX 锁；不创建或重建项目状态。"""
+    """只读枚举 BugX 锁文件；由 file_lock / 内核自动释放，绝不 unlink 他人锁。"""
 
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
 
     def heal_stale_locks(self) -> tuple[bool, str]:
-        """扫描并解除残留的僵尸锁文件（PID 已消亡或锁文件过期）。"""
+        """只读巡检 .bugx 下的 *.lock 文件（不执行 unlink / chmod / 重建）。"""
         dot_bugx = self.root / ".bugx"
         if dot_bugx.is_symlink() or not dot_bugx.is_dir():
             return False, "锁目录不存在，未修改项目状态"
 
-        removed_locks: list[str] = []
-        lock_candidates = list(dot_bugx.rglob("*.lock"))
-        now = time.time()
-
-        for lock_file in lock_candidates:
-            if not lock_file.is_file():
+        observed: list[str] = []
+        for lock_file in dot_bugx.rglob("*.lock"):
+            if lock_file.is_symlink() or not lock_file.is_file():
                 continue
-            should_remove = False
-            reason = ""
+            observed.append(lock_file.name)
 
-            try:
-                content = lock_file.read_text(encoding="utf-8").strip()
-                if not content:
-                    if now - lock_file.stat().st_mtime > 5:
-                        should_remove = True
-                        reason = "空锁超时"
-                else:
-                    pid = None
-                    try:
-                        data = json.loads(content)
-                        if isinstance(data, dict):
-                            pid = data.get("pid")
-                    except Exception:
-                        try:
-                            pid = int(content)
-                        except Exception:
-                            pass
-
-                    if pid is not None and isinstance(pid, int):
-                        if not _is_pid_alive(pid):
-                            should_remove = True
-                            reason = f"持有锁的进程 PID {pid} 已消亡"
-                    else:
-                        if now - lock_file.stat().st_mtime > 60:
-                            should_remove = True
-                            reason = "锁文件超时残留"
-            except Exception:
-                pass
-
-            if should_remove:
-                try:
-                    lock_file.unlink()
-                    removed_locks.append(f"{lock_file.name} ({reason})")
-                except Exception:
-                    pass
-
-        if removed_locks:
-            return True, f"已安全清除僵尸锁: {', '.join(removed_locks)}"
-        return False, "未发现可安全清除的僵尸锁"
+        if observed:
+            return False, f"检测到 {len(observed)} 个由内核管理的运行锁文件（由内核自动释放，未执行删除）: {', '.join(observed[:10])}"
+        return False, "未发现残留锁文件"
 
 class RuntimeSelfHealInterceptor:
     """运行时执行异常拦截与就地自愈恢复器。

@@ -264,7 +264,7 @@ def graph_claim_sync(
         artifact_root=artifact_root,
         process_pid=process_pid,
         process_start_token=process_start_token(process_pid),
-        heartbeat_nonce=(uuid.uuid4().hex if process_pid is not None else None),
+        heartbeat_nonce=uuid.uuid4().hex,
         claimed_mono=mono_now,
         lease_expires_mono=mono_now + lease,
         last_heartbeat_mono=mono_now,

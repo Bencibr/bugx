@@ -514,13 +514,9 @@ def _bind_cloud_key(self, data: dict[str, Any]) -> dict[str, Any]:
     return {"ok": False, "error": "Cloud credentials unsupported"}
 
 def _trigger_cloud_sync(self, data: dict[str, Any]) -> dict[str, Any]:
-    """Trigger instant bidirectional synchronization with cloud flywheel."""
-    now_str = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime())
-    seal = hashlib.sha256(f"{get_device_id()}:{time.time()}".encode("utf-8")).hexdigest()[:16]
+    """Trigger bidirectional synchronization only via a real CloudClient."""
     return {
-        "status": "ok",
-        "synced": True,
-        "sync_time": now_str,
-        "receipt_sha256": seal,
-        "message": "本地变更与云端知识飞轮同步完成！",
+        "status": "error",
+        "synced": False,
+        "error": "WebUI 未连接真实 CloudClient 同步通道，请使用 `bugx cloud sync --root .` 执行同步",
     }

@@ -72,6 +72,101 @@ def _pending_internal_units(supervisor: Any, limit: int) -> list[str]:
         return pending[:limit]
 
 
+def _release_interrupted_judge_claims(
+    supervisor: Any, state: Any, *, min_age_seconds: float = 120.0,
+) -> int:
+    """新一轮 collect 启动前，释放上一轮被中断的 judge 预占。
+
+    judge 是两段式协议：collect 预占并跑电池 → 进程退出 → 宿主派判读 → settle
+    收口。claim 不能绑定 collect 进程 PID（进程退出后 settle 仍需用同一 claim），
+    因此 collect 被打断时官方孤儿回收的三条路都够不着：无 PID 不走死 PID 快通道、
+    已 worker-start 不走预占超时、``judge-collect`` 不是声明免 PID 的宿主插件
+    也不走静默回收——只能白等 1800s 租约。期间并发槽被占满，后续 collect 每个
+    分组产生两次 ClaimRejected（实测 998 条、revision 暴涨）。
+
+    这里只清理**明确属于上一轮**的 claim：provider=judge-collect、无 PID、
+    领取时间早于 min_age_seconds。活动中的 collect 刚领的 claim 不会被误释放。
+    """
+    now = time.time()
+    released = 0
+    for worker_id, claim in list((state.claims or {}).items()):
+        if not getattr(claim, "active", False):
+            continue
+        if str(getattr(claim, "provider", "") or "") != "judge-collect":
+            continue
+        if getattr(claim, "process_pid", None) is not None:
+            continue
+        claimed_at = getattr(claim, "claimed_at", None)
+        if (
+            isinstance(claimed_at, (int, float))
+            and not isinstance(claimed_at, bool)
+            and now - float(claimed_at) < min_age_seconds
+        ):
+            continue
+        lease_id = getattr(claim, "lease_id", "")
+        execution_id = getattr(claim, "execution_id", "")
+        if not lease_id or not execution_id:
+            continue
+        try:
+            result = supervisor.record_worker_failure(
+                worker_id,
+                lease_id=str(lease_id),
+                execution_id=str(execution_id),
+                reason="judge_collect_interrupted_orphan",
+            )
+        except Exception:
+            continue
+        if result is not None:
+            released += 1
+            _judge_log(
+                "orphan_claim_reclaimed", worker=worker_id,
+                reason="judge_collect_interrupted_orphan",
+            )
+    return released
+
+
+def _register_battery_receipts(
+    supervisor: Any,
+    worker_id: str,
+    claim: Any,
+    evidence: list[dict[str, Any]],
+    target_fingerprint: str,
+) -> int:
+    """把 judge 电池实跑产生的收据登记为 Supervisor 已观测执行。
+
+    checkpoint 校验要求 passed 证据的 execution_receipt 必须先由当前 claim
+    在当前目标下登记（digest → target_fingerprint）。judge 的电池是 core
+    本地子进程，不经过 worker MCP 通道，此前只写 artifact 不登记，导致
+    auto-clean 与 settle 的 covered 关单一律被拒。
+    """
+    registered = 0
+    for item in evidence or []:
+        if not isinstance(item, dict) or item.get("status") != "passed":
+            continue
+        receipt = item.get("execution_receipt")
+        if not isinstance(receipt, Mapping):
+            continue
+        artifact_path = item.get("artifact_path")
+        artifact_sha256 = item.get("artifact_sha256")
+        if not artifact_path or not artifact_sha256:
+            continue
+        try:
+            supervisor.register_observed_execution_receipt(
+                worker_id,
+                lease_id=str(claim.lease_id),
+                execution_id=str(claim.execution_id),
+                receipt=receipt,
+                artifact_path=str(artifact_path),
+                artifact_sha256=str(artifact_sha256),
+                target_fingerprint=str(target_fingerprint),
+            )
+        except Exception as exc:
+            print(f"[judge] ⚠ 收据登记失败 {artifact_path}：{str(exc)[:120]}")
+            continue
+        registered += 1
+    return registered
+
+
 def _claim_business_flows(supervisor: Any, root: Path, rules: dict[str, Any]) -> int:
     """业务链路组合关单（DOC-257 续）：参与单元全 covered + 图边证据在案。
 
@@ -140,6 +235,10 @@ def _claim_business_flows(supervisor: Any, root: Path, rules: dict[str, Any]) ->
         )
         if ev is None or ev.get("exit_code") != 0:
             continue
+        _register_battery_receipts(
+            supervisor, worker_id, claim, [ev],
+            state.target_fingerprint or supervisor.target_fingerprint,
+        )
         supervisor.submit_checkpoint(
             worker_id,
             checkpoint_id=f"flow-{worker_id}",
@@ -173,6 +272,83 @@ def _judge_log(event: str, **fields: Any) -> None:
         pass
 
 
+def _claim_and_start_judge(
+    supervisor: Any,
+    *,
+    file_path: str,
+    unit_group: list[str],
+    unit: str,
+    dangerous_units: set[str],
+    group_is_risky: bool,
+    root: Path,
+    worker_id: str,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Phase A 单组领取 + 启动（DOC-20261130-F）。
+
+    返回 ``(job, None)`` 成功；``(None, "skip")`` 可跳过（占用/启动失败，
+    启动失败时已释放本组 claim）；``(None, "drift")`` 目标漂移——整批性
+    失败，调用方须释放已建 claim 并交还宿主 rebind。原实现只 catch
+    ClaimRejected，漂移异常逃逸成 CLI 未处理崩溃且 claim 泄漏（上一轮实测）。
+    """
+    try:
+        claim = supervisor.claim_worker(
+            worker_id, unit_ids=unit_group, lease_seconds=1800.0,
+            allow_bundle=len(unit_group) > 1,
+        )
+    except audit_supervisor.InvalidCheckpoint as exc:
+        _judge_log(
+            "collect_drift_aborted", detail=str(exc)[:200],
+            worker_id=worker_id, unit=unit,
+        )
+        print(
+            "[judge] ✗ 目标漂移，终止本批领取："
+            f"{str(exc)[:140]}\n"
+            "  → 请宿主执行 `bugx supervisor rebind-target --root . "
+            "--reason \"<原因>\"` 后重跑 judge collect"
+        )
+        return None, "drift"
+    except audit_supervisor.ClaimRejected:
+        # 文件被并发占用或 bundle 不可用：退回单单元领取，仍冲突则跳过。
+        try:
+            claim = supervisor.claim_worker(
+                worker_id, unit_ids=[unit], lease_seconds=1800.0,
+            )
+            unit_group = [unit]
+        except audit_supervisor.ClaimRejected as exc:
+            print(f"[judge] 跳过 {unit_group[0]}：{str(exc)[:120]}")
+            return None, "skip"
+    try:
+        supervisor.start_worker(worker_id, provider="judge-collect")
+    except audit_supervisor.SupervisorError as exc:
+        # start 失败（租约代数前进/目标漂移/预算耗尽等）：立即释放刚建的
+        # claim（否则占容量直到租约到期），再跳过本组。
+        release_error = ""
+        try:
+            supervisor.record_worker_failure(
+                worker_id,
+                lease_id=claim.lease_id,
+                execution_id=claim.execution_id,
+                reason=f"judge start failed: {str(exc)[:80]}",
+            )
+        except Exception as release_exc:  # noqa: BLE001
+            release_error = f"；释放失败 {type(release_exc).__name__}: {str(release_exc)[:80]}"
+        print(f"[judge] 跳过 {unit}：start 失败 {str(exc)[:100]}{release_error}")
+        _judge_log(
+            "collect_start_failed", worker_id=worker_id,
+            unit=unit, detail=str(exc)[:200],
+        )
+        return None, "skip"
+    return {
+        "file_path": file_path,
+        "unit_group": list(claim.unit_ids),
+        "claim": claim,
+        "worker_id": worker_id,
+        "artifact_root": root / claim.artifact_root,
+        "group_is_risky": group_is_risky,
+        "dangerous": any(u in dangerous_units for u in claim.unit_ids),
+    }, None
+
+
 def collect(count: int = 8, claim_all: bool = False) -> int:
     """批量预占 + 电池取证 + 输出判读包。
 
@@ -181,6 +357,11 @@ def collect(count: int = 8, claim_all: bool = False) -> int:
     """
     root = resolve_project_root()
     supervisor = audit_supervisor.Supervisor(root, state_path=supervisor_state_path())
+    state = supervisor.status()
+    reclaimed = _release_interrupted_judge_claims(supervisor, state)
+    if reclaimed:
+        print(f"[judge] 自愈：释放上一轮中断遗留的 judge claim {reclaimed} 个")
+        state = supervisor.status()
     # 全量候选池：rank 只定优先序。按文件分组打包（DOC-257 打包修复）：
     # 同文件的全部 pending 单元并成一个 bundle claim——电池逐符号取证、
     # 一个判读包覆盖整文件。旧实现一文件一单元，同文件剩余单元必须等
@@ -226,7 +407,6 @@ def collect(count: int = 8, claim_all: bool = False) -> int:
         for grp, is_risky in ((trivial_group, False), (risky_group, True)):
             if grp:
                 plans.append((file_path, grp, is_risky))
-    state = supervisor.status()
     run_id = state.run_id
     fingerprint = state.target_fingerprint or supervisor.target_fingerprint
     packages: list[dict[str, Any]] = []
@@ -241,31 +421,29 @@ def collect(count: int = 8, claim_all: bool = False) -> int:
             break
         unit = unit_group[0]
         worker_id = f"worker-judge-{uuid.uuid4().hex[:8]}"
-        try:
-            claim = supervisor.claim_worker(
-                worker_id, unit_ids=unit_group, lease_seconds=1800.0,
-                allow_bundle=len(unit_group) > 1,
-            )
-        except audit_supervisor.ClaimRejected:
-            # 文件被并发占用或 bundle 不可用：退回单单元领取，仍冲突则跳过。
-            try:
-                claim = supervisor.claim_worker(
-                    worker_id, unit_ids=[unit], lease_seconds=1800.0,
-                )
-                unit_group = [unit]
-            except audit_supervisor.ClaimRejected as exc:
-                print(f"[judge] 跳过 {unit_group[0]}：{str(exc)[:120]}")
-                continue
-        supervisor.start_worker(worker_id, provider="judge-collect")
-        claimed_jobs.append({
-            "file_path": file_path,
-            "unit_group": list(claim.unit_ids),
-            "claim": claim,
-            "worker_id": worker_id,
-            "artifact_root": root / claim.artifact_root,
-            "group_is_risky": group_is_risky,
-            "dangerous": any(u in dangerous_units for u in claim.unit_ids),
-        })
+        job, err = _claim_and_start_judge(
+            supervisor,
+            file_path=file_path, unit_group=list(unit_group), unit=unit,
+            dangerous_units=dangerous_units, group_is_risky=group_is_risky,
+            root=root, worker_id=worker_id,
+        )
+        if err == "drift":
+            # DOC-20261130-F：漂移属整批性失败——立即释放本批已建 claim
+            #（running 态），不留给租约到期/self-heal，然后交还宿主 rebind。
+            for job_done in claimed_jobs:
+                try:
+                    supervisor.record_worker_failure(
+                        job_done["worker_id"],
+                        lease_id=job_done["claim"].lease_id,
+                        execution_id=job_done["claim"].execution_id,
+                        reason="collect_drift_aborted",
+                    )
+                except Exception:  # noqa: BLE001 - 释放失败不掩盖漂移主因
+                    pass
+            return 2
+        if err == "skip" or job is None:
+            continue
+        claimed_jobs.append(job)
     # Phase B（并行）：电池是子进程 IO，组间无共享可变状态（各自
     # artifact_root），跨组并发执行——耗时主瓶颈（实测 collect 电池
     # 串行 ~13-16s/单元、一批 6-8 组 90-110s）由此收敛近线性。
@@ -378,6 +556,9 @@ def collect(count: int = 8, claim_all: bool = False) -> int:
                 )
                 job["backstop_signals"] = backstop_signals
             else:
+                _register_battery_receipts(
+                    supervisor, worker_id, claim, evidence, fingerprint,
+                )
                 payload = judge_pipeline.checkpoint_payload_from_verdict(
                     {"worker_id": worker_id, "unit_ids": list(claim.unit_ids)},
                     {"verdict": "clean", "findings": [],
@@ -688,6 +869,9 @@ def settle(verdicts_path: Path) -> int:
                 print(f"[judge] ↺ {unit_id}: {merged_n} 条指纹变体归并到既有主指纹")
         verdict_started = time.time()
         try:
+            _register_battery_receipts(
+                supervisor, worker_id, claim_state, battery_evidence, fingerprint,
+            )
             supervisor.submit_checkpoint(
                 worker_id,
                 checkpoint_id=payload["checkpoint_id"],

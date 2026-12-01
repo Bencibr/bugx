@@ -4,13 +4,11 @@
 from __future__ import annotations
 
 import datetime as dt
-import errno
 import hashlib
 import json
 import os
 import re
 import sqlite3
-import stat
 import sys
 import tempfile
 import threading
@@ -20,16 +18,6 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import quote
-
-try:
-    import fcntl as _fcntl
-except ImportError:  # pragma: no cover - Windows
-    _fcntl = None
-
-try:
-    import msvcrt as _msvcrt
-except ImportError:  # pragma: no cover - POSIX
-    _msvcrt = None
 
 SCHEMA_VERSION = 14
 DEFAULT_LEDGER = Path(".bugx/knowledge/lesson-ledger.json")
@@ -368,80 +356,22 @@ def _journal_mode_lock(db: Path) -> Iterator[None]:
     """Serialize SQLite journal-mode transitions across threads and processes."""
     canonical_db = db.resolve(strict=False)
     lock_path = canonical_db.with_name(canonical_db.name + ".journal-mode.lock")
-    assert_no_symlink_components(lock_path)
-    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    flags |= getattr(os, "O_BINARY", 0)
-    try:
-        descriptor = os.open(lock_path, flags, 0o600)
-    except OSError as exc:
-        raise LessonLedgerError("SQLite journal-mode 锁无法安全打开") from exc
 
-    acquired = False
-    thread_acquired = False
+    from core.secure_atomic import AtomicWriteError, file_lock
+
+    # file_lock 每次新开 fd 且无重入计数，同进程两 fd 的 flock 互斥 → 线程锁必须保留
+    if not _JOURNAL_MODE_THREAD_LOCK.acquire(timeout=10.0):
+        raise LessonLedgerError("SQLite journal-mode 线程锁等待超过 10 秒")
     try:
-        if not _JOURNAL_MODE_THREAD_LOCK.acquire(timeout=10.0):
-            raise LessonLedgerError("SQLite journal-mode 线程锁等待超过 10 秒")
-        thread_acquired = True
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            raise LessonLedgerError("SQLite journal-mode 锁必须是普通文件")
-        if hasattr(os, "fchmod"):
-            os.fchmod(descriptor, 0o600)
-        deadline = time.monotonic() + 10.0
-        if _fcntl is not None:
-            while True:
-                try:
-                    _fcntl.flock(
-                        descriptor, _fcntl.LOCK_EX | _fcntl.LOCK_NB,
-                    )
-                    acquired = True
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        raise LessonLedgerError(
-                            "SQLite journal-mode 锁等待超过 10 秒"
-                        )
-                    time.sleep(0.05)
-        elif _msvcrt is not None:  # pragma: no cover - Windows
-            if os.fstat(descriptor).st_size == 0:
-                os.write(descriptor, b"\0")
-            while True:
-                try:
-                    os.lseek(descriptor, 0, os.SEEK_SET)
-                    _msvcrt.locking(descriptor, _msvcrt.LK_NBLCK, 1)
-                    acquired = True
-                    break
-                except OSError as exc:
-                    if exc.errno not in {
-                        errno.EACCES, errno.EAGAIN, errno.EDEADLK,
-                        getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
-                    }:
-                        raise LessonLedgerError(
-                            "SQLite journal-mode 锁获取失败"
-                        ) from exc
-                    if time.monotonic() >= deadline:
-                        raise LessonLedgerError(
-                            "SQLite journal-mode 锁等待超过 10 秒"
-                        ) from exc
-                    time.sleep(0.05)
-        else:  # pragma: no cover - unsupported platform
-            raise LessonLedgerError(
-                "当前平台没有可用的 SQLite journal-mode 文件锁"
-            )
-        yield
-    finally:
         try:
-            if acquired:
-                if _fcntl is not None:
-                    _fcntl.flock(descriptor, _fcntl.LOCK_UN)
-                elif _msvcrt is not None:  # pragma: no cover - Windows
-                    os.lseek(descriptor, 0, os.SEEK_SET)
-                    _msvcrt.locking(descriptor, _msvcrt.LK_UNLCK, 1)
-        finally:
-            try:
-                os.close(descriptor)
-            finally:
-                if thread_acquired:
-                    _JOURNAL_MODE_THREAD_LOCK.release()
+            with file_lock(lock_path, shared=False, mode="wait", timeout=10.0):
+                yield
+        except TimeoutError as exc:
+            raise LessonLedgerError("SQLite journal-mode 锁等待超过 10 秒") from exc
+        except (AtomicWriteError, OSError) as exc:
+            raise LessonLedgerError("SQLite journal-mode 锁获取失败") from exc
+    finally:
+        _JOURNAL_MODE_THREAD_LOCK.release()
 
 
 def _ensure_wal_mode(connection: sqlite3.Connection) -> bool:

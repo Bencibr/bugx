@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping, Sequence
 from core.runtime import bugx_logging
 from core.infra.build_info import BASE_VERSION
 import core.bugx_paths as bugx_paths
+from core.governance import untrusted_envelope
 from core.mcp_handlers import (
     MAX_MCP_REQUEST_BYTES,
     McpProtocolError,
@@ -84,7 +85,6 @@ def serve(
     root: Path,
     *,
     role: str = "host",
-    takeover: bool = False,
     idle_interval: float | None = None,
     exit_hook: Callable[[int], None] | None = None,
 ) -> int:
@@ -98,13 +98,19 @@ def serve(
     activity = activity_cls(role)
     service.activity = activity
 
-    controller_lease = None
     if role == "host" and service.is_initialized():
         # 多宿主并发模式：启动期不再强占独占 controller.lock，改为注册到
         # state_root/hosts.json 并校验协议版本兼容（由 supervisor.json.lock 保护）。
         register_host = getattr(service, "register_host", None)
         if callable(register_host):
-            register_host()
+            try:
+                register_host()
+            except (OSError, TimeoutError):
+                pass
+        try:
+            _cl._clear_host_channel_unavailable(service._scope().state_root)
+        except Exception:
+            pass
 
     channel_idle_monitor_func = _get_bms_attr("_channel_idle_monitor_loop", _cl._channel_idle_monitor_loop)
     channel_stop = threading.Event()
@@ -115,7 +121,6 @@ def serve(
         target=channel_idle_monitor_func,
         args=(service, activity, channel_stop),
         kwargs={
-            "lease": controller_lease,
             "interval": idle_interval,
             "exit_hook": exit_hook,
             "initial_parent_pid": initial_parent_pid,
@@ -311,7 +316,11 @@ def serve(
                 uri = params.get("uri")
                 if not isinstance(uri, str) or not uri.strip():
                     raise McpProtocolError(i18n_exc_func("mcp.resources_read_uri_required", "resources/read 缺少有效的 uri 参数"), -32602)
-                result = service.read_resource(uri)
+                # Resource 文本（mistakes 错题本/findings/画像）是账本与目标项目回显，
+                # 必须经统一数据信封框定后才进宿主上下文。
+                result = untrusted_envelope.wrap_resource_result(
+                    service.read_resource(uri), uri,
+                )
             elif method == "prompts/list":
                 result = {"prompts": prompt_defs_func()}
             elif method == "prompts/get":
@@ -415,8 +424,6 @@ def serve(
     if callable(detach_host):
         detach_host(reason="connection_closed")
     service.clear_session_proof()
-    if controller_lease is not None:
-        controller_lease.release()
     return 0
 
 
@@ -435,20 +442,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("serve", nargs="?", default="serve")
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--role", choices=sorted(MCP_ROLES), default="host")
-    parser.add_argument(
-        "--takeover", action="store_true",
-        help=(
-            "DOC-230 3.1 层 3：仅当 host 通道持有者**闲置超阈值且未自退**时，"
-            "SIGTERM 接管其租约（默认关闭）"
-        ),
-    )
     args = parser.parse_args(argv)
     if args.serve != "serve":
         parser.error("只支持 `serve`")
     try:
         serve_func = _get_bms_attr("serve", serve)
         resolve_root_func = _get_bms_attr("_resolve_serve_root", _resolve_serve_root)
-        return serve_func(resolve_root_func(args.root), role=args.role, takeover=args.takeover)
+        return serve_func(resolve_root_func(args.root), role=args.role)
     except McpProtocolError as exc:
         print(f"bugx-supervisor 启动失败: {exc}", file=sys.stderr)
         return 2

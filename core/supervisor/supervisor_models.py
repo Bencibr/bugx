@@ -263,6 +263,12 @@ MAX_LIFECYCLE_BLOCKED_PER_GATE = 50
 # DOC-203 D3：每个 claim 允许的长调用声明次数上限；总占用仍受
 # total_lease_deadline 与 run 级 max_wall_seconds 双重封顶。
 MAX_LONG_CALLS_PER_CLAIM = 5
+
+# DOC-SETTLE：结算栅栏相位。挖掘层保持多写者并行；draining/settling 期间
+# claim/pull 停止签发**新**租约（在途 checkpoint/heartbeat 不受影响）；
+# 结算权威唯一（owner_host_id + epoch），deadline 过期自动失效并由接管者
+# epoch+1，杜绝多宿主各自收口（多端）与 owner 崩溃死锁。
+SETTLEMENT_PHASES = ("draining", "settling", "settled", "aborted")
 # A hostname may legally be longer than the historical 256-byte token limit.
 # Keep the persisted fingerprint bounded while leaving room for all four
 # identity fields.
@@ -622,6 +628,20 @@ class SchedulingMetrics:
         )
 
 
+def validate_business_admissions(state: RunState) -> None:
+    """coverage 成员校验（分片 merge 后由 StateStore 调用）；语义与 legacy 一致。"""
+    admissions = getattr(state, "business_admissions", {}) or {}
+    for unit, record in admissions.items():
+        if (not isinstance(unit, str) or not unit_kind.is_business(unit)
+                or unit not in (state.coverage or {})
+                or not isinstance(record, dict)
+                or not isinstance(record.get("reason"), str) or not record["reason"].strip()
+                or isinstance(record.get("risk_score"), bool)
+                or not isinstance(record.get("risk_score"), (int, float))
+                or not 70 <= record["risk_score"] <= 100):
+            raise PersistenceError("business_admissions 包含无效授权")
+
+
 @dataclass
 class RunState:
     """可持久化的 Supervisor 状态快照。"""
@@ -658,6 +678,8 @@ class RunState:
     # paired with an older state revision.
     findings_revision: int = 0
     report_seal: dict[str, object] | None = None
+    # DOC-SETTLE：结算栅栏状态（None = idle）。结构见 SETTLEMENT_PHASES 注释。
+    settlement: dict[str, object] | None = None
     report_consumption: dict[str, object] = field(default_factory=lambda: {"phase": "OPEN"})
     verification_runs: list[dict[str, object]] = field(default_factory=list)
     verification_protocol_version: int = 2
@@ -667,6 +689,9 @@ class RunState:
     })
     scheduling_metrics: SchedulingMetrics = field(default_factory=SchedulingMetrics)
     coverage: dict[str, str] = field(default_factory=dict)
+    # 存储分片（DOC-STORAGE-V2）：coverage 不再内联进 supervisor.json，
+    # 主快照只保留 sidecar 内容哈希用于绑定校验。
+    coverage_sha256: str | None = None
     history: list[dict[str, object]] = field(default_factory=list)
     audit_head: str = ""
     # Hash-chain anchor for the first retained event after bounded compaction.
@@ -793,12 +818,14 @@ class RunState:
             "findings": copy.deepcopy(self.findings),
             "findings_revision": self.findings_revision,
             "report_seal": copy.deepcopy(self.report_seal),
+            "settlement": copy.deepcopy(self.settlement),
             "report_consumption": copy.deepcopy(self.report_consumption),
             "verification_runs": copy.deepcopy(self.verification_runs),
             "verification_protocol_version": self.verification_protocol_version,
             "supervisor_protocol_version": self.supervisor_protocol_version,
             "confirmation_gate": copy.deepcopy(self.confirmation_gate),
             "coverage": dict(sorted(self.coverage.items())),
+            "coverage_sha256": self.coverage_sha256,
             "business_admissions": copy.deepcopy(self.business_admissions),
             "history": copy.deepcopy(self.history),
             # A1：惰性校验锚点随状态持久化，使跨进程的每次加载都跳过
@@ -910,12 +937,19 @@ class RunState:
                     None if value.get("report_seal") is None
                     else copy.deepcopy(dict(value.get("report_seal")))
                 ),
+                settlement=(
+                    None if value.get("settlement") is None
+                    else copy.deepcopy(dict(value.get("settlement")))
+                ),
                 report_consumption=copy.deepcopy(dict(value.get("report_consumption", {"phase": "OPEN"}))),
                 verification_runs=copy.deepcopy(value.get("verification_runs", [])),
                 verification_protocol_version=int(value.get("verification_protocol_version", 1)),
                 supervisor_protocol_version=int(value.get("supervisor_protocol_version", 1)),
                 confirmation_gate=copy.deepcopy(dict(confirmation_raw)),
                 coverage={str(key): str(item) for key, item in coverage_raw.items()},
+                coverage_sha256=(
+                    str(value["coverage_sha256"]) if value.get("coverage_sha256") else None
+                ),
                 history=copy.deepcopy(history_raw),  # type: ignore[arg-type]
                 audit_head=str(value.get("audit_head", "")),
                 history_base_seq=int(value.get("history_base_seq", 1)),
@@ -996,15 +1030,26 @@ class RunState:
                     }
         if not isinstance(admissions, dict):
             raise PersistenceError("business_admissions 必须是对象")
+        # 存储分片（DOC-STORAGE-V2）：sharded 快照的 coverage 在 StateStore 读路径
+        # 才从 sidecar 合并，from_dict 阶段做不了「unit ∈ coverage」成员校验——
+        # 结构校验照做，成员校验延迟到 merge 后（_admissions_pending_membership）。
+        sharded_coverage = bool(value.get("coverage_sha256")) and not coverage_raw
         for unit, record in admissions.items():
-            if (not isinstance(unit, str) or not unit_kind.is_business(unit)
-                    or unit not in state.coverage or not isinstance(record, dict)
-                    or not isinstance(record.get("reason"), str) or not record["reason"].strip()
-                    or isinstance(record.get("risk_score"), bool)
-                    or not isinstance(record.get("risk_score"), (int, float))
-                    or not 70 <= record["risk_score"] <= 100):
+            structural_bad = (
+                not isinstance(unit, str) or not unit_kind.is_business(unit)
+                or not isinstance(record, dict)
+                or not isinstance(record.get("reason"), str) or not record["reason"].strip()
+                or isinstance(record.get("risk_score"), bool)
+                or not isinstance(record.get("risk_score"), (int, float))
+                or not 70 <= record["risk_score"] <= 100
+            )
+            if sharded_coverage:
+                if structural_bad:
+                    raise PersistenceError("business_admissions 包含无效授权")
+            elif structural_bad or unit not in state.coverage:
                 raise PersistenceError("business_admissions 包含无效授权")
         state.business_admissions = copy.deepcopy(admissions)
+        state._admissions_pending_membership = sharded_coverage and bool(admissions)
         if not state.run_id or state.round_no < 1 or state.revision < 0:
             raise PersistenceError("state 基本字段无效")
         if state.history_base_seq < 1 or not isinstance(state.history_base_hash, str):
@@ -1070,6 +1115,32 @@ class RunState:
             raise PersistenceError("confirmation_gate 必须是对象")
         if state.report_seal is not None and not isinstance(state.report_seal, dict):
             raise PersistenceError("report_seal 必须是对象或 null")
+        if state.settlement is not None and not isinstance(state.settlement, dict):
+            raise PersistenceError("settlement 必须是对象或 null")
+        if isinstance(state.settlement, dict):
+            missing_settlement = (
+                {"phase", "owner_host_id", "epoch", "requested_at", "deadline"}
+                - set(state.settlement)
+            )
+            if missing_settlement:
+                raise PersistenceError(
+                    f"settlement 缺字段: {sorted(missing_settlement)}"
+                )
+            if state.settlement.get("phase") not in SETTLEMENT_PHASES:
+                raise PersistenceError("settlement.phase 非法")
+            try:
+                if int(state.settlement.get("epoch")) <= 0:
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise PersistenceError("settlement.epoch 必须是正整数") from None
+            for settlement_time_key in ("requested_at", "deadline"):
+                try:
+                    if not math.isfinite(float(state.settlement.get(settlement_time_key))):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise PersistenceError(
+                        f"settlement.{settlement_time_key} 必须是有限数字"
+                    ) from None
         if not isinstance(state.report_consumption, dict):
             raise PersistenceError("report_consumption 必须是对象")
         if state.report_consumption.get("phase", "OPEN") not in {

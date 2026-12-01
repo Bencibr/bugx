@@ -49,6 +49,7 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
         "--value", required=True,
         help="选项取值（option value）或 1 起始的选项序号；文本/密钥题填原始文本",
     )
+    answer_parser.add_argument("--request-id", help="当前结构化启动问题的 request_id")
     _add_root(answer_parser)
     answer_parser.add_argument("--json", action="store_true", help="以 JSON 输出")
     answer_parser.set_defaults(handler=command_interaction)
@@ -57,6 +58,7 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     cancel_parser.add_argument("question_id")
     _add_root(cancel_parser)
     cancel_parser.add_argument("--reason", default="", help="取消原因（写入审计记录）")
+    cancel_parser.add_argument("--request-id", help="当前结构化启动问题的 request_id")
     cancel_parser.add_argument("--json", action="store_true", help="以 JSON 输出")
     cancel_parser.set_defaults(handler=command_interaction)
 
@@ -72,11 +74,18 @@ def _load_store() -> Any:
 
 def _question_summary(record: dict[str, Any]) -> dict[str, Any]:
     request = record.get("request") or {}
-    answers = record.get("answers") or []
+    answers = [answer for answer in (record.get("answers") or []) if isinstance(answer, dict)]
+    if record.get("phase") == "startup":
+        request_id = record.get("request_id")
+        answers = [a for a in answers if request_id and a.get("request_id") == request_id]
     pending = [answer for answer in answers if not answer.get("consumed_at")]
     cancel_marker = record.get("cancel") or {}
     return {
         "question_id": record.get("question_id"),
+        "request_id": record.get("request_id"),
+        "resume_via_mailbox": (
+            record.get("phase") != "startup" or bool(request.get("resume_via_mailbox"))
+        ),
         "phase": record.get("phase"),
         # kind/title/question 都存在 ``record["request"]`` 里，顶层没有副本；
         # 直接读 ``record.get("kind")`` 会永远输出 null（实测踩到）。
@@ -113,20 +122,16 @@ def _print_pending(rows: list[dict[str, Any]], root: Path) -> None:
         print(f"  - {row['question_id']}（phase={row['phase']}）{row['question']}")
         if options:
             print(f"      可选项：{options}")
-        print(
-            "      回答：bugx interaction answer "
-            f"{row['question_id']} --value <值>"
-        )
+        if row["resume_via_mailbox"]:
+            request_arg = f" --request-id {row['request_id']}" if row["request_id"] else ""
+            print(f"      回答：bugx interaction answer {row['question_id']}{request_arg} --value <值>")
 
 
 def _command_list(args: argparse.Namespace, store: Any, root: Path) -> int:
-    rows = [_question_summary(record) for record in store.list_records(root)]
+    records = store.list_records(root)
     if not getattr(args, "all", False):
-        # 默认列出「尚未消费」的问题：created 无 answer（全新待答）、
-        # answered 有 pending 答案（待宿主回灌）都属于未消费；只有 consumed
-        # （有 answers 且无 pending）才隐藏。原条件 answered or cancelled 恰好
-        # 把全新问题排除、把已消费问题留下，与本命令帮助语义相反。
-        rows = [row for row in rows if not row["consumed"]]
+        records = [record for record in records if store.pending_request(record, root)]
+    rows = [_question_summary(record) for record in records]
     if getattr(args, "json", False):
         _emit_json({"status": "ok", "root": str(root), "count": len(rows), "questions": rows})
         return 0
@@ -151,6 +156,8 @@ def _command_show(args: argparse.Namespace, store: Any, root: Path) -> int:
         return 0
     summary = _question_summary(record)
     print(f"问题 id：{summary['question_id']}（phase={summary['phase']}, kind={summary['kind']}）")
+    if summary["request_id"]:
+        print(f"请求标识：{summary['request_id']}")
     print(f"问题：{summary['question']}")
     for option in summary["options"]:
         print(f"  - {option['value']}：{option['label']}")
@@ -161,7 +168,9 @@ def _command_show(args: argparse.Namespace, store: Any, root: Path) -> int:
 
 def _command_answer(args: argparse.Namespace, store: Any, root: Path) -> int:
     try:
-        record = store.submit_answer(args.question_id, args.value, root=root)
+        answer = store.submit_answer(
+            args.question_id, args.value, root=root, request_id=getattr(args, "request_id", None),
+        )
     except store.UnknownQuestion as exc:
         if getattr(args, "json", False):
             _emit_json({"status": "error", "root": str(root), "error": str(exc)})
@@ -184,29 +193,32 @@ def _command_answer(args: argparse.Namespace, store: Any, root: Path) -> int:
         else:
             print(f"[bugx interaction] ✗ {exc}")
         return 1
+    request_id = answer.get("request_id")
     if getattr(args, "json", False):
         _emit_json({
             "status": "ok", "root": str(root), "question_id": args.question_id,
-            "value": args.value, "answers": len(record.get("answers") or []),
+            "value": answer["value"], "request_id": request_id,
+            "resume_args": ["--startup-request-id", request_id] if request_id else [],
         })
     else:
-        print(
-            f"[bugx interaction] ✓ 已记录 {args.question_id} = {args.value}；"
-            "重新运行 bugx engine pre 即可消费该答案。"
-        )
+        print(f"[bugx interaction] ✓ 已记录 {args.question_id} = {answer['value']}。")
+        if request_id:
+            print(f"重新执行原启动命令并附加 --startup-request-id {request_id}。")
     return 0
 
 
 def _command_cancel(args: argparse.Namespace, store: Any, root: Path) -> int:
     try:
-        marker = store.cancel(args.question_id, root=root, reason=args.reason)
+        marker = store.cancel(
+            args.question_id, root=root, reason=args.reason, request_id=getattr(args, "request_id", None),
+        )
     except store.UnknownQuestion as exc:
         if getattr(args, "json", False):
             _emit_json({"status": "error", "root": str(root), "error": str(exc)})
         else:
             print(f"[bugx interaction] ✗ {exc}")
         return 2
-    except store.StoreUnavailable as exc:
+    except (store.StoreUnavailable, store.AnswerRejected) as exc:
         if getattr(args, "json", False):
             _emit_json({"status": "error", "root": str(root), "error": str(exc)})
         else:
@@ -218,7 +230,7 @@ def _command_cancel(args: argparse.Namespace, store: Any, root: Path) -> int:
             "question_id": args.question_id, "cancel": marker,
         })
     else:
-        print(f"[bugx interaction] ✓ 已取消 {args.question_id}；下一次 pre 将按放弃处理。")
+        print(f"[bugx interaction] ✓ 已取消 {args.question_id}。")
     return 0
 
 
@@ -245,4 +257,11 @@ def command_interaction(args: argparse.Namespace) -> int:
     if handler is None:  # pragma: no cover - argparse 已限定 choices
         print(f"[bugx interaction] 错误: 未知子命令 {subcommand}")
         return 1
-    return handler(args, store, root)
+    try:
+        return handler(args, store, root)
+    except store.StoreUnavailable as exc:
+        if getattr(args, "json", False):
+            _emit_json({"status": "error", "root": str(root), "error": str(exc)})
+        else:
+            print(f"[bugx interaction] ✗ {exc}")
+        return 1

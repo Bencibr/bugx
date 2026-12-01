@@ -26,6 +26,7 @@ from core.launch_phases.common import (
     child_environment,
     run_child,
     run_verify_life,
+    set_last_child_failure,
     POLLING_DECISION_REQUIRED,
     REVIEW_DECISION_LATER,
     bugx_paths,
@@ -73,14 +74,6 @@ except ImportError:
     maybe_onboard = get_state = sync_layers = None
 
 
-# A preset is a responsibility-governance convenience, never an authority to
-# waive a release gate.  Version, integrity, and identity failures therefore
-# bypass preset resolution and remain blocked until the gate itself passes.
-CRITICAL_STARTUP_GATES = frozenset({
-    "version", "version_contract", "project_layout", "integrity", "integrity_contract", "identity",
-    "identity_contract", "版本声明一致性", "源码防外泄门禁", "目标端物理隔离门禁",
-})
-
 try:
     from core.coverage import coverage_bootstrap
 except ImportError:
@@ -99,12 +92,6 @@ try:
     from core.runtime import project_profile
 except ImportError:
     project_profile = None
-
-try:
-    from core.ledger import lesson_ledger
-except ImportError:
-    lesson_ledger = None
-
 
 # DESIGN_SPEC（启动门禁反自旋）：任何启动门禁失败时都必须注入强停止词与停机指示，
 # 遏制模型在无外部事实的情况下多轮重试、发散自旋。此处是**唯一**文案来源。
@@ -383,18 +370,11 @@ def git_startup_gate(environment=None, *, auto_init: bool = False) -> bool:
     detail = str(snapshot.get("detail") or "Git 环境检查失败")
     if snapshot.get("root"):
         detail = f"项目根目录：{snapshot['root']}；{detail}"
-    if emit_startup_gate(
+    emit_startup_gate(
         "git_environment", question, options,
         environment=environment,
         detail=detail,
-    ) is True:
-        if startup_environment is not None:
-            try:
-                refreshed = startup_environment.detect_git(resolve_project_root())
-                if isinstance(refreshed, dict) and refreshed.get("ready") is True:
-                    return True
-            except Exception:
-                pass
+    )
     return False
 
 def emit_startup_gate(
@@ -404,7 +384,8 @@ def emit_startup_gate(
     *,
     environment=None,
     detail: str = "",
-) -> bool:
+    resume_via_mailbox: bool = False,
+) -> None:
     """Emit exactly one machine-readable interaction request for the host Agent.
 
     The core process cannot invoke OpenCode/Claude UI tools itself. In a
@@ -416,8 +397,6 @@ def emit_startup_gate(
     only an opaque business whitelist identifier. Requiring a value here
     prevents a future gate from falling back to label parsing in adapters.
     """
-    # (dev-only harness stripped for stable release)
-
     environment = environment or detect_startup_environment()
     if _interaction is None:
         raise RuntimeError("统一交互组件不可用，拒绝降级为旧文本门禁")
@@ -443,10 +422,14 @@ def emit_startup_gate(
         reason=detail or question,
         environment=environment,
     )
-    result = _interaction.emit_request(interaction_question, environment)
+    result = _interaction.emit_request(
+        interaction_question, environment, resume_via_mailbox=resume_via_mailbox,
+    )
     if result.status != _interaction.NEEDS_DECISION:
-        raise RuntimeError(f"无法输出交互请求 {gate}: {result.reason or result.status}")
-    return False
+        from core.runtime.interaction_store import StoreUnavailable
+
+        raise StoreUnavailable(f"无法输出交互请求 {gate}: {result.reason or result.status}")
+    set_last_child_failure(f"等待启动门禁 {gate} 的用户决策")
 
 def pre_has_explicit_startup_choices(argv: list[str]) -> bool:
     """Whether a non-interactive caller supplied every user startup choice."""

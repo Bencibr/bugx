@@ -12,6 +12,7 @@
 """
 
 from __future__ import annotations
+import urllib.request
 # --- 引擎导入根（直接执行脚本时自举 core.* 命名空间）---
 import sys as _sys
 from pathlib import Path as _Path

@@ -571,12 +571,16 @@ def _execute_autonomous_worker(
 
     # 1. 确认 Worker 启动（并发重叠门禁依赖）
     try:
-        sup.start_worker(worker_id, provider=active_provider, execution_id=execution_id)
+        started_claim = sup.start_worker(
+            worker_id, provider=active_provider, execution_id=execution_id,
+        )
+        claim = started_claim or claim
     except Exception as exc:
         raise WorkerRuntimeError(
             f"Worker {worker_id} 启动失败，已中止单元 {', '.join(unit_ids)}: {exc}"
         ) from exc
 
+    heartbeat_nonce = getattr(claim, "heartbeat_nonce", None)
     # C1：心跳保活。无人值守 worker 的模型调用 + 差分验证 + 补丁合成可
     # 轻松超过 450s 的心跳断流窗口（租约本身 1800s+），期间若无心跳，
     # 同批其他线程的 refresh 会把本 claim 判为僵尸并抢占，最终
@@ -585,7 +589,7 @@ def _execute_autonomous_worker(
         # lease_seconds 默认 1800 且必须 >0（0 会被 ClaimRejected）。
         # 保活失败绝不阻断审计主流程（降级为无保活）。
         try:
-            sup.heartbeat(worker_id)
+            sup.heartbeat(worker_id, heartbeat_nonce=heartbeat_nonce)
         except Exception:
             pass
 

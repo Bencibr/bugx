@@ -234,10 +234,12 @@ class FaultMatrixRunner:
         sup.start(coverage_units=["内部:测试工具异常"])
         w_id = "worker-tool-fail-01"
         claim = sup.claim_worker(w_id, unit_ids=["内部:测试工具异常"], lease_seconds=60.0)
-        sup.start_worker(w_id)
+        claim = sup.start_worker(w_id) or claim
 
         # 记录 tool_call
-        sup.record_tool_call(w_id, tool_name="failing_tool")
+        sup.record_tool_call(
+            w_id, tool_name="failing_tool", heartbeat_nonce=claim.heartbeat_nonce,
+        )
 
         # 模拟 MCP 工具抛错或执行失败，调用 record_worker_failure
         error_msg = "MCP ToolExecutionError: exit code 127"
@@ -541,6 +543,28 @@ class FaultMatrixRunner:
             art_file.write_text("ok", encoding="utf-8")
             art_sha = hashlib.sha256(b"ok").hexdigest()
             fingerprint = str(sup.status().target_fingerprint or "")
+            # 现行契约：passed evidence 的 execution receipt 必须由 Supervisor
+            # 观测登记，否则控制组会被 receipt 门误伤，漂移门无法被真正验证。
+            candidate_receipt = {
+                "schema_version": 1,
+                "execution_id": claim.execution_id,
+                "worker_id": w_id,
+                "lease_id": claim.lease_id,
+                "command": "test",
+                "exit_code": 0,
+                "artifact_path": str(art_file.relative_to(target_dir)),
+                "artifact_sha256": art_sha,
+                "status": "passed",
+            }
+            execution_receipt = sup.register_observed_execution_receipt(
+                w_id,
+                lease_id=claim.lease_id,
+                execution_id=claim.execution_id,
+                receipt=candidate_receipt,
+                artifact_path=str(art_file.relative_to(target_dir)),
+                artifact_sha256=art_sha,
+                target_fingerprint=fingerprint,
+            )
             evidence = {
                 unit: {
                     "artifact_path": str(art_file.relative_to(target_dir)),
@@ -554,17 +578,7 @@ class FaultMatrixRunner:
                     "target_fingerprint": fingerprint,
                     "timestamp": time.time(),
                     "worker_id": w_id,
-                    "execution_receipt": {
-                        "schema_version": 1,
-                        "execution_id": claim.execution_id,
-                        "worker_id": w_id,
-                        "lease_id": claim.lease_id,
-                        "command": "test",
-                        "exit_code": 0,
-                        "artifact_path": str(art_file.relative_to(target_dir)),
-                        "artifact_sha256": art_sha,
-                        "status": "passed",
-                    },
+                    "execution_receipt": execution_receipt,
                 }
             }
             rejected = False

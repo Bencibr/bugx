@@ -268,6 +268,14 @@ def _dynamic_mcp_args(argv: list[str]) -> list[str]:
     return out
 
 
+def _yaml_single_quote(value: str) -> str:
+    """Escape a value as a single-quoted YAML scalar, rejecting newlines/NUL."""
+    text = str(value)
+    if "\n" in text or "\r" in text or "\x00" in text:
+        raise ValueError(f"路径包含非法控制字符/换行，拒绝写入 YAML: {text!r}")
+    return "'" + text.replace("'", "''") + "'"
+
+
 def _mcp_insert_block(root: Path | None) -> str:
     """生成官方 ``dsh-mcp-client`` 的三条 stdio 条目（顶层 ``- insert:``），根绝对化。
 
@@ -294,7 +302,7 @@ def _mcp_insert_block(root: Path | None) -> str:
                 lines.append(f"          - '{token}'")
         else:
             root_str = str(resolved_root)
-            lines.extend(f"          - '{token.replace('{ROOT}', root_str)}'" for token in argv)
+            lines.extend(f"          - {_yaml_single_quote(token.replace('{ROOT}', root_str))}" for token in argv)
     return "\n".join(lines) + "\n"
 
 
@@ -355,9 +363,11 @@ def _upgrade_installed_dsh_plugin(plugin_dir: Path, root: Path | None) -> bool:
         docs_args = "          - mcp\n          - docs\n          - serve\n"
     else:
         r = str(resolved_root)
-        args_block = f"          - mcp\n          - serve\n          - --root\n          - '{r}'\n"
-        worker_args = f"          - mcp\n          - serve\n          - --root\n          - '{r}'\n          - --role\n          - worker\n"
-        docs_args = f"          - mcp\n          - docs\n          - serve\n          - --root\n          - '{r}'\n          - --db\n          - '{r}/.bugx/knowledge/docs.sqlite3'\n"
+        rq = _yaml_single_quote(r)
+        dbq = _yaml_single_quote(f"{r}/.bugx/knowledge/docs.sqlite3")
+        args_block = f"          - mcp\n          - serve\n          - --root\n          - {rq}\n"
+        worker_args = f"          - mcp\n          - serve\n          - --root\n          - {rq}\n          - --role\n          - worker\n"
+        docs_args = f"          - mcp\n          - docs\n          - serve\n          - --root\n          - {rq}\n          - --db\n          - {dbq}\n"
 
     patch_text = (
         "# BugX DSH plugin bundle patch (upgraded by bugx install)\n"

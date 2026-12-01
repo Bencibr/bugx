@@ -93,7 +93,10 @@ def autonomous_policy(config: Mapping[str, str] | None) -> dict[str, object] | N
     policy: dict[str, object] = {
         "schema_version": AUTONOMOUS_POLICY_SCHEMA_VERSION,
         "mode": "autonomous",
-        "auth": {"required": True, "source": "bugx_session"},
+        # 认证凭据的真实载体：看板/CLI 走 HttpOnly Cookie ``bugx_token``，
+        # 机读通道走 Authorization Bearer。旧值是一个从未存在过的名字（幻影声明），
+        # 会让下游按错误来源实现认证。
+        "auth": {"required": True, "source": "bugx_token"},
         "cloud_sync": {"enabled": cloud_sync == "sync", "policy": cloud_sync},
         "mcp": {
             "auto_install": auto_install in _TRUE_VALUES,

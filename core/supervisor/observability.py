@@ -6,8 +6,91 @@
 
 from __future__ import annotations
 
+import time
+from collections import Counter
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
+
+
+def summarize_coverage(coverage: Mapping[str, str]) -> dict[str, object]:
+    """Summarize the canonical unit-to-status map for status consumers.
+
+    口径唯一真源：
+    - ``covered``   ：严格证据覆盖（仅 ``covered``），对外“已挖掘/已覆盖”；
+    - ``terminal``  ：TERMINAL_COVERED（covered + not_applicable + removed + superseded）；
+    - ``processed`` ：非 pending（处理过，含 unverified/stale/blocked）；
+    - ``pending``   ：尚未处理。
+    """
+    from .supervisor_models import (
+        COVERAGE_COVERED,
+        COVERAGE_PENDING,
+        TERMINAL_COVERED,
+        VALID_COVERAGE_STATES,
+    )
+
+    counts = Counter(coverage.values())
+    by_state = {
+        state: int(counts.get(state, 0)) for state in sorted(VALID_COVERAGE_STATES)
+    }
+    for state, count in counts.items():
+        if state not in by_state:
+            by_state[str(state)] = int(count)
+    total = len(coverage)
+    pending = int(counts.get(COVERAGE_PENDING, 0))
+    return {
+        "total": total,
+        "by_state": by_state,
+        "covered": int(counts.get(COVERAGE_COVERED, 0)),
+        "terminal": sum(int(counts.get(state, 0)) for state in TERMINAL_COVERED),
+        "processed": total - pending,
+        "pending": pending,
+        "complete": bool(coverage) and all(
+            status in TERMINAL_COVERED for status in coverage.values()
+        ),
+    }
+
+
+def read_persisted_progress(root: Path) -> dict[str, object]:
+    """Observe the current lifecycle without triggering Supervisor recovery."""
+    from core import bugx_paths
+    from core.supervisor.state_store import StateStore
+    from core.supervisor.supervisor_models import NoRunError
+
+    if not (root / ".bugx" / "manifest.json").exists() and not (
+        root / ".bugx" / "current.json"
+    ).exists():
+        return {"status": "NO_RUN"}
+    try:
+        scope = bugx_paths.scope(root)
+        primary = scope.supervisor
+        backup = primary.with_name(primary.name + ".bak")
+        store = StateStore(primary, backup, scope.root, primary, backup)
+        state = store.read_primary(migrate_legacy_fence=False)
+        if (state.session_id, state.round_id) != (scope.polling_root.name, scope.lifecycle_root.name):
+            return {"status": "UNVERIFIED", "reason": "Supervisor 快照不属于当前生命周期"}
+    except NoRunError:
+        return {"status": "NO_RUN"}
+    except (OSError, ValueError, RuntimeError) as exc:
+        return {"status": "UNVERIFIED", "reason": str(exc)}
+
+    now, now_mono = time.time(), time.monotonic()
+    active = [
+        claim for claim in state.active_claims.values()
+        if not claim.is_expired(now, now_mono=now_mono)
+    ]
+    return {
+        "status": state.status.value,
+        "run_id": state.run_id,
+        "polling_id": state.session_id,
+        "lifecycle_id": state.round_id,
+        "round_no": state.round_no,
+        "revision": state.revision,
+        "coverage": summarize_coverage(state.coverage),
+        "active_leases": len(active),
+        "running_workers": sum(claim.execution_state == "running" for claim in active),
+        "findings_count": len(state.findings),
+    }
 
 
 def build_decision_snapshot(state: Any, now: float) -> dict[str, object]:

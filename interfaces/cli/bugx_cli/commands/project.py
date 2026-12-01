@@ -266,8 +266,7 @@ def command_project(args: argparse.Namespace) -> int:
             if getattr(args, "set_polling", None):
                 updates["polling_policy"] = args.set_polling
             if getattr(args, "set_auto_fix", None):
-                v = args.set_auto_fix
-                updates["fix_mode"] = "auto" if v == "on" else ("confirm" if v == "confirm" else "off")
+                updates["fix_mode"] = args.set_auto_fix
             if getattr(args, "set_commit", None):
                 updates["commit_policy"] = args.set_commit
 
@@ -299,18 +298,20 @@ def command_project(args: argparse.Namespace) -> int:
 
             print("【1. 五大核心自愈与安全门禁 (Gates & Safeguards)】")
             cloud_str = f"🟢 开启 (绑定 Project ID: {gates['cloud_project_id']})" if gates["cloud_sync_enabled"] else "⚪ 未开启 (纯本地模式)"
-            review_str = "🟢 全自动深入审查 (auto)" if gates["review_mode"] == "auto" else (
-                "🟡 交互式逐步确认 (interactive)" if gates["review_mode"] == "interactive" else "🔴 关闭审查 (off)"
+            review_str = "🟢 Supervisor MCP 协同自动审查 (mcp-auto)" if gates["review_mode"] == "mcp-auto" else (
+                "🟡 人工复核 (manual)" if gates["review_mode"] == "manual" else f"🔴 无效值 {gates['review_mode']!r}（运行 bugx project settings --set-review mcp-auto 重置）"
             )
             polling_str = "🟢 持续自治轮询 (auto)" if gates["polling_policy"] == "auto" else (
-                "🟡 单轮手动触发 (manual)" if gates["polling_policy"] == "manual" else "🔴 关闭轮询 (off)"
+                "🟡 单轮手动触发 (manual)" if gates["polling_policy"] == "manual" else f"🔴 无效值 {gates['polling_policy']!r}（运行 bugx project settings --set-polling auto 重置）"
             )
-            auto_fix_str = "🟢 开启 (发现漏洞自动合入补丁)" if gates["auto_fix_code"] else (
-                "🟡 需确认 (生成补丁待用户批准)" if gates["fix_mode"] == "confirm" else "🔴 关闭 (仅报告不出补丁)"
+            auto_fix_str = "🟢 开启 (发现漏洞自动修复并合入补丁)" if gates["fix_mode"] == "auto" else (
+                "🟡 仅记录 (log-only：固化证据，不修改源码)" if gates["fix_mode"] == "log-only" else f"🔴 无效值 {gates['fix_mode']!r}（运行 bugx project settings --set-auto-fix auto 重置）"
             )
-            commit_str = "🟢 每轮自动提交 (round)" if gates["commit_policy"] == "round" else (
-                "🟡 按任务提交 (task)" if gates["commit_policy"] == "task" else "🔴 关闭自动提交 (off)"
-            )
+            commit_str = {
+                "round": "🟢 每轮自动提交 (round)",
+                "life": "🟢 每个 Life 验收后自动提交 (life)",
+                "manual": "🟡 不自动提交，保留待提交状态 (manual)",
+            }.get(gates["commit_policy"], f"🔴 无效值 {gates['commit_policy']!r}（运行 bugx project settings --set-commit round 重置）")
             print(f"  1. 云端同步门禁 : {cloud_str}")
             print(f"  2. 审查方式门禁 : {review_str}")
             print(f"  3. 轮询策略门禁 : {polling_str}")

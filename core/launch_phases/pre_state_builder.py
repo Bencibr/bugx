@@ -24,7 +24,6 @@ except ImportError:
         i18n = None  # type: ignore[assignment]
 
 from core.launch_phases.common import (
-    FIX_MODES,
     resolve_project_root,
     uses_project_layout,
     child_environment,
@@ -33,13 +32,15 @@ from core.launch_phases.common import (
     REVIEW_DECISION_LATER,
     REPORT_POLICY_DEFAULT,
     STRATEGY_PLAN_ACTIONS,
-    COMMIT_POLICIES,
-    REVIEW_MODES,
     STARTUP_INTERACTION_CHOICES,
     STARTUP_INTERACTION_MODES,
     host_serial_worker,
     run_verify_life,
     bugx_paths,
+)
+from core.runtime.startup_policies import (
+    normalize_policy,
+    policy_invalid_message,
 )
 from core.launch_phases.session_runtime import (
     baseline_json,
@@ -238,11 +239,20 @@ class PreState:
     project_profile_data: dict[str, Any] | None = None
 
 
+def _normalize_startup_policy(field: str, value: str | None) -> str | None:
+    """把一个启动策略值归一为规范值；非法时打印拒绝原因与重置命令并返回 ``None``。"""
+    normalized = normalize_policy(field, value)
+    if normalized is None:
+        print(f"[launch_bugx] ✗ 启动策略无效：{policy_invalid_message(field, value)}")
+    return normalized
+
+
 def normalize_pre_options(st: "_PreState") -> int:
     """参数校验与归一化：profile 回填 + 逐项合法性门禁。
 
     原 ``pre()`` 393-474 逐字迁移；仅把原先的函数局部变量换成
-    ``_PreState`` 字段，校验顺序、错误文案与退出码完全不变。"""
+    ``_PreState`` 字段。校验顺序与退出码不变；四个启动策略（审查/轮询/修复/提交）
+    的值域与归一只在 ``core.runtime.startup_policies`` 定义，与写入侧同源。"""
     profile = st.profile
     polling_policy = st.polling_policy
     review_mode = st.review_mode
@@ -474,15 +484,16 @@ def normalize_pre_options(st: "_PreState") -> int:
             return 2
 
     review_mode_deferred = False
-    if review_mode is not None and review_mode not in REVIEW_MODES:
-        print("[launch_bugx] ✗ 启动前审查方式无效：只能是 manual 或 mcp-auto")
-        return 2
-    if fix_mode is not None and fix_mode not in FIX_MODES:
-        print(
-            "[launch_bugx] ✗ 启动前修复方式无效：只能是 "
-            + " 或 ".join(FIX_MODES)
-        )
-        return 2
+    if review_mode is not None:
+        normalized_review = _normalize_startup_policy("review_mode", review_mode)
+        if normalized_review is None:
+            return 2
+        review_mode = normalized_review
+    if fix_mode is not None:
+        normalized_fix = _normalize_startup_policy("fix_mode", fix_mode)
+        if normalized_fix is None:
+            return 2
+        fix_mode = normalized_fix
     if life_kind not in {"mine", "fix"}:
         print("[launch_bugx] ✗ Life 类型无效：只能是 mine 或 fix")
         return 2
@@ -495,13 +506,11 @@ def normalize_pre_options(st: "_PreState") -> int:
     ):
         print("[launch_bugx] ✗ --allow-serial 必须同时提供非空 --serial-reason")
         return 2
-    if commit_policy is not None and commit_policy.strip().lower() in {
-        "none", "no-submit", "no_submit", "不提交", "不自动提交",
-    }:
-        commit_policy = "manual"
-    if commit_policy is not None and commit_policy not in COMMIT_POLICIES - {"not_applicable"}:
-        print("[launch_bugx] ✗ 启动前提交策略无效：只能是 life、round、none 或 manual")
-        return 2
+    if commit_policy is not None:
+        normalized_commit = _normalize_startup_policy("commit_policy", commit_policy)
+        if normalized_commit is None:
+            return 2
+        commit_policy = normalized_commit
     # 全部参数校验通过后才允许回读历史决策 / 发射三选一门禁。
     if report_policy_source == "default" and not noninteractive_startup:
         try:

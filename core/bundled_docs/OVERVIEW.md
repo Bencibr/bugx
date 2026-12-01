@@ -6,11 +6,11 @@
   中文 · <a href="README_EN.md">English</a>
 </p>
 
-# BugX — 自主代码审查与智能测试智能体
+# BugX — 自动帮你查 Bug、跑测试的 Agent
 
-BugX 是一款装在 AI 编程助手与终端里的**自主代码审查与自动化测试智能体（Autonomous Agent）**。
+BugX 可以装在你的 AI 编程工具或命令行里，专门用来**排查代码里的隐藏 Bug、自动补测试并跑通验证**。
 
-它通过确定性任务账本将待审项目拆解为独立单元，由并发 Worker 深入代码逻辑、边界分支与并发场景，并通过隔离的验证员**在沙箱中真实执行 PoC 验证漏洞**。彻底解决大模型“口头宣布查完、遇到长代码爱偷懒跳过、凭空脑补假漏洞”的问题，让代码交付透明、可查、上线不翻车。
+它会把项目拆成小块逐一检查，发现可疑问题后不会只靠“嘴说”，而是**真的在本地跑一遍复现脚本或测试，确认能触发才上报**。这样既不容易漏掉长文件里的边界问题，也不会报一堆假漏洞浪费时间。
 
 <p align="center">
   <a href="https://pypi.org/project/bugx-cli/"><img src="https://img.shields.io/pypi/v/bugx-cli.svg?style=flat&color=0284c7&label=PyPI" alt="PyPI"></a>
@@ -24,12 +24,12 @@ BugX 是一款装在 AI 编程助手与终端里的**自主代码审查与自动
 
 ---
 
-### ✨ 核心特性
+### ✨ 核心特点
 
-- 🛡️ **真实执行验证（零误报承诺）**：疑似缺陷由独立沙箱执行“双正例触发 + 单负对照零触发”实跑验证，带完整命令、退出码与终端回显证据留案，杜绝凭空臆测与假报警。
-- 📋 **状态机覆盖账本（杜绝偷懒跳过）**：以状态机跟踪全项目审计单元（已覆盖 / 阻塞 / 待审），断点可续，审查完成与否以账本终态为准，模型的口头承诺不算数。
-- 🔌 **全生态宿主即插即用**：基于标准 MCP / ACP 协议，原生适配 Google Antigravity、Claude Code、Cursor、Trae、OpenAI Codex、OpenCode、Cline、Qoder、Kimi、MiniMax、ZCode 等，深度支持 Gemini 4、Claude 5.5 与 GPT-4o 底座。
-- 📊 **自带全息 Web 工作台**：内置 Studio 交互看板，实时追踪审计拓扑、漏洞调用链、复现凭据与测试变异杀伤力。
+- 🛡️ **真跑验证，少报假问题**：找到可疑 Bug 后会实际运行复现脚本或测试用例，附上执行的命令、退出码和输出日志，有据可查。
+- 📋 **进度可追踪，中断可续**：按模块和文件记录已查/未查进度，长项目不怕查一半漏掉，随时可以接着跑。
+- 🔌 **主流 AI 编程工具开箱即用**：一条命令自动适配 Antigravity、Claude Code、Cursor、Trae、Codex、OpenCode、Cline、Qoder、DSH、Kimi、MiniMax、ZCode、Agnes Code 等。
+- 📊 **本地 Web 报告看板**：提供可视化页面查看漏洞详情、调用路径、复现记录与测试结果。
 
 ---
 
@@ -102,11 +102,11 @@ bugx report serve
 | **Cline / Roo Code** | 独立数据沙箱 / 项目级 Agent / 用户级 MCP | `bugx install --agent cline` |
 | **Qoder AI** | 原生 Agent/Worker、Subagent 并发、用户级/项目级 MCP 注入 | `bugx install --agent qoder` |
 | **Trae / Trae CN** | 项目级 Agent、多变体 MCP 同步镜像 | `bugx install --agent trae` |
-| **DeepSeek Harness (DSH)** | 零预装插件包（内置 Skill / `/bugx-cli` / `bugx-cli` 依赖 / 官方 MCP 直连）与 Cordis Patch | `bugx install --agent dsh` 或 `dsh plugin add Bencibr/bugx-dsh-plugin` |
-| **Kimi Code** | Headless ACP / 零预装 `npx` MCP 插件 | `bugx install --agent kimi` |
-| **MiniMax Code** | 自定义 Agent、Plugin V1 Worker、Skill 与零预装 `npx` MCP | `bugx install --agent minimax` |
-| **ZCode** | 原生 MCP（零预装 `npx`）/ 用户级注册 | `bugx install --agent zcode` |
-| **Agnes Code** | 终端原生 TUI / 零预装插件包（`bugx-cli` 依赖）与原生 MCP | `bugx install --agent agnescode` |
+| **DeepSeek Harness (DSH)** | 支持官方插件市场安装，自带 Skill、命令与 MCP 工具（[官方插件市场](https://github.com/awesome-dsh-plugin/awesome-dsh-plugin)） | `bugx install --agent dsh` |
+| **Kimi Code** | 支持官方插件市场安装，内置 BugX 智能体与 MCP 工具（[官方插件市场](https://github.com/MoonshotAI/kimi-code)） | `bugx install --agent kimi` |
+| **MiniMax Code** | 支持官方插件市场安装，内置审查智能体、Skill 与 MCP（[官方插件市场](https://github.com/MiniMax-AI/MiniMax-Code-Plugins)） | `bugx install --agent minimax` |
+| **ZCode** | 支持官方插件市场安装，内置 BugX 智能体、Skill 与 MCP（[官方插件市场](https://github.com/zai-org/zcode-plugins)） | `bugx install --agent zcode` |
+| **Agnes Code** | 支持官方插件市场安装，终端内直接发起 BugX 审查（[官方插件市场](https://github.com/AgnesAI-Labs/agh-plugin-market)） | `bugx install --agent agnescode` |
 | **WorkBuddy / CodeBuddy** | 原生 Skill、桌面端多变体镜像、项目级 MCP | `bugx install --agent workbuddy` |
 | **GitHub Copilot** | 项目级 Agent/指令注入、用户级 Agent、项目级 MCP | `bugx install --agent copilot` |
 | **Cursor / Windsurf** | 项目级 / 用户级 MCP 标准接入 | `bugx install` 自动检测装配 |
@@ -135,7 +135,7 @@ bugx report serve
 
 ### 🔍 搜索关键词 (Keywords)
 
-Google Antigravity · 反重力 · 反重力智能体 · Gemini 4 · Gemini 4 Carbon · Gemini 4 Neon · Gemini · Gemini 编程助手 · Gemini Code Assist · G4 模型 · Claude 5.5 · Claude Sonnet 5.5 · Claude Opus 5.5 · Claude Code 审计 · GPT-4o 代码审计 · 自动代码审计 · AI 代码审计 · 自动化 Code Review · Code Review · 代码审查 Agent · 代码审计智能体 · AI Agent · Vibe Coding 安全 · 氛围编程审计 · PR 自动审查 · 零误报 · 真实 PoC 复现 · 盲审验证 · 安全审计 · 漏洞扫描 · 漏洞挖掘 · 静态分析 · MCP 服务 · MCP 安全 · Cursor 审计 · Windsurf 审计 · Trae 审计 · Codex 审计 · OpenCode 审计 · Cline 审计 · Qoder 审计 · GitHub Copilot 审计 · DeepSeek Harness 审计 · 编程助手安全 · 自主审计 · 行为差分 · 内存泄漏检测 · Python 安全 · JavaScript 安全 · DevSecOps
+Google Antigravity · 反重力 · 反重力智能体 · Gemini 4 · Gemini 4 Carbon · Gemini 4 Neon · Gemini · Gemini 编程助手 · Gemini Code Assist · G4 模型 · Claude 5.5 · Claude Sonnet 5.5 · Claude Opus 5.5 · Claude Code 审计 · GPT-5.6 代码审计 · 自动代码审计 · AI 代码审计 · 自动化 Code Review · Code Review · 代码审查 Agent · 代码审计智能体 · AI Agent · Vibe Coding 安全 · 氛围编程审计 · PR 自动审查 · 零误报 · 真实 PoC 复现 · 盲审验证 · 安全审计 · 漏洞扫描 · 漏洞挖掘 · 静态分析 · MCP 服务 · MCP 安全 · Cursor 审计 · Windsurf 审计 · Trae 审计 · Codex 审计 · OpenCode 审计 · Cline 审计 · Qoder 审计 · GitHub Copilot 审计 · DeepSeek Harness 审计 · 编程助手安全 · 自主审计 · 行为差分 · 内存泄漏检测 · Python 安全 · JavaScript 安全 · DevSecOps
 
 ---
 

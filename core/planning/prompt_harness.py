@@ -26,6 +26,12 @@ import re
 from typing import Any, Mapping
 
 from core.planning import unit_kind
+from core.governance import untrusted_envelope
+
+
+def _envelope_neutralize(text: str) -> str:
+    """统一数据信封实现（#23）：账本回显的指令形态在装配层即降级为中性数据。"""
+    return untrusted_envelope.neutralize_string(text)
 
 try:
     from core.governance import token_budget
@@ -607,13 +613,17 @@ def get_stage_prompt(
     title = "## 动态运行时事实（Dynamic Context）"
     if i18n is not None:
         title = i18n.prompt_text("harness.dynamic_context_title", locale=locale, fallback=title)
-    context_lines = [f"\n\n{title}"]
-    for k, v in context.items():
-        value = str(v)
-        if len(value) > 500:
-            value = value[:470] + " ...[TRUNCATED]"
-        context_lines.append(f"- **{k}**: {value}")
-    context_text = "\n".join(context_lines)
+    # DOC-009/#23：调用方注入的 context 值可能是 `.bugx` 账本回显（裸文件清单、
+    # dev_doc close 之类命令形态）。物理框定为数据信封，禁止伪装成阶段指令。
+    context_body = "\n".join(
+        f"- **{k}**: {_envelope_neutralize(str(v))}"
+        for k, v in context.items()
+    )
+    context_text = "\n\n" + title + "\n" + untrusted_envelope.frame_text(
+        context_body,
+        channel=f"stage_prompt.dynamic_context[{key}]",
+        source_path=".bugx (caller-supplied context)",
+    )
     context_text, context_degradations = enforce_section_budget(
         context_text,
         _clamp_section_budget(
@@ -933,6 +943,21 @@ def decorate_skill_stage_task(
     if not l1_checklist:
         l1_checklist = f"1. 执行 {stage_id} 审计任务；产出结构化验证证据与对照实验数据。"
 
+    # DOC-009/#23：Attack Graph 切片与经验卡来自技能包/知识账本，属回显数据，
+    # 进 Worker 提示前统一加数据信封，禁止呈现为可执行工作单。
+    if attack_graph_slice.strip():
+        attack_graph_slice = untrusted_envelope.frame_text(
+            attack_graph_slice,
+            channel=f"skill_stage[{skill_id}:{stage_id}].attack_graph_slice",
+            source_path=f"core/audit_packs/{skill_id}",
+        )
+    if experience_hint.strip():
+        experience_hint = untrusted_envelope.frame_text(
+            experience_hint,
+            channel=f"skill_stage[{skill_id}:{stage_id}].experience_hint",
+            source_path=".bugx/knowledge",
+        )
+
     # DOC-125/DOC-139：段级 ceiling/clamp 后，再由同一个全局出口分配
     # 总额。任务正文保留独立地板，避免完整 L1 卡吞掉可执行任务。
     sections, degradations = enforce_global_budget(
@@ -1187,6 +1212,11 @@ def route_source_inspection(
 
 def distill_evidence(raw_output: str, max_lines: int = 15, locale: str | None = None) -> str:
     """将冗长复杂的终端异常堆栈或 Fuzz 运行日志蒸馏为 ≤15 行结构化 Markdown 证据提要 (DOC-043, DOC-067)。"""
+    # DOC-20261130-J：负值/0 会产生“切掉尾部/全丢”的怪切片，统一钳制。
+    try:
+        max_lines = max(1, min(int(max_lines), 200))
+    except (TypeError, ValueError):
+        max_lines = 15
     eff_locale = locale or (os.environ.get("BUGX_LOCALE") or "zh-CN")
     no_output = "无输出内容"
     if i18n is not None:

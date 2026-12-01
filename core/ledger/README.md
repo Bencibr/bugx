@@ -105,6 +105,7 @@ flowchart TD
 | `bug-log.md` | 只记录模式下的历史 Bug 清单，作为勘察去重与防重复报告依据 | `bug-log` |
 | `mistake-book.md` | 由 SQLite 错题账本自动导出的只读 Markdown 经验手册快照 | `export-book` |
 | `lesson-replay-cases.json` | 沉淀的历史教训回放验证测试用例集合 | `replay_cases` |
+| `fp_ledger.py` | 误报（False Positive）抑制与核验持久化账本 | `FpLedger` |
 
 ---
 

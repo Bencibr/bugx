@@ -92,16 +92,6 @@ try:
 except ImportError:  # pragma: no cover - compatibility with standalone copies.
     bugx_paths = None  # type: ignore[assignment]
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - POSIX is the supported runtime.
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - Windows-only fallback.
-    msvcrt = None  # type: ignore[assignment]
-
 def _default_life_paths() -> tuple[Path, Path, Path, Path]:
     script_dir = Path(__file__).resolve().parent
     if bugx_paths is not None:
@@ -142,7 +132,7 @@ LIFE_FILE, SNAPSHOT_FILE, AUDIT_LOG, LIFE_LOCK_FILE = _default_life_paths()
 # 自校验：脚本被 bash/sed/cp 篡改后，所有命令拒绝执行。
 # 维护方法：改完本脚本后运行 `python3 verify_life.py selfhash`，
 # 把输出粘贴到下面 SELF_HASH = "..." 即可（哈希会随每次编辑变化）。
-SELF_HASH = "1d29d8cf0342e4ee0f371da3528fd26f29524d0436714e7a86d9163abccbd3f4"
+SELF_HASH = "b4c0eef92b5c3eda6ee37685456aae870cb3370f404842b8cd86fc530986e0c0"
 
 # 单轮每项真实发现的加分上限（与 bugx.md「单轮加分上限」一致）。
 # 防「凑数无限续命」：每轮 life 净增上限 = -1(轮费) + MAX_PER_ROUND。
@@ -247,89 +237,47 @@ def _assert_no_symlink_components(path: Path) -> None:
 LIFE_LOCK_TIMEOUT_SECONDS = 10.0
 
 
+def set_life_lock_file(path: Path) -> None:
+    """Set the active life lock path explicitly across modules."""
+    global LIFE_LOCK_FILE
+    LIFE_LOCK_FILE = Path(path)
+
+
 @contextmanager
 def _life_lock(timeout_seconds: float | None = None):
     """Serialize read/check/settle/write and release the lock on process crash.
 
-    flock 非阻塞重试至超时（默认 LIFE_LOCK_TIMEOUT_SECONDS=10s）：持锁进程
-    崩溃由内核自动释放；超时则报出锁文件路径与持有提示，避免无界等待。
+    跨进程锁统一由 ``core.secure_atomic.file_lock`` 实现（D18）：有界重试至
+    LIFE_LOCK_TIMEOUT_SECONDS=10s，持锁进程崩溃由内核自动释放；超时仍报出锁
+    文件路径与持有者内容提示，避免无界等待。
     """
+    from core.secure_atomic import AtomicWriteError, LockUnsupported, file_lock
+
     if timeout_seconds is None:
         timeout_seconds = LIFE_LOCK_TIMEOUT_SECONDS
     lock_file = LIFE_LOCK_FILE
-    _assert_no_symlink_components(lock_file.parent)
-    if lock_file.is_symlink():
-        raise OSError(f"拒绝使用符号链接锁文件: {lock_file}")
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    if lock_file.is_symlink():
-        raise OSError(f"拒绝使用符号链接锁文件: {lock_file}")
-    with lock_file.open("a+b") as handle:
-        if fcntl is not None:
-            deadline = time.monotonic() + timeout_seconds
-            while True:
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        holder = ""
-                        try:
-                            handle.seek(0)
-                            raw = handle.read(64).decode("utf-8", "replace").strip()
-                        except OSError:
-                            raw = ""
-                        if raw:
-                            holder = f"（内容：{raw}）"
-                        raise TimeoutError(
-                            f"寿命状态锁等待超时（{timeout_seconds:.0f}s）：{lock_file} "
-                            f"正被其他进程持有{holder}；请确认没有其他 "
-                            "verify_life/launch_bugx 进程正在结算后重试"
-                        ) from exc
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            return
-        if msvcrt is not None:  # pragma: no cover - exercised by Windows tests.
-            # ``LK_LOCK`` may raise ``Resource deadlock avoided`` immediately
-            # when the peer is in the same process.  Use the non-blocking
-            # primitive and apply the same bounded diagnostic wait as flock.
-            if handle.seek(0, 2) == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            deadline = time.monotonic() + timeout_seconds
-            lock_mode = getattr(msvcrt, "LK_NBLCK", msvcrt.LK_LOCK)
-            while True:
-                try:
-                    msvcrt.locking(handle.fileno(), lock_mode, 1)
-                    break
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        holder = ""
-                        try:
-                            handle.seek(0)
-                            raw = handle.read(64).decode("utf-8", "replace").strip()
-                        except OSError:
-                            raw = ""
-                        if raw:
-                            holder = f"（内容：{raw}）"
-                        raise TimeoutError(
-                            f"寿命状态锁等待超时（{timeout_seconds:.0f}s）：{lock_file} "
-                            f"正被其他进程持有{holder}；请确认没有其他 "
-                            "verify_life/launch_bugx 进程正在结算后重试"
-                        ) from exc
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            return
-        # A platform without either kernel locking primitive is not safe for
-        # concurrent settlement. Keep importability, but fail closed at use.
-        raise OSError("当前平台不支持寿命状态的跨进程锁")
+    try:
+        with file_lock(lock_file, shared=False, mode="wait", timeout=timeout_seconds):
+            yield
+    except LockUnsupported as exc:
+        raise OSError(f"寿命状态跨进程锁不可用: {lock_file}: {exc}") from exc
+    except AtomicWriteError as exc:
+        raise OSError(f"寿命状态锁无法安全获取: {lock_file}: {exc}") from exc
+    except TimeoutError as exc:
+        # 权威锁永不 unlink 锁文件，超时后可直接读持有者留下的标识
+        holder = ""
+        try:
+            with lock_file.open("rb") as holder_handle:
+                raw = holder_handle.read(64).decode("utf-8", "replace").strip()
+            if raw:
+                holder = f"（内容：{raw}）"
+        except OSError:
+            pass
+        raise TimeoutError(
+            f"寿命状态锁等待超时（{timeout_seconds:.0f}s）：{lock_file} "
+            f"正被其他进程持有{holder}；请确认没有其他 "
+            "verify_life/launch_bugx 进程正在结算后重试"
+        ) from exc
 
 
 def _credited(h: dict) -> int:

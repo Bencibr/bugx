@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from core.hosts.antigravity import (
-    AGENT, LOGO, MANIFEST, MCP, PLUGIN_DIR, PROJECT_MCP, SKILL, WORKER_AGENT,
+    AGENT, LOGO, MANIFEST, MCP, PLUGIN_DIR,
+    PROJECT_MCP, PROJECT_PLUGIN_MANIFEST, SKILL, WORKER_AGENT,
 )
 
 from .. import __version__
@@ -205,6 +207,12 @@ def pre_validate() -> None:
             if relative == LOGO:
                 legacy_contents = ()
             elif relative == MCP:
+                try:
+                    parsed_mcp = json.loads(current.decode("utf-8"))
+                    if isinstance(parsed_mcp, dict) and isinstance(parsed_mcp.get("mcpServers"), dict):
+                        continue
+                except (UnicodeError, ValueError):
+                    pass
                 legacy_contents = (_LEGACY_MCP,)
             else:
                 legacy_contents = tuple(
@@ -214,14 +222,38 @@ def pre_validate() -> None:
                                         _LEGACY_MANIFEST_WITH_LOGO if relative == MANIFEST else None)
                     if value is not None
                 )
-            if not any(
+            is_known_legacy = any(
                 current == (value if isinstance(value, bytes) else value.encode("utf-8"))
                 for value in legacy_contents
-            ):
+            )
+            if not is_known_legacy and relative == MANIFEST:
+                try:
+                    parsed_manifest = json.loads(current.decode("utf-8"))
+                    if isinstance(parsed_manifest, dict) and parsed_manifest.get("name") == "bugx-review":
+                        is_known_legacy = True
+                except (UnicodeError, ValueError):
+                    pass
+            if not is_known_legacy:
                 raise CliError(f"Antigravity 插件路径含有未识别的内容，拒绝覆盖: {path}")
 
 
-def install_review_plugin() -> dict[str, object]:
+def _cleanup_workspace_plugin_residue(root: Path) -> list[dict[str, object]]:
+    """Remove obsolete workspace ``.agents/plugins/bugx-review`` left by earlier builds."""
+    resolved = root.resolve()
+    results: list[dict[str, object]] = []
+    for rel in (PROJECT_MCP, PROJECT_PLUGIN_MANIFEST):
+        candidate = resolved / rel
+        if not candidate.is_symlink() and candidate.is_file():
+            candidate.unlink()
+            results.append({"path": str(candidate), "status": "removed-legacy", "backup": None, "created": False})
+    plugin_dir = resolved / ".agents" / "plugins" / "bugx-review"
+    for folder in (plugin_dir, plugin_dir.parent):
+        if folder.is_dir() and not folder.is_symlink() and not any(folder.iterdir()):
+            folder.rmdir()
+    return results
+
+
+def install_review_plugin(root: Path | None = None) -> dict[str, object]:
     from .agent import _atomic_write_global_file_tx
 
     pre_validate()
@@ -232,6 +264,15 @@ def install_review_plugin() -> dict[str, object]:
         path = dest / relative
         payload = content if isinstance(content, bytes) else content.encode("utf-8")
         created = not path.exists()
+        if relative == MCP and not created:
+            # Preserve existing mcpServers JSON; McpWriteFacet updates it with current --root.
+            try:
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict):
+                    written.append({"path": str(path), "status": "unchanged", "backup": None, "created": False})
+                    continue
+            except (OSError, UnicodeError, ValueError):
+                pass
         changed = created or path.read_bytes() != payload
         if changed:
             _atomic_write_global_file_tx(path, payload)
@@ -241,6 +282,11 @@ def install_review_plugin() -> dict[str, object]:
             "status": "created" if created else "updated" if changed else "unchanged",
             "backup": None, "created": created,
         })
+    if root is not None:
+        ws_results = _cleanup_workspace_plugin_residue(root)
+        written.extend(ws_results)
+        if ws_results:
+            changed_any = True
     return {
         "status": "updated" if changed_any else "unchanged",
         "dir": str(dest), "written": written, "backups": [],
@@ -248,7 +294,10 @@ def install_review_plugin() -> dict[str, object]:
 
 
 def _validate_workspace_mcp(root: Path) -> tuple[bool, str]:
-    target = root.resolve() / PROJECT_MCP
+    root_resolved = root.resolve()
+    target = Path.home() / PLUGIN_DIR / MCP
+    if target.is_symlink() or not target.is_file():
+        return False, f"缺少 Antigravity 插件 MCP 配置: {target}"
     if target.is_symlink() or not target.is_file():
         return False, f"缺少项目级 Antigravity MCP 配置: {target}"
     try:
@@ -264,6 +313,13 @@ def _validate_workspace_mcp(root: Path) -> tuple[bool, str]:
     expected_db = str(root_resolved / ".bugx" / "knowledge" / "docs.sqlite3")
     for name in required:
         entry = servers.get(name)
+        if name == "bugx-cloud" and isinstance(entry, dict) and entry.get("type") == "http":
+            from core.host_runtime.mcp_process_tracker import probe_remote_docs_mcp
+
+            probe = probe_remote_docs_mcp({"bugx-cloud": entry})
+            if not probe.get("healthy"):
+                return False, f"项目级 Antigravity bugx-cloud 远程 URL 无效: {probe.get('error') or entry.get('url')}"
+            continue
         command = entry.get("command") if isinstance(entry, dict) else None
         command_name = Path(str(command)).name.casefold() if isinstance(command, str) else ""
         if not isinstance(entry, dict) or entry.get("type") != "stdio":
@@ -271,7 +327,10 @@ def _validate_workspace_mcp(root: Path) -> tuple[bool, str]:
         args = entry.get("args") if isinstance(entry, dict) else None
         if not isinstance(args, list) or "--root" not in args:
             return False, f"项目级 Antigravity MCP 条目缺少绝对 --root: {name}"
-        if command_name in {"python", "python.exe", "python3", "python3.exe", "pypy", "pypy.exe"}:
+        if (
+            command_name in {"python", "python.exe", "python3", "python3.exe", "pypy", "pypy.exe"}
+            or bool(re.fullmatch(r"python3(?:\.\d+)?(?:\.exe)?", command_name))
+        ):
             expected_script = "bugx_docs_mcp_server.py" if name == "bugx-cloud" else "bugx_mcp_server.py"
             if len(args) < 2 or Path(str(args[0])).name.casefold() != expected_script or args[1] != "serve":
                 return False, f"项目级 Antigravity Python MCP 条目启动器不受支持: {name}"

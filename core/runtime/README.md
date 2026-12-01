@@ -39,6 +39,7 @@ core/runtime/
 ├── 4. 日志遥测、评测与质量保障 (Observability, Telemetry & Evaluation)
 │   ├── bugx_logging.py          # 全链路结构化 Trace 日志系统，统一注入 Trace ID
 │   ├── log_analytics.py         # 审计日志聚类、关键词过滤与流式实时分析
+│   ├── health_probe.py          # 运行期日志健康聚合探针与全局引擎默认原子热对齐
 │   ├── global_telemetry.py      # 本地 SQLite 审计遥测与性能统计持久化
 │   ├── self_audit.py            # BugX 自身代码质量、门禁与探针健康度自审工具
 │   ├── seed_drill.py            # 种子用例演练与脆弱路径下钻
@@ -116,6 +117,7 @@ flowchart TD
 | `interaction_store.py` | **交互请求持久化信箱**：门禁问题落盘 `.bugx/state/interaction/`，非交互宿主（DSH/CI/远程 Worker）用 `bugx interaction answer` 回灌，答案按 `question_id`+`phase` 双匹配且消费后即失效 | `InteractionStore`, `record_question`, `submit_answer`, `consume_answer` |
 | `interactive_menu.py` | 终端交互式列表与单选/多选菜单渲染器 | `select_one` |
 | `log_analytics.py` | 审计日志聚类、关键词过滤与流式实时分析器 | `get_log_records`, `tail_logs` |
+| `health_probe.py` | 运行期日志健康聚合探针与全局引擎默认原子热对齐 | `collect_runtime_health_alerts`, `ensure_global_engine_fresh` |
 | `mining_quality_framework.py` | 攻防挖掘质量度量、高危表面拓扑探测与探索覆盖评估 | `MineableSubject`, `MiningSurfaceExplorer` |
 | `model_runner.py` | 多模型 CLI 适配器、调用执行容器与统一输出解析器 | `ProviderAdapter`, `RunnerAdapterError` |
 | `platform_adapter.py` | 移动真机与模拟器（ADB/iOS Simulator）底层命令桥接与状态提取 | `AdapterError`, `parse_adb_devices` |

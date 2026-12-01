@@ -27,20 +27,10 @@ import os
 from pathlib import Path
 import re
 import statistics
+import subprocess
 import sys
-import time
 from typing import Any
 import uuid
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows has no fcntl.
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX has no msvcrt.
-    msvcrt = None  # type: ignore[assignment]
 
 LOG_SCHEMA_VERSION = 2
 _CORRELATION_CACHE: dict[str, Any] = {}
@@ -451,53 +441,15 @@ class _SecureRotatingFileHandler(RotatingFileHandler):
     @contextmanager
     def _process_lock(self):
         if self._bugx_lock_stream is None:
+            # 构造期锁文件确实没打开才放行（日志可用性优先），不是锁降级。
             yield
             return
-        if fcntl is not None:
-            deadline = time.monotonic() + 10.0
-            lock_mode = fcntl.LOCK_EX | getattr(fcntl, "LOCK_NB", 0)
-            while True:
-                try:
-                    fcntl.flock(self._bugx_lock_stream.fileno(), lock_mode)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                fcntl.flock(self._bugx_lock_stream.fileno(), fcntl.LOCK_UN)
-            return
-        if msvcrt is not None:
-            # ``LK_LOCK`` can surface a sharing violation as PermissionError
-            # on Windows when another BugX process is rotating the same log.
-            # Use the non-blocking primitive and own the bounded wait here so
-            # a transient peer never crashes the install command.
-            deadline = time.monotonic() + 10.0
-            lock_mode = getattr(msvcrt, "LK_NBLCK", None)
-            if lock_mode is None:  # pragma: no cover - old msvcrt fallback.
-                lock_mode = msvcrt.LK_LOCK
-            while True:
-                self._bugx_lock_stream.seek(0)
-                try:
-                    msvcrt.locking(
-                        self._bugx_lock_stream.fileno(), lock_mode, 1,
-                    )
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-            try:
-                yield
-            finally:
-                self._bugx_lock_stream.seek(0)
-                msvcrt.locking(
-                    self._bugx_lock_stream.fileno(), msvcrt.LK_UNLCK, 1,
-                )
-            return
-        yield
+        from core.secure_atomic import file_lock
+
+        # 锁目标就是 _bugx_lock_stream 的底层文件；该 fd 从不加锁，
+        # 因此 file_lock 按路径重开独立 fd 与原实现互斥对象一致。
+        with file_lock(self._bugx_lock_path, shared=False, mode="wait", timeout=10.0):
+            yield
 
     def _open(self):  # type: ignore[no-untyped-def]
         stream = super()._open()
@@ -681,6 +633,90 @@ def _level(value: str | int | None) -> int:
     return level
 
 
+_HOST_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+
+
+_HOST_ANCESTOR_UNSET = object()
+_DETECTED_HOST_CACHE: Any = _HOST_ANCESTOR_UNSET
+_HOST_PROCESS_SIGNATURES: tuple[tuple[str, str], ...] = (
+    ("catpawai", "catpaw"),
+    ("workbuddy", "workbuddy"),
+    ("qoder", "qoder"),
+    ("zcode", "zcode"),
+    ("antigravity", "antigravity"),
+    ("opencode", "opencode"),
+    ("claude", "claude"),
+    ("codex", "codex"),
+    ("cursor", "cursor"),
+    ("trae", "trea"),
+    ("funide", "funide"),
+    ("minimax", "minimax"),
+    ("kimi", "kimi"),
+)
+
+
+def _match_host_signature(text: str) -> str | None:
+    lowered = text.lower()
+    for token, host_name in _HOST_PROCESS_SIGNATURES:
+        if token in lowered:
+            return host_name
+    return None
+
+
+def _detect_host_from_ancestors() -> str | None:
+    """Best-effort read-only detection of caller host from POSIX ancestor processes."""
+    global _DETECTED_HOST_CACHE
+    if _DETECTED_HOST_CACHE is not _HOST_ANCESTOR_UNSET:
+        return _DETECTED_HOST_CACHE
+    detected: str | None = None
+    if os.name == "posix":
+        pid = os.getppid()
+        for _ in range(5):
+            if pid <= 1:
+                break
+            try:
+                out = subprocess.check_output(
+                    ["ps", "-p", str(pid), "-o", "ppid=,comm=,args="],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=1.0,
+                ).strip()
+            except (OSError, subprocess.SubprocessError):
+                break
+            if not out:
+                break
+            parts = out.split(None, 1)
+            try:
+                next_pid = int(parts[0])
+            except ValueError:
+                break
+            proc_desc = parts[1] if len(parts) > 1 else ""
+            matched = _match_host_signature(proc_desc)
+            if matched:
+                detected = matched
+                break
+            pid = next_pid
+    _DETECTED_HOST_CACHE = detected
+    return detected
+
+
+def _resolve_host_name(context: dict[str, Any] | None = None) -> str | None:
+    """Resolve normalized host identifier from context, env, or parent process without trusting unsafe paths."""
+    raw = context.get("host") if isinstance(context, dict) else None
+    if not raw:
+        for env_key in ("BUGX_HOST", "BUGX_AGENT", "BUGX_CALLER_HOST"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                raw = val
+                break
+    if not raw:
+        raw = _detect_host_from_ancestors()
+    if not isinstance(raw, str):
+        return None
+    normalized = raw.strip().lower()
+    return normalized if _HOST_NAME_RE.fullmatch(normalized) else None
+
+
 def configure(root: Path, *, command: str | None = None,
               level: str | int | None = None,
               trace_id: str | None = None,
@@ -752,6 +788,9 @@ def configure(root: Path, *, command: str | None = None,
         context["span_id"] = span_id
         clean_32 = assigned_trace.lower().replace("-", "").zfill(32)[-32:]
         context["traceparent"] = f"00-{clean_32}-{span_id}-01"
+    host_name = _resolve_host_name(context)
+    if host_name is not None:
+        context["host"] = host_name
     logger._bugx_context = context  # type: ignore[attr-defined]
     resolved_path = str(path.resolve())
     existing = next(
@@ -771,8 +810,21 @@ def configure(root: Path, *, command: str | None = None,
         handler._bugx_handler = True  # type: ignore[attr-defined]
         handler._bugx_log_path = resolved_path  # type: ignore[attr-defined]
         handler.setFormatter(_JsonFormatter())
-        handler.setLevel(logging.DEBUG)
+        handler.setLevel(logging.WARNING if host_name is not None else logging.DEBUG)
         logger.addHandler(handler)
+
+        if host_name is not None:
+            hosts_dir = _private_dir_chain(path.parent, path.parent / "hosts", label="宿主诊断")
+            host_log_path = hosts_dir / f"{host_name}.jsonl"
+            host_handler = _SecureRotatingFileHandler(
+                host_log_path, maxBytes=MAX_BYTES, backupCount=BACKUP_COUNT,
+                encoding="utf-8", delay=True,
+            )
+            host_handler._bugx_handler = True  # type: ignore[attr-defined]
+            host_handler._bugx_log_path = str(host_log_path.resolve())  # type: ignore[attr-defined]
+            host_handler.setFormatter(_JsonFormatter())
+            host_handler.setLevel(logging.DEBUG)
+            logger.addHandler(host_handler)
 
         otlp_endpoint = os.environ.get("BUGX_OTLP_ENDPOINT")
         if otlp_endpoint:

@@ -1,10 +1,12 @@
 """Google Antigravity desktop and ``agy`` review/worker integration.
 
-Antigravity has two separate configuration surfaces: the user-level plugin
-contains the Agent and Skill, while the workspace-level ``.agents`` file is
-the only safe place for BugX's project-bound MCP servers.  Keeping those
-surfaces separate is important because plugin stdio children do not reliably
-inherit the active workspace as their current directory.
+Antigravity discovers plugins and MCP servers strictly from the user-level
+configuration root (``~/.gemini/config/plugins/bugx-review/`` and
+``~/.gemini/config/mcp_config.json``); it does not auto-discover workspace
+``.agents/mcp_config.json`` or ``.agents/plugins/``.  Therefore, like Cline,
+ZCode, CatPaw, and MiniMax, BugX writes the Agent, Worker, Skill, and
+project-bound MCP entries (with absolute ``--root``) into the user-level plugin
+at ``~/.gemini/config/plugins/bugx-review/``.
 """
 
 from pathlib import Path
@@ -22,7 +24,10 @@ WORKER_AGENT = "agents/bugx-worker.md"
 SKILL = "skills/bugx-review/SKILL.md"
 MCP = "mcp_config.json"
 LOGO = "assets/bugx-avatar.svg"
-PROJECT_MCP = ".agents/mcp_config.json"
+PROJECT_PLUGIN_DIR = ".agents/plugins/bugx-review"
+PROJECT_PLUGIN_MANIFEST = f"{PROJECT_PLUGIN_DIR}/plugin.json"
+PROJECT_MCP = f"{PROJECT_PLUGIN_DIR}/mcp_config.json"
+LEGACY_PROJECT_MCP = ".agents/mcp_config.json"
 AGENT_ID = "BugX"
 
 
@@ -57,10 +62,10 @@ def _autonomous_argv(context: RunContext) -> list[str]:
     return command
 
 
-def _mcp_config_paths(root: Path) -> tuple[Path, ...]:
-    """Return the workspace MCP file consumed by Antigravity."""
+def _mcp_config_paths(_root: Path) -> tuple[Path, ...]:
+    """Return the user-level plugin MCP file loaded by Antigravity."""
 
-    return (root / PROJECT_MCP,)
+    return (Path.home() / PLUGIN_DIR / MCP,)
 
 
 def _agent_config_path(_root: Path) -> Path:
@@ -70,15 +75,13 @@ def _agent_config_path(_root: Path) -> Path:
 PLUGIN = HostPlugin(
     identity=IdentityFacet(
         name="antigravity", label="Google Antigravity", order=18, executable="agy",
-        # Antigravity 的项目级事实入口是工作区 MCP 文件；插件本体位于用户级
-        # ``~/.gemini/config/plugins``，不能拿不存在的项目插件镜像路径做识别 marker。
-        markers=(PROJECT_MCP,), aliases=("agy",),
+        markers=(".agents",), aliases=("agy",),
         native_question=False,
     ),
     status=STATUS_READY,
     install=InstallFacet(
         kind="plugin", path=f"{PLUGIN_DIR}/{MANIFEST}", entry_mode="user-registration",
-        marker=PROJECT_MCP,
+        marker=".agents",
         capabilities=frozenset({
             "user-agent-registration", "user-level-plugin", "native-mcp-config",
         }),
@@ -105,7 +108,8 @@ PLUGIN = HostPlugin(
     ),
     mcp_write=McpWriteFacet(
         container_key="mcpServers", writer_key="antigravity",
-        project_relpath=PROJECT_MCP, custom_writer=False, requires_absolutize=True,
+        project_relpath=None, global_scope=f"~/{PLUGIN_DIR}/{MCP}",
+        custom_writer=False, requires_absolutize=True,
         # ``bugx`` imports the complete CLI before handing off to the engine.
         # Antigravity ACP preloads stdio MCP with a short deadline, so the
         # writer must use the direct global-engine script launcher instead.

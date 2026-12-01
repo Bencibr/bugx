@@ -17,7 +17,7 @@ core/planning/
 │   ├── capability_planner.py    # 动态分析被测工程，按需裁剪生成最优审计能力路线
 │   ├── domain_router.py         # 领域路由器，将任务分发至对应技术栈的专精子系统
 │   ├── domain_archetype.py      # 普适工程协议领域黄金原型与合成基准
-│   └── test_capability_verifier.py # 测试套件语义变异与业务特性完备性验证
+│   └── suite_capability_verifier.py # 测试套件语义变异与业务特性完备性验证
 │
 ├── 2. 源码探测、切片与提示词脚手架 (Slicing & Prompt Harness)
 │   ├── source_inspector.py      # 轻量级源码结构化探测与上下文精准切片提取器
@@ -50,7 +50,7 @@ flowchart TD
         CP["capability_plan.py / capability_planner.py<br/>审计能力图谱规划与动态能力路线图裁剪"]
         DR["domain_router.py<br/>领域专精路由器，匹配目标技术栈与架构配方"]
         DA["domain_archetype.py<br/>普适工程协议领域黄金原型与合成基底"]
-        TCV["test_capability_verifier.py<br/>测试套件语义突变与能力完备度验证"]
+        TCV["suite_capability_verifier.py<br/>测试套件语义突变与能力完备度验证"]
     end
 
     subgraph Slicing["2. 源码探测、切片与上下文脚手架"]
@@ -97,9 +97,10 @@ flowchart TD
 | `source_inspector.py` | 源码探针 | 轻量级源码结构化探测与上下文精准切片提取器 |
 | `spec_harvester.py` | 规格采集 | 自动分析代码与注释，提取业务设计规格与隐式契约 |
 | `target_sandbox_manager.py` | 沙箱管理 | 为被测目标创建并隔离受控执行工作树沙箱与快照管理器 |
-| `test_capability_verifier.py` | 能力验证器 | 验证当前测试套件对核心业务特性的语义变异与覆盖完备性 |
+| `suite_capability_verifier.py` | 能力验证器 | 验证当前测试套件对核心业务特性的语义变异与覆盖完备性 |
 | `tools-kb.md` | 工具知识库 | 通用安全与质量测试命令行工具速查指南与 30 天有效规格定义 |
 | `unit_kind.py` | 单元分类契约 | 定义代码逻辑单元、组件粒度与测试维度的分类枚举单一事实来源 |
+| `prompt_policy_engine.py` | 提示词策略引擎 | 规划阶段提示词策略裁剪与约束注入引擎 |
 
 ---
 
@@ -154,5 +155,5 @@ else:
 
 1. **零冗余别名 (No Legacy Aliases)**：遵循 `AGENTS.md` 规范，不保留向后兼容别名；所有调用方必须统一重定向至 `core.planning`。
 2. **单一事实来源 (Single Source of Truth)**：`unit_kind.py` 为全系统内部/业务单元前缀判定提供唯一来源，杜绝字面量硬编码。
-3. **确定性证据定案 (Deterministic Verdict)**：`judge_pipeline.py` 与 `intent_adjudicator.py` 必须以机器实测证据或反事实断言为准，禁止口头自证与假性放行。
+3. **确定性证据定案 (Deterministic Verdict)**：`judge_pipeline.py` 与 `intent_adjudicator.py` 必须以机器实测证据或反事实断言为准，禁止口头自证与假性放行。judge artifact/checkpoint evidence 显式区分 `behavioral` 与 `introspection`；只有 behavioral 通过证据或绑定 Finding 的 behavioral 失败复现可晋升 `covered`，符号审视与缺分类证据保持 `unverified`。
 4. **单向依赖规约**：Planning 属于 Layer 2 分析层，严禁反向引入 Layer 5 宿主交互或 WebUI 代码。

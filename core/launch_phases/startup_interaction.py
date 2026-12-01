@@ -30,6 +30,7 @@ from core.launch_phases.common import (
 import shutil
 import subprocess
 import core.secure_atomic as secure_atomic
+from core.runtime.startup_policies import normalize_policy
 from core.launch_phases.session_runtime import (
     iso_time,
     load_runtime,
@@ -43,6 +44,7 @@ from core.launch_phases.session_runtime import (
 
 from core.launch_phases.common import resolve_project_root as _orig_resolve_project_root
 from core.launch_phases.session_runtime import load_runtime as _orig_load_runtime, save_runtime as _orig_save_runtime
+from core.governance import untrusted_envelope
 
 def _sg():
     return sys.modules.get("core.launch_phases.startup_gates") or sys.modules.get("launch_phases.startup_gates")
@@ -298,7 +300,12 @@ def compile_strategy_plan(root: Path | None = None) -> dict[str, Any]:
                 for item in matched:
                     pid = str(item.get("pattern_id") or "")
                     title = str(item.get("title") or item.get("pattern") or "")
-                    preselected_lessons.append(f"{pid}: {title}" if title else pid)
+                    # DOC-009/#23 咽喉点：错题账本标题是运行态回显，可能被宿主经
+                    # ``bugx status`` / 作战方案卡读入上下文。标题里的命令 / 清单 /
+                    # 指令形态就地中性化（幂等，良性标题零改写），禁止伪装成待办。
+                    label = untrusted_envelope.neutralize_string(f"{pid}: {title}") if title else pid
+                    if label:
+                        preselected_lessons.append(label)
             except Exception:
                 pass
 
@@ -343,7 +350,9 @@ def compile_strategy_plan(root: Path | None = None) -> dict[str, Any]:
                                 if isinstance(item, dict):
                                     lid = str(item.get("pattern_id") or "")
                                     title = str(item.get("title") or "")
-                                    entry = f"{lid}: {title}" if (lid and title) else (title or lid)
+                                    raw_entry = f"{lid}: {title}" if (lid and title) else (title or lid)
+                                    # DOC-009/#23：云端回显错题标题同属不可信账本数据。
+                                    entry = untrusted_envelope.neutralize_string(raw_entry)
                                     if entry and entry not in preselected_lessons:
                                         preselected_lessons.append(entry)
                             for tool in data.get("recommended_tools") or []:
@@ -617,6 +626,7 @@ def strategy_plan_gate(
         options,
         environment=environment,
         detail="请审阅作战方案并选择：一键批准并启动、微调或暂存稍后",
+        resume_via_mailbox=True,
     )
     return POLLING_DECISION_REQUIRED, None
 
@@ -750,12 +760,11 @@ def answered_values(result: object) -> tuple[str, ...] | None:
     return None
 
 def map_polling_answer(answer: str) -> str | None:
+    """菜单序号在交互层解析；其余输入交给启动策略唯一事实源归一。"""
     low = (answer or "").strip().lower()
-    if low in {"2", "manual", "man", "m"}:
-        return "manual"
-    if low in {"1", "auto", "a", "automation", "automatic"}:
-        return "auto"
-    return None
+    if low in {"1", "2"}:
+        return "auto" if low == "1" else "manual"
+    return normalize_policy("polling_policy", low)
 
 def ask_polling_policy() -> str | None:
     """通过统一组件询问 Round 报告后的续轮策略。"""
@@ -771,22 +780,16 @@ def ask_polling_policy() -> str | None:
 def map_mode_answer(answer: str) -> str | None:
     """修复方式输入→ verify_life mode；无效返回 None（循环重问）。"""
     low = (answer or "").strip().lower()
-    if low in {"1", "auto", "automatic", "自动", "fix"}:
-        return "auto"
-    if low in {"2", "log-only", "logonly", "log", "仅记录", "record"}:
-        return "log-only"
-    return None
+    if low in {"1", "2"}:
+        return "auto" if low == "1" else "log-only"
+    return normalize_policy("fix_mode", low)
 
 def map_commit_policy_answer(answer: str) -> str | None:
     """提交策略菜单输入映射；无效输入返回 None 以便当前 gate 重问。"""
     low = (answer or "").strip().lower()
-    if low in {"1", "life", "每个life", "每个 life"}:
-        return "life"
-    if low in {"2", "round", "每个round", "每个 round"}:
-        return "round"
-    if low in {"3", "manual", "手动", "none", "no-submit", "no_submit", "不提交", "不自动提交"}:
-        return "manual"
-    return None
+    if low in {"1", "2", "3"}:
+        return {"1": "life", "2": "round", "3": "manual"}[low]
+    return normalize_policy("commit_policy", low)
 
 def ask_commit_policy() -> str | None:
     """通过统一组件串行询问提交策略。"""
@@ -801,16 +804,15 @@ def ask_commit_policy() -> str | None:
     return _map_commit_policy_answer(answered_value(result))
 
 def map_review_mode_answer(answer: str) -> str | None:
-    """审查执行面输入→manual/mcp-auto/later；无效返回 None。"""
+    """审查执行面输入→manual/mcp-auto/later；无效返回 None。
+
+    ``later`` 是「本轮暂缓」的交互决策而非配置值，因此只在交互层识别。"""
     low = (answer or "").strip().lower()
-    if low in {"1", "manual", "man", "手动", "手动审查"}:
-        return "manual"
-    if low in {"2", "mcp", "mcp-auto", "mcp_auto", "自动", "mcp自动",
-               "自动审查", "automatic"}:
-        return "mcp-auto"
     if low in {"3", "later", "defer", "skip", "下次", "下次再说"}:
         return REVIEW_DECISION_LATER
-    return None
+    if low in {"1", "2"}:
+        return "manual" if low == "1" else "mcp-auto"
+    return normalize_policy("review_mode", low)
 
 def ask_review_mode() -> str | None:
     """通过统一组件询问审查执行面。"""
@@ -919,6 +921,7 @@ def report_policy_startup_gate(
         ],
         environment=environment,
         detail="选择后以 `--report-policy <none|local|submit>` 重新执行 pre",
+        resume_via_mailbox=True,
     )
     return POLLING_DECISION_REQUIRED, None
 

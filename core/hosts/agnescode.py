@@ -206,17 +206,29 @@ def _autonomous_environment(root: Path) -> Iterator[dict[str, str | None]]:
         if value == "1" or value.lower() == "true":
             raise RuntimeError(f"{name} 禁用了项目配置，BugX MCP 无法加载")
 
+    # 函数级导入：tempfile/secrets 会拉起文件系统依赖，撞上适配器导入纯净性门禁
+    # （test_import_pulls_no_engine_or_cli_or_fs_modules）；仅此路径用到。
+    import secrets
     import tempfile
 
-    source_dir = _agnescode_global_config_dir(root)
-    parent = source_dir.parent if source_dir.parent.is_dir() else Path(tempfile.gettempdir())
-    with tempfile.TemporaryDirectory(prefix="bugx-agnescode-config-", dir=parent) as private_name:
-        private_dir = Path(private_name).resolve()
-        project_root = root.resolve()
-        if private_dir == project_root or project_root in private_dir.parents:
-            raise RuntimeError("AgnesCode 自治私有配置目录落在被测项目内，已阻断")
-        private_dir.chmod(0o700)
+    import core.secure_atomic as secure_atomic
 
+    source_dir = _agnescode_global_config_dir(root)
+    temp_root = Path(tempfile.gettempdir())
+    # 可信锚点：宿主配置父目录（必须是真实目录而非符号链接），否则退回系统临时根。
+    parent = source_dir.parent
+    anchor = parent if parent.is_dir() and not parent.is_symlink() else temp_root
+    project_root = root.resolve()
+    # D13：私有目录名含 pid + 随机后缀，目录本身由 ``open_secure_directory`` 建立
+    # ——逐层 ``openat(O_NOFOLLOW|O_DIRECTORY)``、复用目录必须属当前 euid、最终强制
+    # 0700 且与 umask 无关。彻底删除 ``TemporaryDirectory`` + ``chmod`` 的
+    # 先建后改抢占窗口；非 POSIX 无 *at() 语义由 primitive 明确阻断。
+    private_dir = anchor / f'bugx-agnescode-config-{os.getpid()}-{secrets.token_hex(4)}'
+    if private_dir == project_root or project_root in private_dir.parents:
+        raise RuntimeError("AgnesCode 自治私有配置目录落在被测项目内，已阻断")
+    dirfd = secure_atomic.open_secure_directory(private_dir, root=anchor, mode=0o700)
+    completed = False
+    try:
         if source_dir.exists():
             if not source_dir.is_dir():
                 raise RuntimeError("AGNESCODE_CONFIG_DIR 不是目录，无法安全隔离")
@@ -224,16 +236,9 @@ def _autonomous_environment(root: Path) -> Iterator[dict[str, str | None]]:
                 for entry in source_dir.iterdir():
                     if entry.name in {"agnescode.json", "agnescode.jsonc", "plugin", "plugins"}:
                         continue
-                    dest = private_dir / entry.name
-                    try:
-                        dest.symlink_to(entry, target_is_directory=entry.is_dir())
-                    except OSError:
-                        if os.name != "nt":
-                            raise
-                        if entry.is_dir():
-                            shutil.copytree(entry, dest, dirs_exist_ok=True)
-                        else:
-                            shutil.copy2(entry, dest)
+                    # 在已钉住的私有 dirfd 内建链接：目标名不可越出本目录，
+                    # 不再存在「路径字符串写文件」的重解析窗口。
+                    os.symlink(os.fspath(entry), entry.name, dir_fd=dirfd)
             except OSError as exc:
                 raise RuntimeError(
                     f"AgnesCode 自治配置资产无法隔离 ({type(exc).__name__})"
@@ -248,18 +253,31 @@ def _autonomous_environment(root: Path) -> Iterator[dict[str, str | None]]:
                 payload = _read_agnescode_config(source_file)
                 for key in ("mcp", "plugin", "plugins"):
                     payload.pop(key, None)
-                target = private_dir / name
-                target.write_text(
-                    json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
-                    encoding="utf-8",
+                secure_atomic.atomic_write_bytes_at(
+                    dirfd,
+                    name,
+                    (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),
+                    mode=0o600,
                 )
-                target.chmod(0o600)
 
         yield {
             "AGNESCODE_CONFIG_DIR": str(private_dir),
+            # Reject above, then remove empty inherited overrides so they cannot
+            # shadow the private directory or the target project's config.
             "AGNESCODE_CONFIG": None,
             "AGNESCODE_CONFIG_CONTENT": None,
         }
+        completed = True
+    finally:
+        os.close(dirfd)
+        try:
+            secure_atomic.remove_secure_directory(private_dir, root=anchor)
+        except (OSError, secure_atomic.AtomicWriteError) as exc:
+            # 物理零残留；正常返回路径下清理失败必须硬失败，异常路径不覆盖原始错误。
+            if completed:
+                raise RuntimeError(
+                    f"AgnesCode 私有配置目录未能物理清除: {private_dir}: {exc}"
+                ) from exc
 
 
 def _argv(ctx: RunContext, *, auto: bool) -> list[str]:

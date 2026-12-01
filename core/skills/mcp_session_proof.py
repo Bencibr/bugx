@@ -22,6 +22,7 @@ import sys
 import tempfile
 import time
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Mapping
@@ -37,6 +38,8 @@ PHASE_RETIRING = "RETIRING"
 PHASE_CLOSED = "CLOSED"
 VALID_PHASES = frozenset({PHASE_ACTIVE, PHASE_RETIRING, PHASE_CLOSED})
 VALID_ROLES = frozenset({"host", "worker"})
+MAX_PID = 2**31 - 1
+HOST_PROOF_MAX_AGE_SECONDS = 60.0
 #: Darwin ``proc_pidinfo`` flavor: ``PROC_PIDTBSDINFO``（进程启动时间所在结构）。
 _PROC_PIDTBSDINFO = 3
 
@@ -58,10 +61,18 @@ def _finite_timestamp(value: object, field: str, *, allow_none: bool = False) ->
         return None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise SessionProofError(f"{field} 必须是有限时间戳或 null")
-    value = float(value)
+    try:
+        value = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise SessionProofError(f"{field} 必须是有限时间戳或 null") from exc
     if not math.isfinite(value) or value <= 0:
         raise SessionProofError(f"{field} 必须是正有限时间戳")
     return value
+
+
+def is_valid_pid(pid: object) -> bool:
+    """Return whether a PID is safe to pass to platform process APIs."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and 0 < pid <= MAX_PID
 
 
 def _text(value: object, field: str, *, max_length: int = 1024, required: bool = True) -> str | None:
@@ -158,7 +169,7 @@ def _darwin_start_token(pid: int) -> str | None:
 
 def process_start_token(pid: int | None) -> str | None:
     """Return a PID-reuse-resistant process start token where available."""
-    if pid is None or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+    if not is_valid_pid(pid):
         return None
     proc_stat = Path(f"/proc/{pid}/stat")
     try:
@@ -331,6 +342,8 @@ def normalize_proof(payload: Mapping[str, object], *, now: float | None = None) 
     except (ValueError, AttributeError) as exc:
         raise SessionProofError("instance_id 必须是 UUID") from exc
     pid = _integer(payload.get("pid"), "pid", minimum=1)
+    if not is_valid_pid(pid):
+        raise SessionProofError("pid 超出平台可安全探活的范围")
     process_token = _text(
         payload.get("process_start_token"), "process_start_token",
         max_length=512, required=False,
@@ -379,10 +392,8 @@ def normalize_proof(payload: Mapping[str, object], *, now: float | None = None) 
         "inflight": inflight,
         "tool_names": tool_names,
     })
-    current = float(time.time() if now is None else now)
-    if not math.isfinite(current):
-        raise SessionProofError("当前时间无效")
-    if written_at > current + 300:
+    current = _finite_timestamp(time.time() if now is None else now, "当前时间")
+    if written_at > float(current) + 300:
         raise SessionProofError("written_at 不能明显位于未来")
     normalized["idle_age"] = None if last_request is None else max(0.0, current - float(last_request))
     normalized["progress_age"] = None if last_progress is None else max(0.0, current - float(last_progress))
@@ -415,12 +426,169 @@ def read_proof(path: Path, *, expected_root: Path | None = None, expected_role: 
         payload = json.loads(path.read_text(encoding="utf-8"))
     except SessionProofError:
         raise
-    except (OSError, UnicodeError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeError, ValueError, OverflowError, RecursionError) as exc:
         raise SessionProofError(f"proof 无法解析: {exc}") from exc
     return validate_proof(
         payload, expected_root=expected_root, expected_role=expected_role,
         expected_instance_id=expected_instance_id, now=now,
     )
+
+
+_LEGACY_PROOF_FILENAMES = (
+    "mcp-session-proof-host.json",
+    "mcp-session-proof-worker.json",
+)
+
+
+def _normalize_legacy_proof(
+    payload: Mapping[str, object],
+    *,
+    expected_role: str,
+    expected_root: Path | None,
+    now: float,
+) -> dict[str, object]:
+    if not isinstance(payload, Mapping):
+        raise SessionProofError("legacy proof 必须是对象")
+    schema_version = payload.get("schema_version", 1)
+    if isinstance(schema_version, bool) or schema_version != 1:
+        raise SessionProofError("只支持 MCP legacy proof schema=1")
+    role = _text(payload.get("role"), "role", max_length=16)
+    if role != expected_role:
+        raise SessionProofError("legacy proof role 与文件名不一致")
+    root = str(Path(_text(payload.get("root"), "root", max_length=4096) or "").resolve())
+    if expected_root is not None and root != str(Path(expected_root).resolve()):
+        raise SessionProofError("legacy proof root 与目标项目不一致")
+    pid = _integer(payload.get("pid"), "pid", minimum=1)
+    if not is_valid_pid(pid):
+        raise SessionProofError("pid 超出平台可安全探活的范围")
+    updated_at = _finite_timestamp(payload.get("updated_at"), "updated_at")
+    if float(updated_at) > now + 300:
+        raise SessionProofError("updated_at 不能明显位于未来")
+    for field in ("loaded", "callable", "healthy"):
+        if not isinstance(payload.get(field), bool):
+            raise SessionProofError(f"{field} 必须是布尔值")
+    normalized = dict(payload)
+    normalized.update({
+        "schema_version": 1,
+        "role": role,
+        "root": root,
+        "pid": pid,
+        "process_start_token": _text(
+            payload.get("process_start_token"), "process_start_token",
+            max_length=512, required=False,
+        ),
+        "server": _text(payload.get("server"), "server", max_length=128),
+        "server_version": _text(payload.get("server_version"), "server_version", max_length=256),
+        "updated_at": updated_at,
+        "tool_names": _tool_names(payload.get("tool_names", [])),
+    })
+    return normalized
+
+
+def iter_session_proofs(
+    state_root: Path,
+    *,
+    expected_root: Path | None = None,
+    now: float | None = None,
+) -> Iterator[tuple[Path, dict[str, object]]]:
+    """Yield validated legacy and schema-2 proofs newest first."""
+    state_root = Path(state_root)
+    current = float(_finite_timestamp(time.time() if now is None else now, "当前时间"))
+    candidates: list[tuple[int, str, Path, bool]] = []
+    for name in _LEGACY_PROOF_FILENAMES:
+        path = state_root / name
+        try:
+            if path.is_symlink() or not path.is_file():
+                continue
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            continue
+        candidates.append((mtime, str(path), path, False))
+
+    sessions_root = state_root / "mcp-sessions"
+    try:
+        if not sessions_root.is_symlink() and sessions_root.is_dir():
+            for path in sessions_root.iterdir():
+                if path.is_symlink() or not path.is_dir():
+                    continue
+                proof_file = path / "proof.json"
+                try:
+                    if proof_file.is_symlink() or not proof_file.is_file():
+                        continue
+                    mtime = proof_file.stat().st_mtime_ns
+                except OSError:
+                    continue
+                candidates.append((mtime, str(proof_file), proof_file, True))
+    except OSError:
+        pass
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    for _, _, path, schema_two in candidates:
+        try:
+            if schema_two:
+                payload = read_proof(
+                    path,
+                    expected_root=expected_root,
+                    expected_instance_id=path.parent.name,
+                    now=current,
+                )
+            else:
+                if path.stat().st_size > MAX_PROOF_BYTES:
+                    continue
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                expected_role = "host" if path.name == _LEGACY_PROOF_FILENAMES[0] else "worker"
+                payload = _normalize_legacy_proof(
+                    payload,
+                    expected_role=expected_role,
+                    expected_root=expected_root,
+                    now=current,
+                )
+        except (OSError, UnicodeError, ValueError, OverflowError, RecursionError):
+            continue
+        yield path, dict(payload)
+
+
+def proof_activity_age(payload: Mapping[str, object], *, now: float | None = None) -> float:
+    """Return one validated proof's activity age in seconds."""
+    current = float(_finite_timestamp(time.time() if now is None else now, "当前时间"))
+    field = "written_at" if payload.get("schema_version") == SCHEMA_VERSION else "updated_at"
+    timestamp = _finite_timestamp(payload.get(field), field)
+    if float(timestamp) > current + 300:
+        raise SessionProofError(f"{field} 不能明显位于未来")
+    return max(0.0, current - float(timestamp))
+
+
+def proof_is_fresh(payload: Mapping[str, object], *, now: float | None = None) -> bool:
+    """Host receipts expire; idle Worker receipts rely on process identity."""
+    if payload.get("role") != "host":
+        return True
+    try:
+        return proof_activity_age(payload, now=now) <= HOST_PROOF_MAX_AGE_SECONDS
+    except SessionProofError:
+        return False
+
+
+def session_proof_activity_age(
+    state_root: Path,
+    pid: int,
+    *,
+    expected_root: Path | None = None,
+    now: float | None = None,
+) -> float | None:
+    """Return the newest valid proof age for one process."""
+    if not is_valid_pid(pid):
+        return None
+    current = float(_finite_timestamp(time.time() if now is None else now, "当前时间"))
+    for _, payload in iter_session_proofs(state_root, expected_root=expected_root, now=current):
+        if payload.get("pid") != pid:
+            continue
+        token = payload.get("process_start_token")
+        if token not in (None, ""):
+            observed = process_start_token(pid)
+            if not start_tokens_match(token, observed):
+                continue
+        return proof_activity_age(payload, now=current)
+    return None
 
 
 def write_proof(state_root: Path, payload: Mapping[str, object], *, instance: str | None = None,
@@ -572,6 +740,7 @@ __all__ = [
     "SCHEMA_VERSION", "SessionProofError", "RetirementBusy", "RetirementUnknown",
     "new_instance_id", "instance_id", "process_start_token", "instance_root", "proof_path",
     "retire_request_path", "normalize_proof", "validate_proof", "read_proof", "write_proof",
+    "iter_session_proofs", "session_proof_activity_age",
     "update_proof", "request_retirement", "read_retirement_request", "set_phase", "retire_target",
     "proof_digest",
 ]

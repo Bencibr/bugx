@@ -70,6 +70,100 @@ def reanchor_fence(state_path: Path, backup_path: Path) -> int:
     return primary_revision
 
 
+# DOC-PERF-03 阶段 1：进程内 revision 探针读缓存。
+# 键=(revision 栅栏值, 主快照 mtime_ns, size)；命中用 pickle 复原独立对象，
+# 跳过 1.6-5MB JSON 解析与 RunState 校验/事件链重算。写序为
+# backup→primary→revision 最后，因此「栅栏未更新」的撕裂窗口只会 miss 不会误命中；
+# stat 前后不一致或键不符一律回退真实解析，缓存失效即等价于关闭。
+_READ_CACHE: dict[str, tuple[int, int, int, tuple[int, int], bytes]] = {}
+_READ_CACHE_MAX_ENTRIES = 8
+
+
+def _read_cache_enabled() -> bool:
+    import os
+
+    return os.environ.get("BUGX_SUPERVISOR_READ_CACHE", "1") != "0"
+
+
+def _read_cache_get(state_path, revision_path, cov_key):
+    import pickle
+
+    try:
+        raw = revision_path.read_text(encoding="ascii")
+        if not raw.endswith("\n") or not raw[:-1].isdigit():
+            return None
+        revision = int(raw[:-1])
+        stat = state_path.stat()
+    except OSError:
+        return None
+    entry = _READ_CACHE.get(str(state_path))
+    if entry is None:
+        return None
+    cached_rev, cached_mtime, cached_size, cached_cov_key, blob = entry
+    if (cached_rev, cached_mtime, cached_size) != (
+        revision, stat.st_mtime_ns, stat.st_size,
+    ) or cached_cov_key != cov_key:
+        return None
+    try:
+        state = pickle.loads(blob)
+    except Exception:
+        return None
+    if int(getattr(state, "revision", -1)) != revision:
+        return None
+    return state
+
+
+def _read_cache_put(state_path, revision_path, state, stat_before, cov_key) -> None:
+    import pickle
+
+    if not _read_cache_enabled():
+        return
+    try:
+        stat_after = state_path.stat()
+        if (stat_after.st_mtime_ns, stat_after.st_size) != (
+            stat_before.st_mtime_ns, stat_before.st_size,
+        ):
+            return
+        raw = revision_path.read_text(encoding="ascii")
+        if (
+            not raw.endswith("\n")
+            or not raw[:-1].isdigit()
+            or int(raw[:-1]) != int(state.revision)
+        ):
+            return
+        blob = pickle.dumps(state, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        return
+    key = str(state_path)
+    if len(_READ_CACHE) >= _READ_CACHE_MAX_ENTRIES and key not in _READ_CACHE:
+        _READ_CACHE.pop(next(iter(_READ_CACHE)), None)
+    _READ_CACHE[key] = (
+        int(state.revision), stat_after.st_mtime_ns, stat_after.st_size,
+        cov_key, blob,
+    )
+
+
+def read_coverage_for(state_path, revision: int) -> dict[str, str] | None:
+    """按 revision 从 sidecar 双代读 coverage；供只读工具合并（不做符号链接守卫）。"""
+    import json as _json
+
+    state_path = Path(state_path)
+    for suffix in (".coverage.json", ".coverage.bak.json"):
+        path = state_path.with_name(state_path.name + suffix)
+        try:
+            payload = _json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (
+            isinstance(payload, dict)
+            and payload.get("schema") == "bugx-coverage-sidecar/1"
+            and int(payload.get("revision") or 0) == int(revision)
+            and isinstance(payload.get("coverage"), dict)
+        ):
+            return {str(k): str(v) for k, v in payload["coverage"].items()}
+    return None
+
+
 @dataclass(frozen=True)
 class StateStore:
     """受信任 state/backup 快照的读写器；不持有锁，也不改变状态机。"""
@@ -94,6 +188,14 @@ class StateStore:
             or has_lexical_symlink(
                 self.lexical_root,
                 self.lexical_state_path.with_name(self.lexical_state_path.name + ".revision"),
+            )
+            or has_lexical_symlink(
+                self.lexical_root,
+                self.lexical_state_path.with_name(self.lexical_state_path.name + ".coverage.json"),
+            )
+            or has_lexical_symlink(
+                self.lexical_root,
+                self.lexical_state_path.with_name(self.lexical_state_path.name + ".coverage.bak.json"),
             )
         ):
             raise WorkspacePathError(f"拒绝读取符号链接: {self.state_path}")
@@ -135,17 +237,29 @@ class StateStore:
                 f"durable revision fence {expected}"
             )
 
-    def read_primary(self) -> RunState:
+    def read_primary(self, *, migrate_legacy_fence: bool = True) -> RunState:
         """读取主快照；恢复备份由 Supervisor 显式控制。"""
         self._guard_paths()
         if not self.state_path.exists():
             raise NoRunError(f"run state 不存在: {self.state_path}")
         if not self.state_path.is_file():
             raise PersistenceError(f"state 不是普通文件: {self.state_path}")
+        if not _read_cache_enabled():
+            cached = None
+        else:
+            cached = _read_cache_get(
+            self.state_path, self.revision_path, self._coverage_cache_key(),
+        )
+        if cached is not None:
+            return cached
         try:
+            stat_before = self.state_path.stat()
             payload = json.loads(self.state_path.read_text(encoding="utf-8"))
             state = RunState.from_dict(payload)
-            self._revision_fence(state, "primary", migrate_legacy=True)
+            self._revision_fence(state, "primary", migrate_legacy=migrate_legacy_fence)
+            self._merge_coverage_sidecar(state)
+            cov_key = self._coverage_cache_key()
+            _read_cache_put(self.state_path, self.revision_path, state, stat_before, cov_key)
             return state
         except (OSError, json.JSONDecodeError, PersistenceError) as exc:
             if isinstance(exc, PersistenceError):
@@ -165,6 +279,7 @@ class StateStore:
             # 恢复路径：旧版快照缺栅栏时放行且不写盘（写盘会把 backup 的 revision
             # 固化为权威栅栏，可能掩盖 primary 的分叉）。
             self._revision_fence(state, "backup", migrate_legacy=False)
+            self._merge_coverage_sidecar(state)
             return state
         except (OSError, json.JSONDecodeError, PersistenceError) as exc:
             if isinstance(exc, PersistenceError):
@@ -183,6 +298,13 @@ class StateStore:
             or self.revision_path.exists() or self.revision_path.is_symlink()
             or self.lexical_state_path.exists() or self.lexical_backup_path.exists()
         ):
+            # 清理同路径上一次运行残留的轮询旁路文件（<state>.summary），
+            # 避免新运行 revision 与旧 summary 撞车时轮询方读到旧运行快照。
+            stale_summary = self.state_path.with_name(self.state_path.name + ".summary")
+            try:
+                stale_summary.unlink()
+            except OSError:
+                pass
             return
         if self.revision_path.exists() and not (
             self.state_path.exists() or self.backup_path.exists()
@@ -227,6 +349,79 @@ class StateStore:
                 f"run state 缺失但 backup 存在，需显式 recover: {self.state_path}"
             )
 
+    def _coverage_paths(self) -> tuple[Path, Path]:
+        return (
+            self.state_path.with_name(self.state_path.name + ".coverage.json"),
+            self.state_path.with_name(self.state_path.name + ".coverage.bak.json"),
+        )
+
+    def write_coverage_generation(self, state: RunState) -> str:
+        """coverage 落 sidecar 双代：cur=本代(revision)，bak=上一代。
+
+        写序固定为 coverage.bak ← coverage.cur → backup → primary → revision
+        （栅栏最后），任一崩溃窗都能由 (revision, bak) 配对恢复出一致 coverage。
+        返回 sidecar blob 的 sha256（主快照里作为 coverage_sha256 绑定值）。
+        """
+        import hashlib as _hl
+
+        cur, bak = self._coverage_paths()
+        if cur.is_symlink() or bak.is_symlink():
+            raise WorkspacePathError(f"拒绝写符号链接 coverage sidecar: {cur}")
+        blob = json.dumps(
+            {
+                "schema": "bugx-coverage-sidecar/1",
+                "revision": int(state.revision),
+                "coverage": dict(sorted((state.coverage or {}).items())),
+            },
+            ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False,
+        ).encode("utf-8") + b"\n"
+        if cur.exists():
+            atomic_write_bytes(bak, cur.read_bytes())
+        atomic_write_bytes(cur, blob)
+        return _hl.sha256(blob).hexdigest()
+
+    def _load_coverage_for_revision(self, revision: int) -> dict[str, str] | None:
+        cur, bak = self._coverage_paths()
+        for path in (cur, bak):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if (
+                isinstance(payload, dict)
+                and payload.get("schema") == "bugx-coverage-sidecar/1"
+                and int(payload.get("revision") or 0) == int(revision)
+                and isinstance(payload.get("coverage"), dict)
+            ):
+                return {str(k): str(v) for k, v in payload["coverage"].items()}
+        return None
+
+    def _merge_coverage_sidecar(self, state: RunState) -> None:
+        """分片读回：主快照不含 coverage 时按 revision 配对 sidecar（fail-closed）。"""
+        if state.coverage or not getattr(state, "coverage_sha256", None):
+            return
+        coverage = self._load_coverage_for_revision(int(state.revision))
+        if coverage is None:
+            raise PersistenceError(
+                "RECOVERY_REQUIRED: coverage sidecar 与快照 revision 不匹配: "
+                f"revision={state.revision}"
+            )
+        state.coverage = coverage
+        if getattr(state, "_admissions_pending_membership", False):
+            from .supervisor_models import validate_business_admissions
+
+            validate_business_admissions(state)
+            state._admissions_pending_membership = False
+
+    def _coverage_cache_key(self) -> tuple[int, int]:
+        """coverage sidecar 参与 read-cache 键：sidecar 缺失/被改即缓存失效。"""
+        cur, _bak = self._coverage_paths()
+        try:
+            st = cur.stat()
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return (0, 0)
+
     def persist(self, state: RunState) -> None:
         """按 backup → primary → revision 栅栏（提交标记）顺序写入紧凑快照。
 
@@ -240,10 +435,14 @@ class StateStore:
            ``recover`` 可在写锁内自动重锚前滚（见 ``recovery_sync.recover``）。
         """
         self._guard_paths()
-        payload = json.dumps(
-            state.to_dict(), ensure_ascii=False, separators=(",", ":"),
+        payload = state.to_dict()
+        coverage_sha = self.write_coverage_generation(state)
+        payload.pop("coverage", None)
+        payload["coverage_sha256"] = coverage_sha
+        data = json.dumps(
+            payload, ensure_ascii=False, separators=(",", ":"),
             sort_keys=True, allow_nan=False,
         ).encode("utf-8") + b"\n"
-        atomic_write_bytes(self.backup_path, payload)
-        atomic_write_bytes(self.state_path, payload)
+        atomic_write_bytes(self.backup_path, data)
+        atomic_write_bytes(self.state_path, data)
         atomic_write_bytes(self.revision_path, f"{state.revision}\n".encode("ascii"))

@@ -5,7 +5,7 @@
 ``business_discovery_rows`` / ``coverage_summary``，以及轮内共享上下文
 ``PassContext``（证据探测缓存 + 全仓枚举缓存）。端点/命令模式常量
 （``WEB_ENDPOINT_PATTERNS`` / ``CLI_COMMAND_PATTERNS``）随簇下沉。
-依赖 ``coverage_discovery``（枚举结果复用）；``test_strategy`` /
+依赖 ``coverage_discovery``（枚举结果复用）；``audit_test_strategy`` /
 ``attack_graph_store`` 仍按需延迟导入。函数体逐字搬自拆分前源码。
 """
 

@@ -72,6 +72,49 @@ def _zcode_plugin_manifest(version: str = __version__) -> dict[str, object]:
     }
 
 
+def _zcode_local_marketplace_manifest(version: str = __version__) -> dict[str, object]:
+    """ZCode 本地插件市场清单（~/.bugx/zcode-plugin/marketplace.json）。
+
+    ZCode ``plugin-json-spec`` 规定展示元数据（``displayName``、``icon``、
+    ``category``、``displayName_i18n``、``description_i18n``）归属 marketplace 条目。
+    """
+    return {
+        "name": "bugx-local",
+        "plugins": [
+            {
+                "name": CHATGPT_PLUGIN_NAME,
+                "source": f"./plugins/{CHATGPT_PLUGIN_NAME}",
+                "version": version,
+                "displayName": "BugX",
+                "displayName_i18n": {
+                    "en": "BugX",
+                    "zh-CN": "BugX 代码审计",
+                },
+                "description": (
+                    "Autonomous code review and testing agent. Catches hidden deep bugs for developers, "
+                    "automates black-box, functional, and performance testing for QA, and ensures rock-solid software delivery."
+                ),
+                "description_i18n": {
+                    "en": (
+                        "Autonomous code review and testing agent. Catches hidden deep bugs for developers, "
+                        "automates black-box, functional, and performance testing for QA, and ensures rock-solid software delivery."
+                    ),
+                    "zh-CN": (
+                        "BugX 是一个具备自主代码审查与测试能力的智能体，严把代码交付关："
+                        "帮助开发人员排查隐藏深层 Bug，帮助测试人员自动化运行黑盒、功能与性能验证。"
+                    ),
+                },
+                "author": {
+                    "name": "BugX",
+                    "url": "https://bugx.dev",
+                },
+                "icon": ZCODE_PLUGIN_ICON_URL,
+                "category": "developer-tools",
+            }
+        ],
+    }
+
+
 def _zcode_plugin_boundary_section(agent_ref: str, *, locale: str | None = None) -> str:
     """插件形态入口共用的用户级边界段；agent_ref 为插件内的完整 agent 命名。"""
     loc = _resolve_locale_name(locale)
@@ -506,6 +549,9 @@ def _write_zcode_global_plugin(
     )
     _assert_no_symlink_components(security_base)
     generated = {
+        base / "marketplace.json": json.dumps(
+            _zcode_local_marketplace_manifest(), ensure_ascii=False, indent=2,
+        ) + "\n",
         plugin_dir / ".zcode-plugin" / "plugin.json": json.dumps(
             _zcode_plugin_manifest(), ensure_ascii=False, indent=2,
         ) + "\n",

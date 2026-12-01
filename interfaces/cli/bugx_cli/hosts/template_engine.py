@@ -143,17 +143,44 @@ def interaction_protocol(name: str, locale: str | None) -> str:
 
 
 
-def _build_body_header(
-    component: "HostComponent", project_source: str, locale: str | None = None,
-) -> str:
+def _render_header(template_key: str, project_source: str, locale: str | None = None) -> str:
     """宿主头部：按 locale 从目录取模板（`{source}` 为公开模板来源占位符）。"""
     template = _entry_section(
-        f"header.{component.name}", locale, _FALLBACK_PROTOCOL_POINTER,
+        f"header.{template_key}", locale, _FALLBACK_PROTOCOL_POINTER,
     )
     try:
         return template.format(source=project_source)
     except (KeyError, IndexError, ValueError):
         return template
+
+
+def _build_body_header(
+    component: "HostComponent", project_source: str, locale: str | None = None,
+) -> str:
+    return _render_header(component.name, project_source, locale)
+
+
+def render_shared_project_entry(
+    component: "HostComponent", *, locale: str | None = None,
+) -> str:
+    """渲染被多个宿主物理共用的项目级入口。
+
+    内容只由共用模板（``host.entry.header/section.<shared_entry>``）决定，与装配顺序、
+    与当前是哪个宿主无关：同一文件对每个共用它的宿主都必须逐字节相同，否则先装配宿主
+    的哈希登记必然陈旧。各宿主的交互约定在模板里按宿主分列。
+    """
+    key = component.shared_entry
+    if not key:
+        raise ValueError(f"宿主 {component.name} 未声明共用入口模板（shared_entry）")
+    project_source = "bugx engine path --name bugx.md"
+    frontmatter = "\n".join([
+        "---", "name: bugx", f"description: {get_agent_description(locale)}", "---",
+    ]) + "\n"
+    return (
+        frontmatter
+        + _render_header(key, project_source, locale)
+        + interaction_protocol(key, locale)
+    )
 
 
 def render_host_entry(component: "HostComponent", source: Path, *, locale: str | None = None) -> str:
@@ -195,14 +222,10 @@ def render_host_entry(component: "HostComponent", source: Path, *, locale: str |
             l0_append = "\n\n" + l0_body
 
     # 4. Interaction protocol section
-    section = component.interaction.custom_protocol
-    if not section:
-        section = interaction_protocol(component.name, locale)
-
     rendered = (
         frontmatter
         + body_header
-        + section
+        + interaction_protocol(component.name, locale)
         + l0_append
     )
     return rendered

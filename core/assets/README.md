@@ -16,6 +16,20 @@
 | `bugx-hero-en.svg` | 英文横幅矢量 SVG | 英文 README、国际开源社区分享 Banner |
 | `bugx-social-preview.svg` | 社交媒体预览矢量 SVG | OpenGraph 与社交媒体分享图元 |
 | `project-layout.md` | 项目物理布局模板 | 项目初始化由 `bugx init` 复制至 `.bugx/README.md` 的运行数据说明 |
+| `axe-core` | 无障碍审计内核资产目录 | 本地 Web UI 无障碍检测脚本资产 |
+| `bugx-wechat-group.png` | 微信群二维码海报图 | 文档与发布页社区入口图片 |
+| `codex.png` | Codex 宿主展示图 | 文档与宣传物料截图 |
+| `dsh.png` | DSH 宿主展示图 | 文档与宣传物料截图 |
+| `twitter_promo_art.jpg` | X/Twitter 宣传配图 | 发版宣传素材 |
+| `twitter_promo_card.svg` | X/Twitter 宣传卡片 SVG | 发版宣传矢量卡片 |
+| `twitter_promo_clean.jpg` | X/Twitter 宣传高清配图 | 发版宣传素材 |
+| `twitter_terminal_real.png` | 终端实拍宣传图 | 发版宣传终端截图 |
+| `webui-chatgpt.jpg` | WebUI ChatGPT 集成截图 | 界面展示素材 |
+| `webui-session.jpg` | WebUI 会话视图截图 | 界面展示素材 |
+| `webui-skills.jpg` | WebUI 技能视图截图 | 界面展示素材 |
+| `webui-studio.jpg` | WebUI Studio 视图截图 | 界面展示素材 |
+| `webui-zcode.jpg` | WebUI ZCode 集成截图 | 界面展示素材 |
+| `zcode.png` | ZCode 宿主展示图 | 文档与宣传物料截图 |
 
 ---
 

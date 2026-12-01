@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import uuid
 from dataclasses import replace
 from pathlib import Path
 
@@ -381,6 +382,11 @@ def apply_inherited_coverage(
             rendered.append(line)
             continue
         previous = record.get("row")
+        current_hash = module_coverage.row_hash(row)
+        previous_hash = module_coverage.row_hash(previous) if previous is not None else None
+        if not current_hash or not previous_hash or current_hash != previous_hash:
+            rendered.append(line)
+            continue
         source_polling = str(record.get("polling_id") or "unknown")
         source_lifecycle = str(record.get("lifecycle_id") or "unknown")
         row = replace(
@@ -455,29 +461,33 @@ def write_manifest(
         + "\n".join(final_rows)
         + "\n"
     )
-    temporary = manifest.with_name(f".{manifest.name}.bootstrap.tmp")
-    if temporary.exists() or temporary.is_symlink():
-        temporary.unlink()
-    try:
-        temporary.write_text(content, encoding="utf-8")
-        parsed_rows, parse_errors = module_coverage.parse_manifest(temporary)
-        if parse_errors or not parsed_rows:
-            raise CoverageBootstrapError(
-                "覆盖清单候选内容无法安全复核："
-                + "; ".join(parse_errors or ["没有有效最小单元"]),
-                code="COVERAGE_DISCOVERY_FAILED",
-            )
-        # Validate through a temporary regular file, then perform the final
-        # replacement with the shared fail-closed writer so a swapped parent
-        # or target symlink cannot redirect the manifest.
-        secure_atomic.atomic_write_text(manifest, content, mode=0o600, parent_mode=0o700)
-    finally:
-        # 临时文件只是**复核载体**，不是产物：成功路径同样必须清理，
-        # 否则会与正式清单并存（且其默认权限比 0o600 更宽）。
-        try:
+    lock_path = secure_atomic.sidecar_lock_path(manifest)
+    with secure_atomic.file_lock(lock_path, shared=False, mode="wait", timeout=30.0):
+        temporary = manifest.with_name(
+            f".{manifest.name}.bootstrap.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        if temporary.exists() or temporary.is_symlink():
             temporary.unlink()
-        except OSError:
-            pass
+        try:
+            temporary.write_text(content, encoding="utf-8")
+            parsed_rows, parse_errors = module_coverage.parse_manifest(temporary)
+            if parse_errors or not parsed_rows:
+                raise CoverageBootstrapError(
+                    "覆盖清单候选内容无法安全复核："
+                    + "; ".join(parse_errors or ["没有有效最小单元"]),
+                    code="COVERAGE_DISCOVERY_FAILED",
+                )
+            # Validate through a temporary regular file, then perform the final
+            # replacement with the shared fail-closed writer so a swapped parent
+            # or target symlink cannot redirect the manifest.
+            secure_atomic.atomic_write_text(manifest, content, mode=0o600, parent_mode=0o700)
+        finally:
+            # 临时文件只是**复核载体**，不是产物：成功路径同样必须清理，
+            # 否则会与正式清单并存（且其默认权限比 0o600 更宽）。
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
 
 
 def write_inventory_diff(manifest: Path, changes: dict) -> None:
@@ -488,6 +498,54 @@ def write_inventory_diff(manifest: Path, changes: dict) -> None:
         "changes": changes,
     }
     secure_atomic.atomic_write_json(target, payload, mode=0o600, parent_mode=0o700)
+
+
+def _startup_gate_errors_or_text(root: Path, manifest: Path) -> list[str]:
+    try:
+        errors = module_coverage.startup_gate_errors(
+            root, manifest, allow_business_partial=True,
+        ) or []
+    except Exception as exc:  # 门禁自身异常也按不合格处理，不得静默放行
+        return [f"{type(exc).__name__}: {exc}"]
+    return [str(item) for item in errors]
+
+
+def enforce_startup_gate_or_selfheal(root: Path, manifest: Path, *, symbols: bool) -> dict:
+    """DOC-20261130-B：bootstrap 产物必须自身通过符号级启动门禁。
+
+    历史缺陷（实测）：沿用上一生命周期行集时可能漏列本周期新增私有符号，导致
+    start 报 ``COVERAGE_MANIFEST_UNTRUSTED``，且用户被迫手工二次引导。这里在
+    写盘后自校验；仅当 lifecycle 尚未启动（bootstrap 的前置条件）且不合格时，
+    用当前源码 fresh 重扫重写并复验；仍不合格则 fail-closed 并把原因透出，不再
+    让人卡在无提示的 REBUILD 循环。正常路径零副作用。
+    """
+    before = _startup_gate_errors_or_text(root, manifest)
+    if not before:
+        return {"gate": "ok", "self_healed": False}
+    if not symbols:
+        raise CoverageBootstrapError(
+            "覆盖清单自校验未通过（files 模式不支持符号级自愈）："
+            + "; ".join(before[:5]),
+            code="COVERAGE_SELF_CHECK_FAILED",
+        )
+    fresh_rows = module_coverage.discovery_rows(root, symbols=True)
+    write_manifest(
+        manifest, fresh_rows,
+        discovery_metadata=build_discovery_metadata(
+            status="complete", mode="symbols", confidence="high",
+        ),
+    )
+    write_inventory_diff(manifest, {
+        "added": [], "changed": [], "removed": [], "renamed": [],
+        "current_units": len(fresh_rows), "source": "bootstrap_self_heal",
+    })
+    after = _startup_gate_errors_or_text(root, manifest)
+    if after:
+        raise CoverageBootstrapError(
+            "覆盖清单自校验未通过（fresh 重扫后仍失败）：" + "; ".join(after[:5]),
+            code="COVERAGE_SELF_CHECK_FAILED",
+        )
+    return {"gate": "self_healed", "self_healed": True, "errors_before": before[:5]}
 
 
 def bootstrap(
@@ -542,6 +600,8 @@ def bootstrap(
             )
             write_manifest(manifest, discovered, discovery_metadata=metadata)
             write_inventory_diff(manifest, changes)
+            if use_symbols:
+                enforce_startup_gate_or_selfheal(root, manifest, symbols=True)
             new_rows, parse_errors = module_coverage.parse_manifest(manifest)
             if parse_errors or not new_rows:
                 raise CoverageBootstrapError(
@@ -596,6 +656,8 @@ def bootstrap(
         )
         write_manifest(manifest, discovered, discovery_metadata=metadata)
         write_inventory_diff(manifest, changes)
+        if use_symbols:
+            enforce_startup_gate_or_selfheal(root, manifest, symbols=True)
         rows, parse_errors = module_coverage.parse_manifest(manifest)
         if parse_errors or not rows:
             raise CoverageBootstrapError(
@@ -703,10 +765,15 @@ def bootstrap(
                             f.write(bl + "\n")
         except Exception:
             pass
+    gate_check = (
+        enforce_startup_gate_or_selfheal(root, manifest, symbols=True)
+        if symbols else {"gate": "skipped", "self_healed": False}
+    )
     rows, _ = module_coverage.parse_manifest(manifest)
     return {
         "ready": True,
         "created": True,
+        "gate_check": gate_check,
         "source": "module_coverage.discovery_rows",
         "path": str(manifest),
         "units": len(discovered),

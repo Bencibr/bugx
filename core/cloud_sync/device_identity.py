@@ -8,14 +8,23 @@ import json
 import logging
 import os
 import re
+import stat
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from core.report_engine.report_client import atomic_write_nofollow, load_installation_secret
-from core.secure_atomic import AtomicWriteError, reject_symlink_components
+from core.secure_atomic import (
+    AtomicWriteError,
+    LockBackendMissing,
+    LockUnsupported,
+    file_lock,
+    reject_symlink_components,
+    sidecar_lock_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +40,42 @@ CLOUD_CONFIG_PATH = os.environ.get(
 CLOUD_ROUTE_CACHE_PATH = os.environ.get(
     "BUGX_CLOUD_ROUTE_CACHE", str(Path.home() / ".bugx" / "cloud-route-cache.json")
 )
+CREDENTIAL_LOCK_TIMEOUT_SECONDS = float(
+    os.environ.get("BUGX_CLOUD_CREDENTIAL_LOCK_TIMEOUT", "5")
+)
+
+
+def credential_lock_path(path: str | Path) -> Path:
+    """Return the stable sidecar lock path for one credential file."""
+    return sidecar_lock_path(path)
+
+
+@contextmanager
+def credential_file_lock(
+    path: str | Path, *, timeout: float | None = None,
+) -> Iterator[None]:
+    """Hold the bounded cross-process lock shared by every credential mutation."""
+    target = Path(os.path.abspath(str(path)))
+    lock_path = credential_lock_path(target)
+    try:
+        reject_symlink_components(target)
+    except AtomicWriteError as exc:
+        raise ValueError(f"云端凭据锁路径不安全: {lock_path}") from exc
+    limit = CREDENTIAL_LOCK_TIMEOUT_SECONDS if timeout is None else max(0.0, float(timeout))
+    try:
+        with file_lock(lock_path, shared=False, mode="wait", timeout=limit):
+            yield
+    except TimeoutError as exc:
+        # 文案必须保留「云端凭据锁」字样：终端排障建议按它匹配。
+        raise TimeoutError(f"云端凭据锁等待超时 {limit:.3g}s: {lock_path}") from exc
+    except LockBackendMissing as exc:
+        raise OSError(str(exc)) from exc
+    except LockUnsupported as exc:
+        raise ValueError(f"无法安全打开云端凭据锁: {lock_path}") from exc
+    except AtomicWriteError as exc:
+        raise ValueError(f"云端凭据锁路径不安全: {lock_path}") from exc
+
+
 def token_expires_in(token: str | None) -> float | None:
     """Return remaining seconds before token expiration, or None if opaque/unparseable."""
     if not token:
@@ -63,6 +108,9 @@ class CloudCredentials:
     cloud_route_version: str | None = None
     # 服务端确认的状态跨 CLI 进程保留；None 表示按 token/JWT 本地推断。
     auth_state_override: str | None = None
+    # DOC-20261130-L：凭据文件"存在但不可读/损坏"的诊断（不阻断匿名报告模式，
+    # 但让静默回退可见——区分「未登录」与「凭据坏了」）。
+    load_error: str | None = None
 
     def is_authenticated(self) -> bool:
         return bool(self.token or self.api_key)
@@ -97,6 +145,39 @@ class CloudCredentials:
         return Path(os.environ.get("BUGX_CLOUD_CREDENTIALS", CRED_PATH))
 
     @classmethod
+    def _read_snapshot(cls, path: str | Path) -> tuple[bytes, "CloudCredentials"]:
+        """Read and validate the exact on-disk snapshot without following symlinks."""
+        p = Path(path)
+        reject_symlink_components(p)
+        flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(str(p), flags)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ValueError(f"云端凭据不是普通文件: {p}")
+            with os.fdopen(descriptor, "rb") as handle:
+                descriptor = -1
+                raw = handle.read()
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        try:
+            data = json.loads(raw.decode("utf-8-sig"))
+        except (UnicodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"云端凭据损坏: {p}") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"云端凭据格式无效: {p}")
+        return raw, cls(
+            token=data.get("token"), refresh_token=data.get("refresh_token"),
+            api_key=data.get("api_key"), user=data.get("user"),
+            auth_state_override=data.get("auth_state_override"),
+            cloud_region=data.get("cloud_region"),
+            cloud_api_base=data.get("cloud_api_base"),
+            cloud_route_environment=data.get("cloud_route_environment"),
+            cloud_route_expires_at=data.get("cloud_route_expires_at"),
+            cloud_route_version=data.get("cloud_route_version"),
+        )
+
+    @classmethod
     def load(cls, path: str | Path | None = None) -> "CloudCredentials":
         p = Path(path) if path is not None else cls._default_cred_path()
         try:
@@ -104,29 +185,33 @@ class CloudCredentials:
         except AtomicWriteError as exc:
             raise ValueError(f"云端凭据路径不安全: {p}") from exc
         try:
-            data = json.loads(p.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            return cls()
-        return cls(token=data.get("token"), refresh_token=data.get("refresh_token"),
-                   api_key=data.get("api_key"), user=data.get("user"),
-                   auth_state_override=data.get("auth_state_override"),
-                   cloud_region=data.get("cloud_region"),
-                   cloud_api_base=data.get("cloud_api_base"),
-                   cloud_route_environment=data.get("cloud_route_environment"),
-                   cloud_route_expires_at=data.get("cloud_route_expires_at"),
-                   cloud_route_version=data.get("cloud_route_version"))
+            return cls._read_snapshot(p)[1]
+        except (OSError, ValueError) as exc:
+            creds = cls()
+            creds.load_error = f"{type(exc).__name__}: {exc}"
+            return creds
+
+    def _save_unlocked(self, path: str | Path) -> None:
+        atomic_write_nofollow(
+            path, json.dumps(asdict(self), ensure_ascii=False, indent=2).encode("utf-8"))
 
     def save(self, path: str | Path | None = None) -> None:
         p = Path(path) if path is not None else self._default_cred_path()
-        atomic_write_nofollow(
-            p, json.dumps(asdict(self), ensure_ascii=False, indent=2).encode("utf-8"))
+        with credential_file_lock(p):
+            self._save_unlocked(p)
+
+    def _clear_unlocked(self, path: str | Path) -> None:
+        p = Path(path)
+        reject_symlink_components(p)
+        try:
+            p.unlink()
+        except FileNotFoundError:
+            pass
 
     def clear(self, path: str | Path | None = None) -> None:
-        try:
-            p = Path(path) if path is not None else self._default_cred_path()
-            p.unlink()
-        except OSError:
-            pass
+        p = Path(path) if path is not None else self._default_cred_path()
+        with credential_file_lock(p):
+            self._clear_unlocked(p)
 
 
 def get_device_label() -> str:

@@ -40,6 +40,7 @@ from .template_engine import (
     get_worker_description,
     read_locale_marker,
     render_host_entry,
+    render_shared_project_entry,
     interaction_protocol,
     strip_locale_marker,
 )
@@ -53,6 +54,7 @@ __all__ = [
     "HOST_COMPONENTS",
     "get_component",
     "render_host_entry",
+    "render_shared_project_entry",
     "interaction_protocol",
     "add_locale_marker",
     "strip_locale_marker",

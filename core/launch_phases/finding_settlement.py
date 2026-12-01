@@ -487,8 +487,13 @@ def gate_confirmed_findings(
     runtime: dict, snapshot: FindingsSnapshot | None = None, *,
     snapshot_captured: bool = False,
     allow_incomplete: bool = False,
+    supervisor: Any = None,
 ) -> tuple[int | None, list[str], str]:
-    """外部门禁裁定的计命数：只认 finding_confirmation gate 终态 confirmed。"""
+    """外部门禁裁定的计命数：只认 finding_confirmation gate 终态 confirmed。
+
+    ``supervisor``（可选）：用于把 pending 候选归因到 owner 宿主
+    （DOC-20261130-F1，claims[worker].owner_host_id 推导）。
+    """
     try:
         if snapshot is None and not snapshot_captured:
             snapshot = capture_findings_snapshot(runtime)
@@ -516,23 +521,87 @@ def gate_confirmed_findings(
         findings, resolve_project_root(),
         run_id=runtime.get("run_id") or _baseline_run_id(),
     )
-    
+    # DOC-20261130-K：owner 显式顺延（deferred）的未终态候选不阻塞本轮结算，
+    # 顺延到下一轮继续裁决；顺延失效（超龄/内容变更）的候选恢复阻塞并升级
+    # 提示（防「永久垃圾桶」）。自动裁决之后过滤——被确定性裁定的候选不需要
+    # 顺延豁免，终态也不允许顺延。
+    deferred_entries: list[dict[str, object]] = []
+    if isinstance(findings, list) and findings:
+        try:
+            from core.launch_phases import finding_deferrals as _deferrals
+
+            _registry = _deferrals.load_deferrals(lifecycle_root_for(runtime))
+            if _registry:
+                kept, deferred_entries, escalated = _deferrals.split_deferred(
+                    findings, _registry,
+                )
+                if deferred_entries:
+                    payload["findings"] = kept
+                    findings = kept
+                    print(
+                        "[finding-settlement] ℹ deferred="
+                        f"{len(deferred_entries)}（owner 显式顺延，不计命）: "
+                        + ", ".join(
+                            str(item.get("fingerprint"))[:40]
+                            for item in deferred_entries[:5]
+                        )
+                    )
+                if escalated:
+                    print(
+                        "[finding-settlement] ⚠ deferred 失效（超龄或内容变更），"
+                        "重新计为待裁决: "
+                        + ", ".join(
+                            str(item.get("fingerprint"))[:40]
+                            for item in escalated[:5]
+                        )
+                    )
+        except Exception:
+            deferred_entries = []
+
     report = finding_confirmation.gate(payload)
     if not report.get("ready"):
         pending = report.get("pending", "?")
         # 收集未终态候选的详细信息以供宿主 Agent 智能升阶
-        pending_ids = [
-            str(f.get("id"))
-            # F-RSI-20261112-080：`.get("confirmation", {})` 的默认值只在键
-            # 缺失时生效——键存在但为 null 时拿到 None，直链 .get 即
-            # AttributeError，整个结算门禁以未处理异常形态崩溃（is_confirmed
-            # 走 _confirmation 的 isinstance 防御不崩，两处语义漂移）。
-            # `or {}` 同时覆盖缺失与 null。
-            for f in findings if not finding_confirmation.is_confirmed(f) and (f.get("confirmation") or {}).get("state") != "rejected"
+        pending_findings = [
+            f for f in findings
+            if not finding_confirmation.is_confirmed(f)
+            and (f.get("confirmation") or {}).get("state") != "rejected"
         ]
+        pending_ids = [str(f.get("id")) for f in pending_findings]
+        # DOC-20261130-F1：跨宿主裁决归因——pending 候选的 owner 宿主经
+        # claims[worker_id].owner_host_id 推导（账本已有），否则宿主只知道
+        # 「有待裁决项」而不知道该找谁，跨宿主收口被无 owner 信息阻塞。
+        owner_map: dict[str, str] = {}
+        if supervisor is not None:
+            try:
+                claims = getattr(supervisor.status(), "claims", None) or {}
+                for wid, c in claims.items():
+                    owner = getattr(c, "owner_host_id", None)
+                    if owner:
+                        owner_map[str(wid)] = str(owner)
+            except Exception:
+                owner_map = {}
+        now_ts = time.time()
+        pending_detail: list[str] = []
+        for f in pending_findings:
+            wid = str(f.get("worker_id") or "")
+            owner = owner_map.get(wid, "unknown")
+            unit = str(f.get("unit_id") or (f.get("target_units") or [""])[0] or "")
+            ts = f.get("timestamp") or f.get("created_at") or f.get("observed_at")
+            try:
+                age_h = max(0.0, (now_ts - float(ts)) / 3600.0)
+                age_s = f"{age_h:.1f}h"
+            except (TypeError, ValueError):
+                age_s = "?"
+            pending_detail.append(
+                f"{f.get('id')} (owner={owner}, worker={wid or '?'}, unit={unit}, age={age_s})"
+            )
+        detail_text = "；".join(pending_detail[:8]) if pending_detail else \
+            ", ".join(pending_ids[:5])
         escalation_note = (
-            f"findings 存在 {pending} 个未终态候选（{', '.join(pending_ids[:5])}），计命结算被拒："
-            "请由宿主 Agent 基于 failed_findings 进行定点裁决后重跑 post。"
+            f"findings 存在 {pending} 个未终态候选，计命结算被拒：{detail_text}。"
+            "请由 owner 宿主基于 failed_findings 定点裁决"
+            "（finding_confirmation transition 到 confirmed/rejected）后重跑 post。"
         )
         if not allow_incomplete:
             return None, [], escalation_note
@@ -543,30 +612,23 @@ def gate_confirmed_findings(
         if not finding_confirmation.is_confirmed(finding):
             continue
         conf = finding.get("confirmation")
-        # F1' V4 硬门 grandfather：confirmations 分两代。
-        #   - 新代际（confirmation.adjudicator_build 标记，本 build 的程序级
-        #     裁决产出）：全部 failure 观测必须绑定工件哈希（require_artifacts
-        #     让"未声明"也变成错误），缺/错任一环 → 该条回退 candidate 留存
-        #     （内存降级 + 打印原因），不计命，不是静默丢弃；
-        #   - 存量（无标记，部署前已封存的 confirmed，如 R7 的 4 条）：维持
-        #     "缺省不罚"豁免，不受追溯——只校验"已声明"的哈希是否属实。
-        new_generation = (
-            isinstance(conf, dict) and bool(conf.get("adjudicator_build"))
-        )
-        artifact_errors = _snapshot_observation_artifact_errors(
-            finding, snapshot, require_artifacts=new_generation,
+        # DOC-009 D5：结算快照通道复用唯一权威的工件复核（snapshot 模式不
+        # 重开文件）；confirmed 的 failure 观测与 negative_control 一律要求
+        # 快照条目与匹配哈希，缺绑定/篡改即回退候选。
+        artifact_errors = finding_confirmation.verify_observation_artifacts(
+            finding, snapshot.root, artifact_snapshot=snapshot.artifact_snapshot,
         )
         if artifact_errors:
             finding_id = str(
                 finding.get("id") or finding.get("fingerprint") or "unknown",
             )
-            if new_generation and isinstance(conf, dict):
+            if isinstance(conf, dict):
                 # 回退 candidate 留存：findings.json 已被 sync 封章（V2），
                 # 不能改写文件；这里在结算视图中降级并记录原因，下一轮
                 # 宿主补齐真实工件后可重新走裁决。
                 conf["state"] = "candidate"
                 conf["decision_reason"] = (
-                    "V4 新代际工件硬门：确认回退候选 —— "
+                    "confirmed 工件硬门：确认回退候选 —— "
                     + "；".join(artifact_errors)
                 )
             artifact_rejections.append(
@@ -591,66 +653,8 @@ def gate_confirmed_findings(
     return credited, lines, note
 
 
-def _snapshot_observation_artifact_errors(
-    finding: Mapping[str, Any], snapshot: FindingsSnapshot, *, require_artifacts: bool,
-) -> list[str]:
-    """Check declared confirmation artifact references without reopening files."""
-    confirmation = finding.get("confirmation")
-    if not isinstance(confirmation, Mapping):
-        return ["confirmation 缺失"]
-    observations = confirmation.get("observations")
-    if not isinstance(observations, list):
-        return ["observations 无效"]
-    from core.ledger.finding_io import snapshot_relative_path
-
-    errors: list[str] = []
-    for index, item in enumerate(observations, 1):
-        if not isinstance(item, Mapping):
-            errors.append(f"observation #{index} 无效")
-            continue
-        artifact_path = item.get("artifact_path")
-        artifact_hash = item.get("artifact_sha256")
-        required = require_artifacts and item.get("outcome") == "failure"
-        if not isinstance(artifact_path, str) or not artifact_path.strip():
-            if required:
-                errors.append(f"observation #{index} 新代际 confirmed 缺工件哈希绑定")
-            continue
-        try:
-            normalized = snapshot_relative_path(artifact_path, snapshot.root)
-        except Exception:
-            errors.append(f"observation #{index} artifact_path 无效")
-            continue
-        metadata = snapshot.artifact_snapshot.get(normalized)
-        if not isinstance(metadata, Mapping):
-            errors.append(f"observation #{index} artifact 快照缺失")
-            continue
-        if isinstance(artifact_hash, str) and metadata.get("sha256") == artifact_hash.lower():
-            continue
-        if required or artifact_hash is not None:
-            errors.append(f"observation #{index} artifact hash 不匹配")
-    negative = confirmation.get("negative_control")
-    if isinstance(negative, Mapping) and negative.get("artifact_path") is not None:
-        try:
-            normalized = snapshot_relative_path(negative.get("artifact_path"), snapshot.root)
-        except Exception:
-            errors.append("negative_control artifact_path 无效")
-        else:
-            metadata = snapshot.artifact_snapshot.get(normalized)
-            artifact_hash = negative.get("artifact_sha256")
-            if not isinstance(metadata, Mapping):
-                errors.append("negative_control artifact 快照缺失")
-            elif artifact_hash is not None and (
-                not isinstance(artifact_hash, str)
-                or metadata.get("sha256") != artifact_hash.lower()
-            ):
-                errors.append("negative_control artifact hash 不匹配")
-    return errors
-
-
-
-# F1'：裁决器版本标记来源。core/metadata.txt 的 build_id 随引擎一起部署，
-# 读不到时用 "unknown" 占位——标记的**在场**比取值更重要（V4 grandfather
-# 以在场区分新代际），取值用于取证定位构建。
+# F1'：裁决器版本标记只用于取证定位构建，不参与证据门禁豁免
+# （DOC-009 D5：统一门禁不再区分代际）。
 _ADJUDICATOR_BUILD_CACHE: str | None = None
 # 与 supervisor_models.VALID_EVIDENCE_STATES 对齐的本地副本（避免结算侧
 # 拉起整个 supervisor 模型层）。
@@ -666,7 +670,7 @@ from core.launch_phases.findings_adjudication import (
     artifact_matches,
     build_receipt_backed_confirmation,
     compact_title,
-    has_fully_bound_failure_observations,
+    has_fully_bound_confirmation_artifacts,
     ledger_supervisor_state_paths,
     load_claim_ledger,
     load_evidence_store_records,
@@ -687,7 +691,7 @@ _load_evidence_store_records = load_evidence_store_records
 _artifact_matches = artifact_matches
 _ledger_supervisor_state_paths = ledger_supervisor_state_paths
 _receipt_observation = receipt_observation
-_has_fully_bound_failure_observations = has_fully_bound_failure_observations
+_has_fully_bound_confirmation_artifacts = has_fully_bound_confirmation_artifacts
 _build_receipt_backed_confirmation = build_receipt_backed_confirmation
 _adjudicate_candidate_findings = adjudicate_candidate_findings
 _compact_title = compact_title
@@ -1207,8 +1211,6 @@ def auto_build_findings_json(runtime: dict) -> str | None:
         findings = [] if raw_findings is None else raw_findings
         if not isinstance(findings, list):
             raise FindingsSnapshotError("supervisor_state_invalid")
-        if not findings and supervisor_tokens <= 0:
-            return None
 
         from core.ledger import finding_confirmation as _fc
         try:
@@ -1232,12 +1234,10 @@ def auto_build_findings_json(runtime: dict) -> str | None:
                 except Exception:
                     row.pop("confirmation", None)
             merged.append(row)
-        if not merged and supervisor_tokens <= 0:
-            return None
         if merged:
             # DOC-188: adjudication mutates only this detached working copy.
             _adjudicate_candidate_findings(merged, root, run_id=run_id)
-        confirmed = sum(1 for item in merged if _fc.is_confirmed(item))
+        confirmed = sum(1 for item in merged if _fc.is_confirmed(item, root))
 
         # DOC-196: the authoritative Supervisor lease ledger includes workers
         # that produced no Finding; per-Finding token data remains a fallback.
@@ -1385,6 +1385,7 @@ def auto_settle(
             frozen = None
     credited, lines, note = gate_confirmed_findings(
         active_runtime, snapshot, snapshot_captured=snapshot_captured,
+        supervisor=supervisor,
     )
     if credited is None:
         print(f"[auto-settle] ✗ {note}")

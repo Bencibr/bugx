@@ -40,17 +40,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
-
-try:  # POSIX 进程锁；无 fcntl 的平台安装/回滚降级为无互斥（仅影响并发窗口）
-    import fcntl
-except ImportError:  # pragma: no cover - 平台差异
-    fcntl = None
 
 # QUA-03：文件哈希只保留一份实现（``symbol_index.file_sha256``），公开名保持不变。
 
@@ -91,7 +87,6 @@ HISTORY_LIMIT = _c.HISTORY_LIMIT
 NPM_TIMEOUT_SECONDS = _c.NPM_TIMEOUT_SECONDS
 INSTALL_LOCK_NAME = _c.INSTALL_LOCK_NAME
 INSTALL_LOCK_TIMEOUT_SECONDS = _c.INSTALL_LOCK_TIMEOUT_SECONDS
-INSTALL_LOCK_POLL_INTERVAL = _c.INSTALL_LOCK_POLL_INTERVAL
 ECOSYSTEM_NPM = _c.ECOSYSTEM_NPM
 ECOSYSTEM_PYPI = _c.ECOSYSTEM_PYPI
 ECOSYSTEMS = _c.ECOSYSTEMS
@@ -160,34 +155,24 @@ _rewrite_venv_staging_paths = _env._rewrite_venv_staging_paths
 def _install_lock(runtime_root: Path):
     """install/rollback 的跨进程互斥锁（runtime_root/.install.lock）。
 
-    并发安装会互相踩踏 staging/current/history；flock LOCK_EX|LOCK_NB
-    轮询等待至多 INSTALL_LOCK_TIMEOUT_SECONDS 秒，超时 fail-closed。
+    并发安装会互相踩踏 staging/current/history；一律走 D18 权威
+    :func:`core.secure_atomic.file_lock`，有界等待至多
+    ``INSTALL_LOCK_TIMEOUT_SECONDS`` 秒后 fail-closed。旧实现 ``fcntl is None``
+    时直接 ``yield`` 放行，等于在 Windows 上无互斥地并发安装，属静默降级。
     """
+    from core.secure_atomic import LockUnsupported, file_lock
+
     lock_path = runtime_root / INSTALL_LOCK_NAME
-    if fcntl is None:  # pragma: no cover - 平台差异
-        yield
-        return
-    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-    lock_handle = os.fdopen(descriptor, "a+", encoding="utf-8")
-    deadline = time.monotonic() + INSTALL_LOCK_TIMEOUT_SECONDS
     try:
-        while True:
-            try:
-                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise McpRuntimeError(
-                        f"等待 MCP runtime 安装锁超时"
-                        f"（{INSTALL_LOCK_TIMEOUT_SECONDS:.0f}s）: {lock_path}"
-                    ) from None
-                time.sleep(INSTALL_LOCK_POLL_INTERVAL)
-        try:
+        with file_lock(lock_path, mode="wait", timeout=INSTALL_LOCK_TIMEOUT_SECONDS):
             yield
-        finally:
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-    finally:
-        lock_handle.close()
+    except TimeoutError as exc:
+        raise McpRuntimeError(
+            f"等待 MCP runtime 安装锁超时"
+            f"（{INSTALL_LOCK_TIMEOUT_SECONDS:.0f}s）: {lock_path}"
+        ) from exc
+    except LockUnsupported as exc:
+        raise McpRuntimeError(f"当前平台无法安全串行化 MCP runtime 安装: {exc}") from exc
 
 
 def install_runtime(
@@ -417,6 +402,10 @@ def _install_runtime_locked(
                 "entry": entry_rel,
                 "entry_sha256": sha256_file(entry_abs),
                 "enabled": True,
+                **(
+                    {"args": [str(item) for item in server_meta["args"]]}
+                    if server_meta.get("args") else {}
+                ),
             }
 
         bins_by_package: dict[str, list[str]] = {}
@@ -628,6 +617,63 @@ def _pypi_launch_env(
     }
 
 
+def _reap_orphan_runtime_processes(
+    runtime_root: Path,
+    active_lock_hash: str,
+) -> list[int]:
+    """Terminate orphaned (PPID==1) or stale-lock mcp-runtime payload processes."""
+    if os.environ.get("BUGX_DISABLE_ORPHAN_REAP", "").strip().lower() in {"1", "true", "yes"}:
+        return []
+    if os.name != "posix":
+        return []
+    root_prefix = str(Path(runtime_root).resolve())
+    try:
+        out = subprocess.check_output(
+            ["ps", "-eo", "pid=,ppid=,args="],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+
+    reaped: list[int] = []
+    self_pid = os.getpid()
+    for line in out.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+        except ValueError:
+            continue
+        if pid <= 1 or pid == self_pid:
+            continue
+        cmd = parts[2]
+        if root_prefix not in cmd:
+            continue
+        # Only reap processes spawned from a payload directory inside runtime_root
+        marker = root_prefix.rstrip("/") + "/"
+        idx = cmd.find(marker)
+        if idx < 0:
+            continue
+        rest = cmd[idx + len(marker):]
+        lock_seg = rest.split("/", 1)[0]
+        if not HEX64_RE.match(lock_seg):
+            continue
+        is_orphan = ppid == 1
+        is_stale_orphan = lock_seg != active_lock_hash and is_orphan
+        if not (is_orphan or is_stale_orphan):
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+            reaped.append(pid)
+        except OSError:
+            continue
+    return reaped
+
+
 def start_server(
     runtime_root: Path,
     server: str,
@@ -640,6 +686,12 @@ def start_server(
     if current is None:
         raise McpRuntimeError(
             "离线 MCP runtime 尚未安装或 current 缺失；请运行 bugx mcp-runtime install"
+        )
+    reaped = _reap_orphan_runtime_processes(runtime_root, current)
+    if reaped and not print_command:
+        print(
+            f"[bugx-mcp-runtime] reaped orphan payload pids={reaped}",
+            file=sys.stderr,
         )
     runtime_dir = runtime_root / current
     report = verify_runtime(runtime_dir, expect_hash=current, node_override=node_override)
@@ -656,18 +708,17 @@ def start_server(
         str(server_meta.get("ecosystem", ECOSYSTEM_NPM))
         if isinstance(server_meta, dict) else ECOSYSTEM_NPM
     )
+    extra = server_meta.get("args") or []
+    if extra and not isinstance(extra, list):
+        raise McpRuntimeError(f"server {server} 的 manifest args 必须为数组")
+    extra_args = [str(item) for item in extra]
     if ecosystem == ECOSYSTEM_PYPI:
         # pypi 服务：console script 自带 venv 解释器 shebang，直接 exec；
         # 绝不调用 pip/uv（network_policy 不变量不变）。
-        # 部分包把 MCP 入口做成子命令（如 `semgrep mcp`），args 由 lock 显式声明，
-        # 不在代码里硬编码任何包名。
-        extra = server_meta.get("args") or []
-        if extra and not isinstance(extra, list):
-            raise McpRuntimeError(f"server {server} 的 manifest args 必须为数组")
-        argv = [str(entry_abs), *[str(item) for item in extra]]
+        argv = [str(entry_abs), *extra_args]
     else:
         node_bin = find_node(node_override)
-        argv = [str(node_bin), str(entry_abs)]
+        argv = [str(node_bin), str(entry_abs), *extra_args]
     if print_command:
         print(json.dumps({
             "server": server,

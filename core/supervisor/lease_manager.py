@@ -240,6 +240,61 @@ CLAIM_MODE_EXPLICIT = "explicit"
 CLAIM_MODE_TAKEOVER = "takeover"
 
 
+def _derived_file_keys_for_unit(unit_id: str) -> tuple[str, ...]:
+    from .supervisor_models import unit_source_path
+
+    src = unit_source_path(unit_id) or unit_id
+    return (f"file:{src}",) if src else ()
+
+
+def filter_unconflicted_units(
+    workspace_root: Path | None,
+    units: Sequence[str],
+    *,
+    read_only: bool,
+    state_path: Path | None = None,
+) -> tuple[str, ...]:
+    """Filter out units whose file is currently locked by another active host lease.
+
+    Falls back to the original *units* list if every candidate is locked so callers
+    can still surface ``WAITING_RESOURCE_CONFLICT`` / ``ClaimRejected`` rather
+    than falsely reporting ``READY_TO_CONVERGE``.
+    """
+    unit_list = list(units)
+    if workspace_root is None or not unit_list:
+        return tuple(unit_list)
+    try:
+        from core.supervisor import project_file_leases as _proj_leases
+
+        snapshot = _proj_leases.list_project_file_leases(
+            workspace_root, state_path=state_path, scavenge=True,
+        )
+        leases = snapshot.get("leases") or ()
+    except Exception:
+        return tuple(unit_list)
+    if not leases:
+        return tuple(unit_list)
+
+    blocked_files: set[str] = set()
+    for entry in leases:
+        if not isinstance(entry, Mapping):
+            continue
+        mode = str(entry.get("mode") or "write").strip().lower()
+        if read_only and mode == "read":
+            continue
+        for fk in entry.get("file_keys") or ():
+            if isinstance(fk, str) and fk:
+                blocked_files.add(fk)
+    if not blocked_files:
+        return tuple(unit_list)
+
+    unconflicted = [
+        u for u in unit_list
+        if not (set(_derived_file_keys_for_unit(u)) & blocked_files)
+    ]
+    return tuple(unconflicted) if unconflicted else tuple(unit_list)
+
+
 def claimable_units(
     state: RunState,
     *,
@@ -249,6 +304,8 @@ def claimable_units(
     workspace_root: Path | None = None,
     preferred_domain: str | None = None,
     preferred_module: str | None = None,
+    read_only: bool | None = None,
+    state_path: Path | None = None,
 ) -> tuple[str, ...]:
     """Apply shared unit qualification for automatic, explicit and takeover claims.
 
@@ -272,6 +329,15 @@ def claimable_units(
         ]
         if not candidates:
             return ()
+        eff_read_only = (
+            read_only if read_only is not None
+            else (str(getattr(state, "life_kind", "mine") or "mine").strip().lower() == "mine")
+        )
+        candidates = list(
+            filter_unconflicted_units(
+                workspace_root, candidates, read_only=eff_read_only, state_path=state_path,
+            )
+        )
         try:
             from core.supervisor import task_scheduler
             return tuple(
@@ -369,7 +435,9 @@ def active_claim(
 ) -> WorkerClaim:
     claim = state.claims.get(worker_id)
     if claim is None:
-        raise ClaimRejected(f"worker 未 claim: {worker_id}")
+        raise ClaimRejected(
+            f"worker 未 claim: {worker_id} (run_id={state.run_id}, round_no={state.round_no})"
+        )
     if claim.scheduler_epoch != state.scheduler_epoch:
         # 旧 epoch 的租约一律视为陈旧，拒绝旧 Worker 的心跳/结果覆盖新纪元
         append_event(
@@ -583,6 +651,48 @@ def _reconcile_parallel_after_bulk_release(state: RunState, now: float) -> None:
             "批量回收后并发度量重算失败（回收结果已保留）: round=%s now=%s",
             getattr(state, "round_no", None), now,
         )
+
+
+def release_claim_resources(
+    workspace_root: Path,
+    claims: Sequence[WorkerClaim],
+    *,
+    state_path: Path | None = None,
+    now: float | None = None,
+) -> None:
+    """Best-effort release of project file leases and isolated worktrees for released claims."""
+    targets = [c for c in claims if not c.active]
+    if not targets:
+        return
+    lease_ids = [c.lease_id for c in targets if getattr(c, "lease_id", None)]
+    if lease_ids:
+        try:
+            from core.supervisor import project_file_leases as _proj_leases
+
+            _proj_leases.release_project_file_leases(
+                workspace_root,
+                lease_ids=list(dict.fromkeys(lease_ids)),
+                state_path=state_path,
+                now=now,
+            )
+        except Exception:
+            pass
+    for claim in targets:
+        wt_raw = getattr(claim, "worktree_path", None)
+        if not wt_raw:
+            continue
+        try:
+            from core.supervisor import worktree_manager as _wt_mgr
+
+            _wt_mgr.archive_and_remove_worktree(
+                workspace_root,
+                worktree_path=wt_raw,
+                worktree_branch=getattr(claim, "worktree_branch", None),
+                artifact_root=getattr(claim, "artifact_root", None),
+                delete_branch=True,
+            )
+        except Exception:
+            pass
 
 
 def release_active_claims(

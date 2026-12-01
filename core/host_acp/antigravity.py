@@ -65,7 +65,7 @@ class AntigravityAcpPlugin(AcpPlugin):
         复制出来的，不能沿用真实项目的绝对 ``--root``；而通用探针定义使用完整
         ``bugx`` CLI，在 Windows 冷启动窗口内又可能超时。因此这里由宿主适配器
         重建三条 BugX 条目：解释器直接执行已安装引擎的 ``skills/*_mcp_server.py``。
-        只允许改写探针项目内部的 ``.agents/mcp_config.json``。
+        只允许改写探针项目内部的 ``.agents/plugins/bugx-review/mcp_config.json``。
         """
         project_root = Path(project_root).resolve()
         engine_override = os.environ.get("BUGX_GLOBAL_ENGINE_ROOT", "").strip()
@@ -92,17 +92,20 @@ class AntigravityAcpPlugin(AcpPlugin):
                     "--role", role,
                 ],
             }
-        docs_script = engine_root / "skills" / "bugx_docs_mcp_server.py"
-        if not docs_script.is_file():
-            raise ValueError(f"Antigravity 探活缺少 BugX 文档引擎脚本: {docs_script}")
-        expected["bugx-cloud"] = {
-            "type": "stdio",
-            "command": python,
-            "args": [
-                str(docs_script), "serve", "--root", str(project_root),
-                "--db", str(project_root / ".bugx" / "knowledge" / "docs.sqlite3"),
-            ],
-        }
+        # 只校验调用方真正要求的 MCP：docs 脚本只为 bugx-cloud 服务，
+        # 两路 supervisor 探测从不使用该名字，不能因此把整个探针判 BLOCKED。
+        if "bugx-cloud" in servers:
+            docs_script = engine_root / "skills" / "bugx_docs_mcp_server.py"
+            if not docs_script.is_file():
+                raise ValueError(f"Antigravity 探活缺少 BugX 文档引擎脚本: {docs_script}")
+            expected["bugx-cloud"] = {
+                "type": "stdio",
+                "command": python,
+                "args": [
+                    str(docs_script), "serve", "--root", str(project_root),
+                    "--db", str(project_root / ".bugx" / "knowledge" / "docs.sqlite3"),
+                ],
+            }
         # ``servers`` 是探针的通用输入；名称集合仍由探针控制，具体命令由本适配器
         # 收敛为直通引擎定义，避免隐式接受第三方条目。
         names = [name for name in expected if name in servers]

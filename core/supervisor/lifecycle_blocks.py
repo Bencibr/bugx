@@ -104,6 +104,16 @@ def record_lifecycle_block(
                 operation, gate, safe_reason, finding_key)
             if gate == "owner_cancelled":
                 self._release_owner_cancelled_debris(state, fields)
+                released_ids = fields.get("released_claims")
+                if isinstance(released_ids, list) and released_ids:
+                    from core.supervisor.lease_manager import release_claim_resources
+
+                    release_claim_resources(
+                        self.workspace_root,
+                        [state.claims[wid] for wid in released_ids if wid in state.claims],
+                        state_path=self.state_path,
+                        now=now,
+                    )
             if blocked >= MAX_LIFECYCLE_BLOCKED_PER_GATE:
                 # 累计被抑制总数：50 上限 + 此前 throttled 条数 + 本条
                 fields["throttled_count"] = (

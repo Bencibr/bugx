@@ -9,9 +9,9 @@
 
 * fingerprint 由结构化 ``finding_id`` 优先，其次 ``root_cause``，最后才
   使用文本归一化结果生成；证据、worker 和轮次不会改变发现身份。
-* ledger 文件通过 ``fcntl.flock``（POSIX）或 ``msvcrt.locking``（Windows）
-  跨进程锁保护；锁由操作系统在进程崩溃时自动释放，文件内写入使用同目录
-  临时文件加 ``os.replace``。两种原语都缺失时显式阻断，绝不静默无锁写。
+* ledger 文件通过 ``core.secure_atomic.file_lock`` 跨进程锁保护（POSIX
+  ``flock``，Windows 区域锁）；锁由操作系统在进程崩溃时自动释放，文件内写入使用
+  同目录临时文件加 ``os.replace``。锁原语不可用时显式阻断，绝不静默无锁写。
 * ``expected_version`` 在独占锁内比较，失败时返回 CAS conflict 且不写入。
 * 重复 fingerprint 只追加审计，不增加 ``total_score``；reset 只记录事件，
   不清除全局 discoveries。
@@ -36,15 +36,6 @@ from pathlib import Path
 
 import core.secure_atomic as secure_atomic
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows
-    fcntl = None  # type: ignore[assignment]
-
-try:
-    import msvcrt
-except ImportError:  # pragma: no cover - POSIX
-    msvcrt = None  # type: ignore[assignment]
 from typing import Any, Iterable, Mapping, TypeAlias
 
 SCHEMA_VERSION = 1
@@ -285,69 +276,32 @@ def _ensure_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
-def _lock_handle(handle, *, shared: bool = False) -> None:
-    """取得跨进程锁；无可用锁原语时显式阻断。
-
-    ``shared=True`` 请求共享（读）锁；Windows 的 ``msvcrt`` 没有共享锁概念，
-    退化为排他锁——语义更强，安全方向正确。
-    """
-    if fcntl is not None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-        return
-    if msvcrt is not None:  # pragma: no cover - Windows
-        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        return
-    raise RuntimeError(
-        "账本锁在当前平台不可用（fcntl 与 msvcrt 均缺失），拒绝并发不安全写"
-    )
-
-
-def _unlock_handle(handle) -> None:
-    if fcntl is not None:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        return
-    if msvcrt is not None:  # pragma: no cover - Windows
-        try:
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
-
-
 @contextmanager
-def _ledger_lock(path: Path):
-    """Acquire both an in-process lock and an OS advisory lock.
+def _ledger_lock(path: Path, *, shared: bool = False):
+    """Acquire both an in-process lock and the authoritative OS advisory lock (D18).
 
-    LOG-05：``fcntl`` 只存在于 POSIX。本模块历史上无条件 ``import fcntl``，
-    Windows 上 ``from . import life_ledger`` 直接 ``ImportError``，调用方（``verify_life``
-    / ``knowledge_auto`` / ``ledger.cli``）只能降级为「部分可用」。现在与
-    ``bugx_paths._project_lock`` 对齐：POSIX 用 ``flock``、Windows 用
-    ``msvcrt.locking``；两者都缺失时显式阻断，绝不静默退化为无锁写。
-
-    锁文件另加 ``O_NOFOLLOW`` 与符号链接预检：符号链接会把 ``flock`` 落到链接
-    指向的任意文件上，互斥直接失效（DOC-031 锁统一）。
+    等待上限取权威默认 ``DEFAULT_LOCK_TIMEOUT_SECONDS``（30s）：迁移前 POSIX
+    ``flock`` 无限阻塞，卡死的持锁进程会把结算线程永久拖住。
     """
     if path.is_symlink():
         raise ValueError(f"账本不能是符号链接: {path}")
     _ensure_dir(path.parent)
     lock_path = path.with_name(f".{path.name}.lock")
+    timeout = secure_atomic.DEFAULT_LOCK_TIMEOUT_SECONDS
     local_lock = _lock_for(lock_path)
+    # file_lock 每次新开 fd 且无重入计数，同进程两 fd 的 flock 互斥 → RLock 必须保留
     with local_lock:
-        if lock_path.is_symlink():
-            raise ValueError(f"拒绝使用符号链接锁文件: {lock_path}")
         try:
-            descriptor = os.open(
-                str(lock_path),
-                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-        except OSError as exc:
-            raise ValueError(f"无法安全打开账本锁: {lock_path}") from exc
-        with os.fdopen(descriptor, "a+", encoding="utf-8") as handle:
-            _lock_handle(handle)
-            try:
+            with secure_atomic.file_lock(
+                lock_path, shared=shared, mode="wait", timeout=timeout,
+            ):
                 yield
-            finally:
-                _unlock_handle(handle)
+        except secure_atomic.AtomicWriteError as exc:
+            # LockUnsupported 与 reject_symlink_components 的 AtomicWriteError 都必须
+            # 收敛为站点原有对外类型，不能让权威锁的异常穿透账本调用方
+            raise RuntimeError(str(exc)) from exc
+        except TimeoutError as exc:
+            raise RuntimeError(f"账本锁等待超过 {timeout:.0f}s: {lock_path}") from exc
 
 
 def _timestamp(value: str | _datetime.datetime | None) -> str:
@@ -436,25 +390,8 @@ class FindingLedger:
     def read(self) -> dict[str, Any]:
         """Read a detached snapshot under a shared OS lock."""
         _ensure_dir(self.path.parent)
-        lock_path = self.path.with_name(f".{self.path.name}.lock")
-        local_lock = _lock_for(lock_path)
-        with local_lock:
-            if lock_path.is_symlink():
-                raise ValueError(f"拒绝使用符号链接锁文件: {lock_path}")
-            try:
-                descriptor = os.open(
-                    str(lock_path),
-                    os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                    0o600,
-                )
-            except OSError as exc:
-                raise ValueError(f"无法安全打开账本锁: {lock_path}") from exc
-            with os.fdopen(descriptor, "a+", encoding="utf-8") as handle:
-                _lock_handle(handle, shared=True)
-                try:
-                    return copy.deepcopy(_load_unlocked(self.path))
-                finally:
-                    _unlock_handle(handle)
+        with _ledger_lock(self.path, shared=True):
+            return copy.deepcopy(_load_unlocked(self.path))
 
     def settle(
         self,

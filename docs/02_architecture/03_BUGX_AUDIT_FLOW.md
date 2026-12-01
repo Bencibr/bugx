@@ -1,8 +1,8 @@
 # BugX 审计流程
 
-> **版本**: 0.1.6 | **更新日期**: 2026-11-26 | **定位**: Diátaxis - Explanation (核心生命周期与状态机时序)
+> **版本**: 0.1.8 | **更新日期**: 2026-12-01 | **定位**: Diátaxis - Explanation (核心生命周期与状态机时序)
 > 本文是 BugX 全生命周期审计时序、状态流转与门禁判定依据。面向人类工程师与系统架构师。
-> **当前基线**：0.1.6 / Build 1　|　**更新日期**: 2026-11-26　|　**读者**：使用 BugX 的项目维护者
+> **当前基线**：0.1.8 / Build 1　|　**更新日期**: 2026-11-28　|　**读者**：使用 BugX 的项目维护者
 
 本文按首次接入、启动预飞、审查执行和结果处理，说明一轮 BugX 审计如何走完。安装细节见 [01_USER_GUIDE.md](../../docs/01_guides/01_USER_GUIDE.md)，系统分层见 [01_ARCHITECTURE.md](01_ARCHITECTURE.md)，宿主命令契约见 [01_AI_REFERENCE.md](../../docs/03_ai/01_AI_REFERENCE.md)。
 
@@ -316,7 +316,7 @@ sequenceDiagram
     participant Disk as 物理存储层 (.bugx/state/)
 
     Core->>Store: 提交状态变更 (新 revision = R_new)
-    Store->>Lock: 1. 获取跨进程排他锁 (fcntl.flock)
+    Store->>Lock: 1. 获取跨进程排他锁 (secure_atomic.file_lock / flock)
     Store->>Disk: 2. 原子写入备份快照 (supervisor.json.bak, R_new)
     Store->>Disk: 3. 原子写入主状态文件 (supervisor.json, R_new)
     Store->>Disk: 4. 原子写入提交界标 (supervisor.json.revision, R_new)
@@ -390,6 +390,43 @@ sequenceDiagram
 ```
 
 Qoder 的项目配置诊断按 `.qoder/settings.json` → `.mcp.json` 合并，后者覆盖同名条目。Windows 以可直接启动的 Python `.exe` 运行 stdio，不经 shell 展开。真实会话中的连接器加载及工具调用需要独立证据。
+
+### MCP proof 与 Host 通道新鲜度判定
+
+MCP 配置写入、进程存在和 schema 输出都不是当前会话可用证据。观测器读取项目 state 下的
+全部旧版与 schema-2 proof，按 Host/Worker 角色分别选择最新有效 `ACTIVE`；`RETIRING`
+只在没有 `ACTIVE` 时作为 loaded-only 兜底，`CLOSED` 不参与就绪。新鲜度按角色区分：
+host 心跳每 5 秒重写 proof，活动时间超过 60 秒即判失效；worker 没有周期心跳，只由进程存活
+与 `process_start_token` 一致性判定。Host 通道冲突快照是历史独占会话时代的遗留物，当前实现
+不再写入，只保留只读自愈：快照必须同时通过 TTL/时间可解析性校验，且已知 `holder_pid` 时携带
+与当前观测一致的 `holder_process_start_token`，否则就地清除；PID 未知的快照在 TTL 内原样保留，
+不推断持有者存活与否。
+
+```mermaid
+sequenceDiagram
+    participant G as 启动门禁 / Doctor / Worker status
+    participant R as mcp_session_proof 统一读取器
+    participant P as schema-1 + schema-2 proofs
+    participant C as host-channel-unavailable.json
+
+    G->>R: 枚举当前 state 的全部 proof
+    R->>P: 按 mtime 降序校验 root/instance/schema，拒绝畸形数值与嵌套
+    P-->>R: 有效记录（无固定数量上限）
+    R-->>G: 每角色最新 ACTIVE；host 受 60s 新鲜度约束，RETIRING 仅 loaded-only 兜底
+    G->>C: 读取历史冲突快照并校验 TTL/holder_pid/holder_process_start_token
+    alt 过期、不可解析、畸形或身份不符
+        C-->>G: 清除快照，available=null，stale=true
+    else 身份一致的新鲜冲突
+        C-->>G: available=false，保留阻断
+    else PID 未知且在 TTL 内
+        C-->>G: available=false，不推断持有者状态
+    end
+```
+
+schema-2 活动时间使用 `written_at`，schema-1 使用 `updated_at`。失效冲突的自愈只清理运行时
+快照，不发送信号、不删除 proof，也不把 `controller.lock` 的零字节墓碑当作活锁；
+`--takeover` 与独占主控租约实现已随多宿主改造删除，Host 通道一律经 `hosts.json` 并发注册。
+后续真实宿主验收仍必须重新加载当前源码并取得新的双角色工具调用与 checkpoint 证据。
 
 宿主平台兼容性按宿主逐一取证：Kimi Code 1.4.x 使用
 `<KIMI_CODE_HOME>/plugins/managed/bugx` 与 `<KIMI_CODE_HOME>/plugins/installed.json`
@@ -469,7 +506,7 @@ sequenceDiagram
     I->>F: merge FunIDE User/mcp.json servers (Settings → MCP)
     I->>F: set User/settings.json chat.mcp.autostart=newAndOutdated
     I->>Y: signed-in only: merge BugX via /sync/put/agents
-    I->>P: write .github/agents/bugx.agent.md
+    I->>P: write .github/agents/bugx.agent.md (copilot-family shared template, also used by GitHub Copilot)
     I->>P: merge .mcp.json (host/worker/docs)
     F->>P: discover .agent.md and load MCP using workspace cwd
     F-->>I: UI/outer controller handles interaction request
@@ -699,6 +736,8 @@ flowchart LR
 ```
 
 ## 启动预飞（Pre-flight）与双态生命周期
+
+`pre` 先检查当前生命周期的计时状态。已有活动会话时返回退出码 4，携带 Supervisor 快照与当前生命周期轮次。未启动时继续预飞。实际需要用户输入的门禁先写入信箱，再输出 `BUGX_INTERACTION_REQUEST`。宿主按 `request_id` 提交选择，并使用该请求提供的续接参数。调度轮次更新和生命周期报告封存由不同的状态记录，前者不能代替后者。
 
 BugX 彻底废除会话内“五步串行假门禁”（不再在会话中轮流弹出云端同步、审查方式、轮询策略、修复模式、提交策略问卷拦截），确立**双态启动生命周期模型（Dual-State Lifecycle）**与四级层叠配置体系（`CLI 参数` $\succ$ `项目配置 .bugx/config.json` $\succ$ `用户配置 ~/.bugx/config.json` $\succ$ `系统默认基线`）：
 

@@ -5,10 +5,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
-from collections.abc import Iterable
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,109 @@ from core.ledger.receipt_contract import (
     verify_receipt_terminal_contract,
 )
 
+ACCEPTANCE_ARTIFACT_KEYS = (
+    "module-coverage.md",
+    "audit-supervisor.json",
+    "bugx-runtime.json",
+    "bugx-life.json",
+    "report.md",
+    "findings.json",
+)
+_PROJECT_ARTIFACT_ALIASES = {
+    "audit-supervisor.json": "supervisor.json",
+    "bugx-runtime.json": "runtime.json",
+    "bugx-life.json": "life.json",
+}
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+_COMPLETE_OUTCOMES = frozenset({"COMPLETE", "COMPLETE_WITH_FINDINGS"})
+_INCOMPLETE_OUTCOMES = frozenset({"INCOMPLETE", "BLOCKED"})
+
+
+class ReceiptArtifactError(ValueError):
+    """验收工件缺失、越界或不满足规范哈希契约。"""
+
+
+def acceptance_artifact_candidates(key: str, *, project_layout: bool) -> tuple[str, ...]:
+    if key not in ACCEPTANCE_ARTIFACT_KEYS:
+        raise ReceiptArtifactError(f"未知验收工件键: {key}")
+    alias = _PROJECT_ARTIFACT_ALIASES.get(key)
+    if alias and project_layout:
+        return (alias, key)
+    return (key,)
+
+
+def validate_acceptance_artifact_hashes(hashes: Any) -> dict[str, str]:
+    if not isinstance(hashes, dict):
+        raise ReceiptArtifactError("artifact_hashes 必须是对象")
+    unknown = sorted(set(hashes) - set(ACCEPTANCE_ARTIFACT_KEYS))
+    missing = [key for key in ACCEPTANCE_ARTIFACT_KEYS if key not in hashes]
+    if unknown or missing:
+        raise ReceiptArtifactError(
+            f"验收收据必须且只能绑定六个规范工件；未知={unknown} 缺失={missing}"
+        )
+    normalized: dict[str, str] = {}
+    for key in ACCEPTANCE_ARTIFACT_KEYS:
+        digest = hashes[key]
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest):
+            raise ReceiptArtifactError(f"工件 {key} 必须声明 64 位小写 SHA-256")
+        normalized[key] = digest
+    return normalized
+
+
+def _read_regular_file(path: Path, *, limit: int = _MAX_ARTIFACT_BYTES) -> bytes:
+    from core import secure_atomic
+
+    return secure_atomic.read_regular_file(path, limit=limit)
+
+
+def read_acceptance_artifact(path: Path) -> bytes:
+    """Read one artifact without following final or parent symlinks."""
+    return _read_regular_file(path)
+
+
+def hash_acceptance_artifact(path: Path) -> str:
+    return hashlib.sha256(read_acceptance_artifact(path)).hexdigest()
+
+
+def resolve_acceptance_artifact(
+    receipt_path: Path,
+    data: Mapping[str, Any],
+    key: str,
+) -> Path:
+    """Resolve exactly one canonical artifact and reject alias conflicts."""
+    project_layout = data.get("artifact_layout") == "project"
+    if data.get("artifact_layout") not in (None, "project", "canonical"):
+        raise ReceiptArtifactError("artifact_layout 必须是 project 或 canonical")
+    located: list[Path] = []
+    seen: set[Path] = set()
+    for directory in resolve_receipt_artifact_dirs(receipt_path, dict(data)):
+        for candidate in acceptance_artifact_candidates(key, project_layout=project_layout):
+            path = directory / candidate
+            if path in seen:
+                continue
+            seen.add(path)
+            if path.is_symlink():
+                raise ReceiptArtifactError(f"验收工件不得为符号链接: {path}")
+            if path.is_file():
+                located.append(path)
+    if not located:
+        raise ReceiptArtifactError(f"验收工件缺失: {key}")
+    if len(located) > 1:
+        raise ReceiptArtifactError(f"验收工件别名冲突: {key} -> {located}")
+    return located[0]
+
+
+def validate_receipt_outcome(data: Mapping[str, Any]) -> None:
+    outcome = str(data.get("outcome") or "").strip().upper()
+    if outcome not in _COMPLETE_OUTCOMES | _INCOMPLETE_OUTCOMES:
+        raise ReceiptArtifactError(f"不支持的验收终态: {outcome!r}")
+    expected = outcome in _INCOMPLETE_OUTCOMES
+    if data.get("allow_incomplete") is not expected:
+        raise ReceiptArtifactError(
+            f"终态 {outcome} 的 allow_incomplete 必须显式为 {str(expected).lower()}"
+        )
+
 
 def _pp():
     return sys.modules.get("core.launch_phases.post_phase") or sys.modules.get("launch_phases.post_phase")
@@ -40,24 +144,10 @@ def _get_pp_attr(name: str, fallback=None):
     return fallback
 
 
-def refresh_receipt_supervisor_hash(
-    supervisor_path: Path, receipt_paths: Iterable[Path],
-) -> None:
-    """Bind already-written receipts to the current supervisor state hash."""
-    if not supervisor_path.is_file():
-        return
-    import core.secure_atomic as secure_atomic
-
-    digest = hashlib.sha256(supervisor_path.read_bytes()).hexdigest()
-    for receipt_path in receipt_paths:
-        if not receipt_path.is_file():
-            continue
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        hashes = receipt.get("artifact_hashes")
-        if not isinstance(hashes, dict):
-            raise ValueError("acceptance receipt 缺少 artifact_hashes")
-        hashes["audit-supervisor.json"] = digest
-        secure_atomic.atomic_write_json(receipt_path, receipt)
+def _verify_receipt_before_publish(staged_path: Path) -> None:
+    verification = verify_acceptance_receipt(staged_path)
+    if not verification.get("verified"):
+        raise ValueError(f"验收收据暂存自检失败: {verification.get('reason')}")
 
 
 def write_acceptance_receipt(runtime: dict, outcome: str) -> Path | None:
@@ -123,54 +213,59 @@ def write_acceptance_receipt(runtime: dict, outcome: str) -> Path | None:
         except Exception:
             pass
 
-        # Calculate artifact hashes
-        artifact_hashes: dict[str, str | None] = {}
+        outcome = str(outcome or "").strip().upper()
+        if outcome not in _COMPLETE_OUTCOMES | _INCOMPLETE_OUTCOMES:
+            raise ValueError(f"不支持的验收终态: {outcome!r}")
+        allow_incomplete = outcome in _INCOMPLETE_OUTCOMES
+        artifact_layout = "project" if uses_layout_fn() else "canonical"
+
+        if not any((directory / "findings.json").is_file() for directory in (state_dir, state_dir.parent)):
+            from core.launch_phases.finding_settlement import auto_build_findings_json
+
+            auto_build_findings_json(runtime)
+
+        artifact_hashes: dict[str, str] = {}
         supervisor_payload: dict[str, Any] | None = None
-        target_candidates: dict[str, list[str]] = {
-            "module-coverage.md": ["module-coverage.md"],
-            "audit-supervisor.json": ["supervisor.json", "audit-supervisor.json"],
-            "bugx-runtime.json": ["runtime.json", "bugx-runtime.json"],
-            "bugx-life.json": ["life.json", "bugx-life.json"],
-            "report.md": ["report.md"],
-            "findings.json": ["findings.json", "findings-snapshot.json"],
-        }
         search_dirs = [state_dir, state_dir.parent]
-        # 约定状态目录兜底：布局不可解析（回退项目根）时，supervisor/runtime
-        # 等工件按惯例仍落在 <root>/.bugx/state——搜索链缺它会漏掉密封件
-        # （audit-supervisor.json），验收核验随即以「找不到密封件」误杀。
         conventional_state = root / ".bugx" / "state"
         if conventional_state.is_dir() and all(
             Path(x) != conventional_state for x in search_dirs
         ):
             search_dirs.append(conventional_state)
-        for fname, candidates in target_candidates.items():
+        for key in ACCEPTANCE_ARTIFACT_KEYS:
+            candidates = acceptance_artifact_candidates(key, project_layout=uses_layout_fn())
             found_file: Path | None = None
             for search_dir in search_dirs:
-                for cand in candidates:
-                    candidate_path = search_dir / cand
+                for candidate in candidates:
+                    candidate_path = search_dir / candidate
+                    if candidate_path.is_symlink():
+                        raise ValueError(f"验收工件不得为符号链接: {candidate_path}")
                     if candidate_path.is_file():
+                        if found_file is not None:
+                            raise ValueError(f"验收工件别名冲突: {key}")
                         found_file = candidate_path
-                        break
-                if found_file is not None:
-                    break
-            if found_file is not None:
+            if found_file is None:
+                raise ValueError(f"验收工件缺失: {key}")
+            artifact_hashes[key] = hash_acceptance_artifact(found_file)
+            if key == "audit-supervisor.json":
                 try:
-                    artifact_hashes[fname] = hashlib.sha256(found_file.read_bytes()).hexdigest()
-                except Exception:
-                    pass
-                if fname == "audit-supervisor.json":
-                    try:
-                        loaded = json.loads(found_file.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict):
-                            supervisor_payload = loaded
-                    except Exception:
-                        supervisor_payload = None
+                    loaded = json.loads(read_acceptance_artifact(found_file).decode("utf-8"))
+                    if isinstance(loaded, dict):
+                        if loaded.get("coverage_sha256") and not loaded.get("coverage"):
+                            from core.supervisor.state_store import read_coverage_for
+                            sidecar = read_coverage_for(
+                                found_file, int(loaded.get("revision") or 0),
+                            )
+                            if sidecar is not None:
+                                loaded["coverage"] = sidecar
+                        supervisor_payload = loaded
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    supervisor_payload = None
 
         debt_units = coverage_debt_units(supervisor_payload)
         coverage_complete: bool | None = None
         if debt_units is not None:
             coverage_complete = debt_units == 0
-        allow_incomplete = str(outcome or "").strip().upper() == "INCOMPLETE"
         stop_reason = runtime.get("lifecycle_stop_reason") or (
             "coverage_incomplete" if allow_incomplete else None
         )
@@ -181,6 +276,7 @@ def write_acceptance_receipt(runtime: dict, outcome: str) -> Path | None:
             "timestamp": time.time(),
             "git_commit": commit_hash,
             "engine_version": engine_version,
+            "artifact_layout": artifact_layout,
             "host": runtime.get("host") or "unknown",
             "session_id": runtime.get("session_id"),
             "lifecycle_id": runtime.get("lifecycle_id"),
@@ -200,14 +296,15 @@ def write_acceptance_receipt(runtime: dict, outcome: str) -> Path | None:
                 "effective_total_seconds": runtime.get("effective_total_seconds", 0),
             },
         }
-        secure_atomic.atomic_write_json(receipt_path, receipt_data)
+        secure_atomic.atomic_write_json(
+            receipt_path, receipt_data, verifier=_verify_receipt_before_publish,
+        )
         # 仅在真实生命周期布局下镜像到上一级；项目根没有可镜像的父级。
         if uses_layout_fn() and state_dir.parent != state_dir and state_dir.parent.is_dir():
             mirror_receipt = state_dir.parent / "acceptance-evidence-receipt.json"
-            try:
-                secure_atomic.atomic_write_json(mirror_receipt, receipt_data)
-            except Exception:
-                pass
+            secure_atomic.atomic_write_json(
+                mirror_receipt, receipt_data, verifier=_verify_receipt_before_publish,
+            )
         return receipt_path
     except Exception as exc:
         append_runtime_event(runtime, "warning", time.time(), f"acceptance_receipt_failed: {exc}")
@@ -288,10 +385,12 @@ class ReceiptVerificationResult(tuple):
 
 def verify_acceptance_receipt(receipt_path: Path) -> ReceiptVerificationResult:
     """校验标准化验收凭证收据完整性与 SHA-256 哈希 (DOC-154)。"""
-    if not receipt_path.is_file():
-        return ReceiptVerificationResult(False, f"收据文件不存在: {receipt_path}")
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        return ReceiptVerificationResult(False, f"收据文件不存在或不是普通文件: {receipt_path}")
     try:
-        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        data = json.loads(read_acceptance_artifact(receipt_path).decode("utf-8"))
+        if not isinstance(data, dict):
+            return ReceiptVerificationResult(False, "收据必须是 JSON 对象")
         if not data.get("git_commit") or data.get("git_commit") == "unknown":
             return ReceiptVerificationResult(False, "缺少有效的 Git Commit 证据")
         engine_version = str(data.get("engine_version") or "")
@@ -303,60 +402,25 @@ def verify_acceptance_receipt(receipt_path: Path) -> ReceiptVerificationResult:
                 f"Engine Version 声明必须带 build id（形如 0.1.0+build.N）："
                 f"当前为 {engine_version!r}——收据无法自证是哪个引擎版本产出的",
             )
-        outcome_text = str(data.get("outcome") or "").strip()
-        if not outcome_text:
-            # F-RSI-20261115-125：outcome 是收据 schema 必写字段（写侧恒写），
-            # 删除该字段即可让 terminal 契约对两字段都查不到 INCOMPLETE 而
-            # 整段静默——「静默 INCOMPLETE 禁令」（CORE-306 §9）可被删字段
-            # 绕过。与 git_commit/engine_version 同型必填校验。
-            return ReceiptVerificationResult(
-                False,
-                "缺少 outcome 终态声明：收据必须显式声明终局结果"
-                "（删除 outcome 即可绕过「静默 INCOMPLETE」禁令）",
-            )
-        hashes = data.get("artifact_hashes") or {}
-        target_candidates: dict[str, list[str]] = {
-            "module-coverage.md": ["module-coverage.md"],
-            "audit-supervisor.json": ["audit-supervisor.json", "supervisor.json"],
-            "bugx-runtime.json": ["bugx-runtime.json", "runtime.json"],
-            "bugx-life.json": ["bugx-life.json", "life.json"],
-            "report.md": ["report.md"],
-            "findings.json": ["findings.json", "findings-snapshot.json"],
-        }
-        candidate_dirs = resolve_receipt_artifact_dirs(receipt_path, data)
+        validate_receipt_outcome(data)
+        hashes = validate_acceptance_artifact_hashes(data.get("artifact_hashes"))
 
         located: dict[str, Path] = {}
         for fname, expected_hash in hashes.items():
-            if expected_hash is None:
-                continue
-            candidates = target_candidates.get(fname, [fname])
-            found_file: Path | None = None
-            for cdir in candidate_dirs:
-                for cand in candidates:
-                    p = cdir / cand
-                    if p.is_file():
-                        found_file = p
-                        break
-                if found_file is not None:
-                    break
-            if found_file is None:
-                return ReceiptVerificationResult(False, f"工件缺失: {fname}（收据声明封存了该工件，但磁盘上找不到）")
+            try:
+                found_file = resolve_acceptance_artifact(receipt_path, data, fname)
+            except ReceiptArtifactError as exc:
+                return ReceiptVerificationResult(False, str(exc))
+            actual = hash_acceptance_artifact(found_file)
+            if actual != expected_hash:
+                return ReceiptVerificationResult(
+                    False, f"工件哈希漂移: {fname} 预期 {expected_hash}，实际 {actual}"
+                )
             located[fname] = found_file
 
-        for fname, expected_hash in hashes.items():
-            if expected_hash is None or fname not in located:
-                continue
-            actual = hashlib.sha256(located[fname].read_bytes()).hexdigest()
-            if actual != expected_hash:
-                return ReceiptVerificationResult(False, f"工件哈希漂移: {fname} 预期 {expected_hash}，实际 {actual}")
-
         artifact_files = {
-            "audit-supervisor.json": located["audit-supervisor.json"]
-            if "audit-supervisor.json" in located
-            else Path("/nonexistent"),
-            "bugx-life.json": located["bugx-life.json"]
-            if "bugx-life.json" in located
-            else Path("/nonexistent"),
+            "audit-supervisor.json": located["audit-supervisor.json"],
+            "bugx-life.json": located["bugx-life.json"],
         }
         contract_errors, _contract_warnings = verify_receipt_coverage_contract(
             data,

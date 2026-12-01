@@ -22,13 +22,10 @@ from typing import Callable, Mapping
 
 import core.secure_atomic as secure_atomic
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None
-
 
 MAX_PARTICIPANTS = 4
+#: 提交锁有界等待；超时即拒写，不留半提交、也不把 Supervisor 挂死。
+LOCK_WAIT_SECONDS = 120.0
 MAX_PAYLOAD_BYTES = 16 * 1024 * 1024
 MAX_MANIFEST_BYTES = 64 * 1024
 COMMIT_SCHEMA_VERSION = 1
@@ -168,19 +165,25 @@ class FindingCommitLog:
 
     @contextmanager
     def _lock(self):
+        """Finding 裁决提交锁：一律走 D18 权威 :func:`file_lock`。
+
+        旧实现用 ``if fcntl is not None`` 包住 flock，平台缺锁原语时整段提交
+        全程零互斥并发写 pending/manifest——这里是多 Worker 裁决的咽喉点，静默
+        放行比失败更危险。同时把「无限阻塞」改为有界等待，避免任一 Worker 持锁
+        卡死把 Supervisor 永久挂起。
+        """
         self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        handle = os.fdopen(descriptor, "a+b")
         try:
-            if fcntl is not None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            yield
-        finally:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            finally:
-                handle.close()
+            with secure_atomic.file_lock(
+                self.lock_path, mode="wait", timeout=LOCK_WAIT_SECONDS,
+            ):
+                yield
+        except TimeoutError as exc:
+            raise FindingCommitError(
+                f"等待 Finding 提交锁超时（{LOCK_WAIT_SECONDS:.0f}s）: {self.lock_path}"
+            ) from exc
+        except secure_atomic.LockUnsupported as exc:
+            raise FindingCommitError(f"当前平台无法安全串行化 Finding 提交: {exc}") from exc
 
     def _transaction_dir(self, txid: str) -> Path:
         if not isinstance(txid, str) or not txid or "/" in txid or "\\" in txid or len(txid) > 96:

@@ -17,21 +17,19 @@ from dataclasses import dataclass, field
 from typing import Any, Mapping
 
 import core.secure_atomic as secure_atomic
+from core.runtime.startup_policies import POLICY_FIELDS, normalize_policy
 
 from core.launch_phases.common import (
     pollings_root,
     AGENT_DIR,
-    COMMIT_POLICIES,
     COVERAGE_EVIDENCE,
     MODULE_COVERAGE,
     POLLING_DECISION_REQUIRED,
     RESTART_REQUIRED,
     set_last_child_failure,
-    POLLING_POLICIES,
     REPORT_POLICY_CHOICES,
     REPORT_POLICY_DEFAULT,
     REVIEW_DECISION_LATER,
-    REVIEW_MODES,
     STARTUP_INTERACTION_CHOICES,
     STARTUP_INTERACTION_MODES,
     STRATEGY_PLAN_ACTIONS,
@@ -217,10 +215,11 @@ def startup_policy_config(
     for key, value in (cli_overrides or {}).items():
         if key in values and isinstance(value, str) and value.strip():
             values[key] = value.strip()
-    if values["review_mode"] == "auto":
-        values["review_mode"] = "mcp-auto"
-    if values["commit_policy"] == "none":
-        values["commit_policy"] = "manual"
+    # 四个启动策略在此统一归一为规范值（config 与 CLI 旗标同一条路）；归一不了的
+    # 值原样保留，交给 normalize_pre_options 明确拒绝并给出重置命令。
+    for key in POLICY_FIELDS:
+        if key in values:
+            values[key] = normalize_policy(key, values[key]) or values[key]
     return values
 
 

@@ -49,6 +49,9 @@ flowchart TD
 | `SPEC.md` | 自动化 CVE 挖掘与验证的技术规格书 | 攻防模型与规范说明 |
 | `synthesizer.py` | PoC 可执行测试用例合成器，将抽象漏洞描述转化为自动化验证脚本 | `PoCSynthesizer` |
 | `verifier.py` | 物理级反事实验证器，在隔离沙箱中执行 PoC 并断言漏洞复现与修复消解 | `PoCVerifier` |
+| `run_fault_matrix.py` | 自主 CVE 审计故障注入矩阵验证脚本 | `main` |
+| `run_oss_cve_exploit_verify.py` | 开源项目 CVE PoC 复现与修复验证执行器 | `main` |
+| `run_six_worker_penetration.py` | 六 Worker 并发渗透演练驱动脚本 | `main` |
 
 ---
 

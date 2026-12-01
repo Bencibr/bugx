@@ -9,8 +9,8 @@
 ```mermaid
 flowchart TD
     subgraph ReproductionAndStrategy["1. 缺陷复现与策略调度"]
-        TG["test_generator.py<br/>全息测试生成与脚手架合成"]
-        TS["test_strategy.py<br/>风险优先测试规划与单元难度评估"]
+        TG["suite_generator.py<br/>全息测试生成与脚手架合成"]
+        TS["audit_test_strategy.py<br/>风险优先测试规划与单元难度评估"]
         MR["minimize_repro.py<br/>ddmin 最小化 PoC 精简器"]
     end
 
@@ -30,7 +30,7 @@ flowchart TD
         SH["self_heal.py<br/>运行时环境异常就地自愈与预算阶梯"]
         FW["fix_watchlist.py<br/>易碎文件看护与防重引入清单"]
         RP["regression_pack.py<br/>验证通过用例固化与回归打包"]
-        QA["test_quality_auditor.py<br/>测试用例四维质量审计评估"]
+        QA["suite_quality_auditor.py<br/>测试用例四维质量审计评估"]
     end
 
     TS --> TG
@@ -69,6 +69,6 @@ flowchart TD
 | `rsi_rounds.py` | 轮次编排与快照比对 | 逐级递增自回归轮次编排，记录历史快照与差异轮次收敛 | `diff_rounds` |
 | `rsi_scope.py` | 修复范围守卫 | 严格限制修复改动文件范围，按模式模式 1 / 模式 2 隔离写边界；形状守卫六条（只增不减/单轮 ≤3/配对新增/禁改阈值/禁改基线/**禁纯内容改既有条目**——F-026 补 content_digests 防线到 full 模式） | `ScopeViolation`, `assert_allowed_paths`, `snapshot`, `check_assertion_change` |
 | `self_heal.py` | 就地自愈与阶梯规划 | 运行时遇到非致命环境异常时就地自动纠错与恢复（A1~A9 规划） | `Plan`, `Budget`, `HealReport`, `heal_tool`, `plans_for` |
-| `test_generator.py` | 全息测试生成引擎 | 自动化全息测试用例与脚手架生成，支持 AST 分析与单文件独立验证脚本 | `ContextualTestSynthesizer`, `generate_unittest_suite`, `generate_standalone_poc` |
-| `test_quality_auditor.py` | 测试质量量化审计 | 评估测试用例的断言有效性与语义密度，剔除无断言的假跑测试 | `TestQualityAuditor`, `AuditReport`, `DimensionScore` |
-| `test_strategy.py` | 风险驱动测试策略规划 | 综合代码变更历史、暴露面与行为图，决策最高优先级的测试集与执行难度 | `StrategyError`, `calculate_unit_risk_score`, `build_plan` |
+| `suite_generator.py` | 全息测试生成引擎 | 自动化全息测试用例与脚手架生成，支持 AST 分析与单文件独立验证脚本 | `ContextualTestSynthesizer`, `generate_unittest_suite`, `generate_standalone_poc` |
+| `suite_quality_auditor.py` | 测试质量量化审计 | 评估测试用例的断言有效性与语义密度，剔除无断言的假跑测试 | `TestQualityAuditor`, `AuditReport`, `DimensionScore` |
+| `audit_test_strategy.py` | 风险驱动测试策略规划 | 综合代码变更历史、暴露面与行为图，决策最高优先级的测试集与执行难度 | `StrategyError`, `calculate_unit_risk_score`, `build_plan` |

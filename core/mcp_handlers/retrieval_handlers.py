@@ -21,6 +21,8 @@ except ImportError:
     from core.retrieval.slice_extractor import SliceExtractor, SliceExtractionError
     from core.retrieval.slice_normalizer import SliceNormalizer
 
+from core.governance import untrusted_envelope
+
 from .base import (
     McpProtocolError,
     bool_argument,
@@ -140,13 +142,19 @@ def handle_retrieve_slice(service: Any, arguments: Mapping[str, object]) -> dict
             item["tiered_context"] = SliceNormalizer.assemble_context(spec, imports=imports)
         slices_output.append(item)
 
-    return {
-        "status": "ok",
-        "target": rel_file,
-        "total_extracted": len(specs),
-        "total_matched": len(matched),
-        "slices": slices_output,
-    }
+    return untrusted_envelope.wrap_untrusted(
+        {
+            "status": "ok",
+            "target": rel_file,
+            "total_extracted": len(specs),
+            "total_matched": len(matched),
+            "slices": slices_output,
+        },
+        channel="bugx_retrieve_slice",
+        source_path=rel_file,
+        source_sha256=file_digest,
+        data_keys=("slices",),
+    )
 
 
 def handle_extract_ego_subgraph(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -226,13 +234,18 @@ def handle_memory_query(service: Any, arguments: Mapping[str, object]) -> dict[s
     except Exception as exc:
         raise McpProtocolError(f"记忆检索失败: {exc}") from exc
 
-    return {
-        "status": "ok",
-        "namespace": namespace,
-        "query": query,
-        "count": len(hits),
-        "results": hits,
-    }
+    return untrusted_envelope.wrap_untrusted(
+        {
+            "status": "ok",
+            "namespace": namespace,
+            "query": query,
+            "count": len(hits),
+            "results": hits,
+        },
+        channel="bugx_memory_query",
+        source_path=db_path,
+        data_keys=("results",),
+    )
 
 
 RETRIEVAL_HANDLERS = {

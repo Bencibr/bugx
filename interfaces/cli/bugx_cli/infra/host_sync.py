@@ -165,7 +165,7 @@ def _plugin_manifest(
     if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{1,63}", name):
         raise CliError(_i18n_exc("common.plugin_name_invalid", f"插件名称无效: {path}", path=path))
     version = payload.get("version")
-    if version == "0.1.7":
+    if version == "0.1.8":
         version = os.environ.get("BUGX_VERSION", __version__)
         payload["version"] = version
     if not isinstance(version, str) or not PLUGIN_VERSION_RE.fullmatch(version):
@@ -505,6 +505,12 @@ def _host_bundle_checks(root: Path, target_hosts: set[str] | None = None) -> tup
 
             ok_km, detail_km = _validate_kimi(root)
             checks.append((f"{adapter.label} 完整适配包", ok_km, detail_km))
+            continue
+        elif adapter.name == "catpaw":
+            from ..commands.plugin_catpaw import validate_install as _validate_catpaw
+
+            ok_cp, detail_cp = _validate_catpaw(root)
+            checks.append((f"{adapter.label} 完整适配包", ok_cp, detail_cp))
             continue
         else:
             target_path = root / adapter.install_path

@@ -30,8 +30,10 @@ import uuid
 
 from core.runtime import project_graph
 from core.retrieval import symbol_index
+from core.secure_atomic import AtomicWriteError, file_lock
 
-_CAMPAIGN_LOCK_THREAD = threading.RLock()
+_CAMPAIGN_LOCKS_GUARD = threading.Lock()
+_CAMPAIGN_LOCK_THREADS: dict[str, threading.RLock] = {}
 _CAMPAIGN_LOCK_STATE = threading.local()
 
 SCHEMA_VERSION = 2
@@ -113,20 +115,14 @@ def _finite_epoch(value: object) -> bool:
 def _campaign_lock(path: Path, timeout: float = 10.0):
     """Serialize campaign read-modify-write operations without changing the state path.
 
-    在 ``.audit-campaign.json.lock`` 上使用 ``fcntl.flock``（POSIX）或
-    ``msvcrt.locking``（Windows）实现跨进程互斥；缺一不可时显式阻断而非
-    静默无锁。进程内再用线程锁避免同进程重入竞争。
+    跨进程互斥委派 ``core.secure_atomic.file_lock``（sidecar
+    ``.audit-campaign.json.lock``，排他、有界等待）；缺锁原语或路径不安全时
+    强阻断而非静默无锁。进程内保留 per-key ``RLock`` 与线程本地重入计数，
+    避免同进程嵌套自死锁。
     """
     if not path.parent.is_dir():
         raise CampaignError(f"输出目录不存在: {path.parent}")
     lock_path = path.with_name(f".{path.name}.lock")
-    # 符号链接硬化：拒绝直接劫持的锁文件；父目录本身若为符号链接也视为劫持。
-    # 不逐层检查 /var 等系统级符号链接（/var -> private/var），避免在 macOS
-    # tempfile（/var/folders）下误报；与 bugx_paths 的 resolved-root 策略保持一致。
-    if lock_path.is_symlink():
-        raise CampaignError(f"拒绝使用符号链接锁文件: {lock_path}")
-    if lock_path.parent.is_symlink():
-        raise CampaignError(f"拒绝使用符号链接锁目录: {lock_path.parent}")
     lock_key = str(lock_path.resolve(strict=False))
     held_counts = getattr(_CAMPAIGN_LOCK_STATE, "counts", None)
     if held_counts is None:
@@ -140,67 +136,28 @@ def _campaign_lock(path: Path, timeout: float = 10.0):
         finally:
             held_counts[lock_key] = depth
         return
-    with _CAMPAIGN_LOCK_THREAD:
-        # O_NOFOLLOW closes the check-then-open symlink race on POSIX.  Keep
-        # the explicit checks above for platforms without this flag.
-        open_flags = os.O_RDWR | os.O_CREAT
-        nofollow = getattr(os, "O_NOFOLLOW", 0)
-        try:
-            descriptor = os.open(lock_path, open_flags | nofollow, 0o600)
-        except OSError as exc:
-            raise CampaignError(f"无法安全打开 campaign 锁: {lock_path}") from exc
-        handle = os.fdopen(descriptor, "a+")
-        _fcntl = None
-        _msvcrt = None
-        try:
-            try:
-                import fcntl as _fcntl_mod  # type: ignore[import-not-found]
-                _fcntl = _fcntl_mod
-            except ImportError:  # pragma: no cover - Windows fallback
-                _fcntl = None
-            try:
-                import msvcrt as _msvcrt_mod  # type: ignore[import-not-found]
-                _msvcrt = _msvcrt_mod
-            except ImportError:  # pragma: no cover - POSIX fallback
-                _msvcrt = None
-            if _fcntl is not None:
-                deadline = time.monotonic() + timeout
-                while True:
-                    try:
-                        _fcntl.flock(handle.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
-                        break
-                    except BlockingIOError:
-                        if time.monotonic() >= deadline:
-                            raise CampaignError("campaign 锁等待超时")
-                        time.sleep(0.01)
-            elif _msvcrt is not None:  # pragma: no cover - Windows
-                deadline = time.monotonic() + timeout
-                while True:
-                    try:
-                        _msvcrt.locking(handle.fileno(), _msvcrt.LK_NBLCK, 1)
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise CampaignError("campaign 锁等待超时")
-                        time.sleep(0.01)
-            else:  # pragma: no cover - 无任何可用锁原语
-                raise CampaignError("campaign 锁在当前平台不可用（fcntl 和 msvcrt 均缺失），拒绝并发不安全写")
+    # F-20261129（LOW 0.8）：原实现用单个模块级 RLock 包住整个 yield 体——
+    # (1) timeout 只作用于跨进程 file_lock，进程内第二个线程在无超时 RLock 上
+    # 等满持有者全程（timeout=0.3 实测阻塞 >1.0s）；(2) 该线程锁跨不同
+    # campaign 文件全局串行化。改为 per-key RLock + 有界 acquire：进程内等待
+    # 与跨进程等待同样受 timeout 约束，不同 campaign 路径互不阻塞。
+    with _CAMPAIGN_LOCKS_GUARD:
+        thread_lock = _CAMPAIGN_LOCK_THREADS.setdefault(lock_key, threading.RLock())
+    if not thread_lock.acquire(timeout=timeout):
+        raise CampaignError("campaign 锁等待超时")
+    try:
+        with file_lock(lock_path, shared=False, mode="wait", timeout=timeout):
             held_counts[lock_key] = 1
             try:
                 yield
             finally:
                 held_counts.pop(lock_key, None)
-        finally:
-            try:
-                if _fcntl is not None:
-                    _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
-                elif _msvcrt is not None:
-                    try:
-                        _msvcrt.locking(handle.fileno(), _msvcrt.LK_UNLCK, 1)
-                    except OSError:
-                        pass
-            finally:
-                handle.close()
+    except TimeoutError as exc:
+        raise CampaignError("campaign 锁等待超时") from exc
+    except (AtomicWriteError, OSError) as exc:
+        raise CampaignError(f"无法安全获取 campaign 锁: {lock_path}: {exc}") from exc
+    finally:
+        thread_lock.release()
 
 
 def _repo_relative_path(value: object, field: str, root: Path | None) -> str:
@@ -250,16 +207,31 @@ def _validate_evidence(item: object, field: str, root: Path | None) -> dict:
         if key in allowed and key != "type"
     }
     normalized["kind"] = kind
-    if kind == "source":
-        normalized["path"] = _repo_relative_path(item.get("path"), field, root)
-        line = item.get("line")
-        if not isinstance(line, int) or isinstance(line, bool) or line < 1:
-            raise CampaignError(f"{field}.line 必须是正整数")
+    if kind in {"source", "finding"}:
+        # finding 与 source 一样在 kind_fields 里声明了 path/line/column，
+        # 就必须走同一套校验。此前只有 source 校验，finding 带着绝对路径、
+        # 负行号也能原样进 campaign 状态，形成证据校验旁路。
+        if kind == "source" or "path" in item:
+            normalized["path"] = _repo_relative_path(item.get("path"), field, root)
+        if kind == "source" or "line" in item:
+            line = item.get("line")
+            if not isinstance(line, int) or isinstance(line, bool) or line < 1:
+                raise CampaignError(f"{field}.line 必须是正整数")
         if "column" in item and (
             not isinstance(item["column"], int) or isinstance(item["column"], bool)
             or item["column"] < 1
         ):
             raise CampaignError(f"{field}.column 必须是正整数")
+        if kind == "finding":
+            # F-20261129（I-bee87fae951b）：原实现把 finding-ID 校验放在 else
+            # 分支，但 kind="finding" 恒被上面的 source/finding 分支吞掉，else
+            # 不可达——空 id / 超长 id / 含空格 id 全部放行，finding_id 别名也
+            # 不归一化。将校验折叠回本分支，恢复契约本意（fail-closed）。
+            finding_id = item.get("id", item.get("finding_id"))
+            if not isinstance(finding_id, str) or not EVIDENCE_ID_RE.fullmatch(finding_id):
+                raise CampaignError(f"{field}.id 必须是有效 finding ID")
+            normalized.pop("finding_id", None)
+            normalized["id"] = finding_id
     elif kind in {"test", "command"}:
         command = item.get("command")
         result = item.get("result")
@@ -267,12 +239,6 @@ def _validate_evidence(item: object, field: str, root: Path | None) -> dict:
             raise CampaignError(f"{field}.command 必须是非空字符串")
         if not isinstance(result, str) or result not in EVIDENCE_RESULTS:
             raise CampaignError(f"{field}.result 必须是 {sorted(EVIDENCE_RESULTS)} 之一")
-    else:
-        finding_id = item.get("id", item.get("finding_id"))
-        if not isinstance(finding_id, str) or not EVIDENCE_ID_RE.fullmatch(finding_id):
-            raise CampaignError(f"{field}.id 必须是有效 finding ID")
-        normalized.pop("finding_id", None)
-        normalized["id"] = finding_id
     return normalized
 
 
@@ -413,19 +379,31 @@ def _validate_dependency_graph(units: list[dict]) -> dict[str, list[str]]:
     visiting: set[str] = set()
     visited: set[str] = set()
 
-    def visit(scope: str) -> None:
-        if scope in visiting:
-            raise CampaignError("prerequisites 存在循环依赖")
-        if scope in visited:
-            return
-        visiting.add(scope)
-        for prerequisite in graph[scope]:
-            visit(prerequisite)
-        visiting.remove(scope)
-        visited.add(scope)
+    # F-20261129（LOW）：原 visit 为无界递归 DFS，1200+ 层前置链抛出未类型化
+    # RecursionError 逃逸 except CampaignError（深链实测）。改显式栈迭代，
+    # 环检测点位等价（入栈前查 visiting）。
+    for root_scope in graph:
+        if root_scope in visited or root_scope in visiting:
+            continue
+        visiting.add(root_scope)
+        stack: list[list] = [[root_scope, 0]]
+        while stack:
+            frame = stack[-1]
+            scope, index = frame
+            if index >= len(graph[scope]):
+                stack.pop()
+                visiting.discard(scope)
+                visited.add(scope)
+                continue
+            frame[1] = index + 1
+            prerequisite = graph[scope][index]
+            if prerequisite in visiting:
+                raise CampaignError("prerequisites 存在循环依赖")
+            if prerequisite in visited:
+                continue
+            visiting.add(prerequisite)
+            stack.append([prerequisite, 0])
 
-    for scope in graph:
-        visit(scope)
     return graph
 
 
@@ -489,12 +467,19 @@ def _asset_usable(asset: dict) -> bool:
     )
 
 
-def _unit_blockers(unit: dict, by_scope: dict[str, dict], catalog: dict[str, tuple[str, dict]],
-                   graph: dict[str, list[str]], _seen: set[str] | None = None) -> list[dict[str, str]]:
-    seen = _seen if _seen is not None else set()
+def _unit_blockers_from(unit: dict, by_scope: dict[str, dict],
+                        catalog: dict[str, tuple[str, dict]],
+                        graph: dict[str, list[str]],
+                        prerequisite_complete, producer_complete,
+                       ) -> list[dict[str, str]]:
+    """blockers 计算共享体：prerequisite/producer 完成判定由调用方注入。
+
+    迭代引擎（_unit_effectively_complete）注入 memo 视图；独立入口
+    （_unit_blockers）注入完整迭代评估——消除互递归副本，blockers 语义单源。
+    """
     blockers: list[dict[str, str]] = []
     for prerequisite in graph.get(unit["scope"], []):
-        if not _unit_effectively_complete(by_scope[prerequisite], by_scope, catalog, graph, seen):
+        if not prerequisite_complete(prerequisite):
             blockers.append({"kind": "prerequisite", "scope": prerequisite})
     for asset in unit["resources"]["consumed"]:
         source = asset["source"]
@@ -519,7 +504,7 @@ def _unit_blockers(unit: dict, by_scope: dict[str, dict], catalog: dict[str, tup
                 "kind": "undeclared_asset_dependency", "asset_id": asset["asset_id"],
             })
             continue
-        if not _unit_effectively_complete(by_scope[producer_scope], by_scope, catalog, graph, seen):
+        if not producer_complete(producer_scope):
             blockers.append({
                 "kind": "asset_producer_incomplete", "asset_id": asset["asset_id"],
             })
@@ -538,18 +523,77 @@ def _unit_effectively_complete(unit: dict, by_scope: dict[str, dict],
                                catalog: dict[str, tuple[str, dict]],
                                graph: dict[str, list[str]],
                                seen: set[str] | None = None) -> bool:
-    """Completion also requires all declared prerequisites and assets to be usable."""
+    """Completion also requires all declared prerequisites and assets to be usable.
+
+    F-20261129（深链 RecursionError，MEDIUM 0.85 实证：~450-995 层前置链在
+    campaign_summary/next_units 直接崩溃）：原 _unit_effectively_complete ↔
+    _unit_blockers 互递归每层消耗约 2 个 C 栈帧且无深度上限。改为显式栈 +
+    memo 的迭代 DFS。环成员 incomplete 是固有属性（从任意路径评估一致），
+    memo 化结果与原路径约束语义一致；on-path 成员按原语义记 False 且不入
+    memo（避免路径污染）。
+    """
     if not unit_complete(unit):
         return False
-    active = seen if seen is not None else set()
     scope = unit["scope"]
+    active = seen if seen is not None else set()
     if scope in active:
         return False
-    active.add(scope)
-    try:
-        return not _unit_blockers(unit, by_scope, catalog, graph, active)
-    finally:
-        active.remove(scope)
+
+    memo: dict[str, bool] = {}
+    path_set = set(active)
+    path_set.add(scope)
+    # 栈帧 [scope, deps, index]：index < len(deps) 时逐个压依赖；耗尽后聚合
+    deps_stack: list[list] = [[scope, None, 0]]
+    while deps_stack:
+        frame = deps_stack[-1]
+        cur, deps, index = frame
+        if deps is None:
+            cur_unit = by_scope[cur]
+            if not unit_complete(cur_unit):
+                memo[cur] = False
+                deps_stack.pop()
+                continue
+            deps = list(graph.get(cur, []))
+            for asset in cur_unit["resources"]["consumed"]:
+                source = asset["source"]
+                if asset.get("revoked") or _asset_expired(asset) or source == "external":
+                    continue
+                producer_scope = catalog[asset["asset_id"]][0]
+                if producer_scope in by_scope:
+                    deps.append(producer_scope)
+            frame[1] = deps
+            continue
+        if index < len(deps):
+            frame[2] = index + 1
+            nxt = deps[index]
+            if nxt in memo or nxt in path_set:
+                # 已结算，或 on-path（环）→ 聚合阶段按 False 计，不入 memo
+                continue
+            nxt_unit = by_scope[nxt]
+            if not unit_complete(nxt_unit):
+                memo[nxt] = False
+                continue
+            path_set.add(nxt)
+            deps_stack.append([nxt, None, 0])
+            continue
+        # 依赖耗尽 → 聚合本单元 blockers
+        deps_stack.pop()
+        path_set.discard(cur)
+        cur_unit = by_scope[cur]
+        complete_fn = lambda s, _m=memo: _m.get(s, False)
+        blockers = _unit_blockers_from(
+            cur_unit, by_scope, catalog, graph, complete_fn, complete_fn,
+        )
+        memo[cur] = not blockers
+    return memo[scope]
+
+
+def _unit_blockers(unit: dict, by_scope: dict[str, dict],
+                   catalog: dict[str, tuple[str, dict]],
+                   graph: dict[str, list[str]], _seen: set[str] | None = None) -> list[dict[str, str]]:
+    complete = lambda candidate: _unit_effectively_complete(
+        by_scope[candidate], by_scope, catalog, graph, _seen)
+    return _unit_blockers_from(unit, by_scope, catalog, graph, complete, complete)
 
 
 def _resource_context(unit: dict, catalog: dict[str, tuple[str, dict]]) -> list[dict]:

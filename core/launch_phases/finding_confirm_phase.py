@@ -40,10 +40,20 @@ del _p
 
 import hashlib
 import json
+import os
+import secrets
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Mapping
+
+from core.secure_atomic import (
+    atomic_write_json,
+    atomic_write_text,
+    open_secure_directory,
+    remove_secure_directory,
+)
 
 if __package__:
     from core.launch_phases.common import resolve_project_root, supervisor_state_path
@@ -143,20 +153,59 @@ def build_recipes_from_verdicts(verdicts_path: Path) -> Path:
             oracle_dir.mkdir(parents=True, exist_ok=True)
             slug = hashlib.sha256(fp.encode()).hexdigest()[:12]
             oracle_rel = f".bugx/knowledge/oracles/{slug}.txt"
-            (oracle_dir / f"{slug}.txt").write_text(
+            # 被测仓库是不可信输入：oracle 文件必须原子写且拒绝符号链接目标，
+            # 否则预建的同名链接可把内容注入任意可写路径。
+            atomic_write_text(
+                oracle_dir / f"{slug}.txt",
                 f"fingerprint={fp}\nseverity={finding.get('severity')}\n"
                 f"positive: 漏洞存在时非零退出（judge 裁决附带）\n"
                 f"negative: 安全输入下 0 退出\n",
-                encoding="utf-8",
+                mode=0o600,
             )
             recipes.append({
                 "fingerprint": fp, "oracle_file": oracle_rel,
                 "positive": pos, "negative": neg,
             })
-    out = Path(__import__("tempfile").gettempdir()) / f"recipes-{int(__import__('time').time())}.json"
-    out.write_text(json.dumps(recipes, ensure_ascii=False, indent=1), encoding="utf-8")
+    out = _write_generated_recipes(recipes)
     print(f"[findings-confirm] 自动生成 {len(recipes)} 条 recipe → {out}")
     return out
+
+
+_RECIPES_CONTAINER = "bugx-recipes"
+
+
+def _generated_recipes_dir() -> tuple[Path, Path]:
+    """D13：为一次调用建立私有配方目录，返回 ``(文件路径, 可信根)``。
+
+    旧实现把配方写到 ``<tmp>/recipes-<秒级时间戳>.json``：路径可预测、位于
+    世界可写目录、``write_text`` 跟随符号链接 ⇒ 任何本地用户可预建同名链接
+    把 JSON 注入受害者文件，或抢先占位读走裁决内容。
+    """
+    temp_root = Path(tempfile.gettempdir())
+    run_dir = temp_root / _RECIPES_CONTAINER / f"run-{os.getpid()}-{secrets.token_hex(4)}"
+    dirfd = open_secure_directory(run_dir, root=temp_root, mode=0o700)
+    try:
+        return Path(os.path.abspath(str(run_dir / "recipes.json"))), temp_root
+    finally:
+        os.close(dirfd)
+
+
+def _write_generated_recipes(recipes: list[dict[str, Any]]) -> Path:
+    out, _root = _generated_recipes_dir()
+    atomic_write_json(out, recipes, mode=0o600, parent_mode=0o700)
+    return out
+
+
+def discard_generated_recipes(recipes_path: Path) -> bool:
+    """物理清除本次生成的私有配方目录，并断言链接与目录都不复存在。"""
+    temp_root = Path(tempfile.gettempdir())
+    target = Path(os.path.abspath(str(recipes_path))).parent
+    container = temp_root / _RECIPES_CONTAINER
+    if target.parent != container or not target.name.startswith("run-"):
+        # 用户自带的 --recipe 文件不属于引擎，绝不误删。
+        return False
+    remove_secure_directory(target, root=temp_root)
+    return not target.exists() and not target.is_symlink()
 
 
 def _pending_fingerprints(state: Any) -> list[str]:
@@ -501,6 +550,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="显式驳回某候选（可重复）；<class> ∈ duplicate/rejected 等标准归类",
     )
     parser.add_argument(
+        "--defer", action="append", type=_defer_pair, default=[],
+        metavar="FP:REASON",
+        help="owner 显式顺延未终态候选到下一轮（可重复；不计命、不阻塞本轮结算，"
+             "默认 7 天失效，终态候选拒绝顺延）",
+    )
+    parser.add_argument(
         "--from-verdicts", action="store_true",
         help="输入文件是 judge verdicts（自动生成 recipe）而不是 recipe 本身",
     )
@@ -519,12 +574,85 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _defer_pair(value: str) -> tuple[str, str]:
+    """解析 ``FP:REASON``（两段均非空）。"""
+    fingerprint, sep, reason = str(value).partition(":")
+    if not fingerprint.strip() or not sep or not reason.strip():
+        raise argparse.ArgumentTypeError(
+            "--defer 用法 FP:REASON（指纹与理由都必须非空）"
+        )
+    return fingerprint.strip(), reason.strip()
+
+
+def defer_findings(pairs: list[tuple[str, str]]) -> int:
+    """DOC-20261130-K：登记 owner 顺延（非终态候选 → 下一轮继续裁决）。
+
+    只读 ``findings.json`` 定位候选（不写它：V2 封章绑定内容哈希），顺延
+    记录写入同目录 ``findings-deferrals.json``。终态/未知指纹一律拒绝。
+    """
+    from core.launch_phases import finding_deferrals as deferrals
+    from core.launch_phases.session_runtime import baseline_json
+
+    findings_path = supervisor_state_path().parent.parent / "findings.json"
+    if findings_path.is_symlink() or not findings_path.is_file():
+        print(
+            f"[findings-confirm] ✗ findings.json 不存在: {findings_path}；"
+            "请先完成 findings sync/collect 再登记顺延"
+        )
+        return 2
+    try:
+        payload = json.loads(findings_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        print(f"[findings-confirm] ✗ findings.json 不可读: {exc}")
+        return 2
+    findings = payload.get("findings") if isinstance(payload, dict) else None
+    if not isinstance(findings, list):
+        print("[findings-confirm] ✗ findings.json 缺少 findings 数组")
+        return 2
+    by_key: dict[str, dict[str, Any]] = {}
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        for key in (item.get("fingerprint"), item.get("id")):
+            if isinstance(key, str) and key.strip():
+                by_key.setdefault(key.strip(), item)
+    round_no: int | None = None
+    try:
+        round_no = int((baseline_json() or {}).get("round") or 0) or None
+    except Exception:
+        round_no = None
+    lifecycle_root = findings_path.parent
+    failures = 0
+    for fingerprint, reason in pairs:
+        finding = by_key.get(fingerprint)
+        if finding is None:
+            print(f"[findings-confirm] ✗ 未找到 fingerprint/id: {fingerprint}")
+            failures += 1
+            continue
+        try:
+            deferrals.set_deferral(
+                lifecycle_root, finding, reason=reason, round_no=round_no,
+            )
+        except deferrals.DeferralError as exc:
+            print(f"[findings-confirm] ✗ {fingerprint}: {exc}")
+            failures += 1
+            continue
+        print(
+            f"[findings-confirm] ✓ 已顺延 {fingerprint}"
+            f"（{deferrals.MAX_DEFERRAL_AGE_SECONDS / 86400:.0f} 天失效，"
+            f"本轮不计命）: {reason[:60]}"
+        )
+    return 1 if failures else 0
+
+
 def main(argv: list[str]) -> int:
     parser = build_parser()
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:  # argparse 用 exit(2) 表示用法错误
         return int(exc.code or 2)
+    if getattr(args, "defer", None):
+        return defer_findings(args.defer)
     if args.prepare_verify is not None:
         return prepare_verify_bundles(args.prepare_verify, max_attempts=args.max_attempts)
     if args.verify_attempt:
@@ -541,10 +669,12 @@ def main(argv: list[str]) -> int:
         )
         return 2
     if args.from_verdicts:
-        return confirm(
-            build_recipes_from_verdicts(Path(source)), rejects,
-            all_pending=args.all_pending,
-        )
+        generated = build_recipes_from_verdicts(Path(source))
+        try:
+            return confirm(generated, rejects, all_pending=args.all_pending)
+        finally:
+            # 物理零残留：引擎自建的私有配方目录用完即清（含异常分支）。
+            discard_generated_recipes(generated)
     return confirm(Path(source), rejects, all_pending=args.all_pending)
 
 

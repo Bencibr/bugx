@@ -42,6 +42,17 @@ flowchart TD
 | `sca_scanner.py` | 依赖软件成分分析（SCA）与已知脆弱性依赖检测器 | `SCAScanner` |
 | `SPEC.md` | 探针系统技术设计规范，阐述无侵入性检测与性能损耗边界 | 探针规范标准 |
 | `web_probe.py` | 现代浏览器 Web 探针，通过 Chrome DevTools Protocol 捕获 Console 报错与 Network 异常 | `WebRuntimeProbe` |
+| `sast_fixture_corpus.py` | SAST 探针内置测试夹具语料库 | `SAST_FIXTURE_CORPUS` |
+| `ui_accessibility.py` | Web UI 无障碍（axe-core / ARIA）探针 | `run_ui_accessibility` |
+| `ui_audit.py` | Web UI 综合视觉与结构审计探针 | `run_ui_audit` |
+| `ui_contract.py` | Web UI 契约与布局断言规范 | `UiContract` |
+| `ui_evidence.py` | Web UI 截图与 DOM 证据采集器 | `collect_ui_evidence` |
+| `ui_measurements.py` | Web UI 几何尺寸、遮挡与安全区测量器 | `measure_ui` |
+| `ui_repair.py` | Web UI CSS 修复与文件锁受控写回模块 | `repair_ui` |
+| `ui_review.py` | Web UI 交互与设计评审探针 | `review_ui` |
+| `ui_storybook.py` | Storybook 组件探针与快照采集器 | `probe_storybook` |
+| `ui_tokens.py` | Web UI 设计 Token 一致性校验器 | `audit_ui_tokens` |
+| `ui_visual_diff.py` | Web UI 视觉回归像素对比探针 | `diff_ui_screenshots` |
 
 ---
 

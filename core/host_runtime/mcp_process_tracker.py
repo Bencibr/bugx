@@ -23,7 +23,6 @@ logger = logging.getLogger(__name__)
 BUGX_SUPERVISOR_MCP = "bugx-supervisor"
 MCP_SESSION_PROOF_ENV = "BUGX_MCP_SESSION_PROOF"
 MCP_SESSION_PROOF_MAX_BYTES = 64 * 1024
-MCP_SESSION_PROOF_FILE_PREFIX = "mcp-session-proof-"
 
 def _config_candidates(root: Path, adapter: HostAdapter) -> tuple[Path, ...]:
     return adapter.mcp_config_paths(root)
@@ -105,7 +104,9 @@ def _set_from(value: Iterable[str] | Mapping[str, object] | None, name: str) -> 
 
 def _pid_is_alive(pid: object) -> bool:
     """Return whether a proof-producing MCP process is still alive."""
-    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+    from core.skills import mcp_session_proof
+
+    if not mcp_session_proof.is_valid_pid(pid):
         return False
     if os.name == "nt":
         # ``os.kill(pid, 0)`` is a POSIX probe.  On Windows it raises
@@ -222,64 +223,42 @@ def _file_mcp_session_observations(root: Path) -> dict[str, object]:
     observations: dict[str, dict[str, object]] = {
         "loaded": {}, "callable": {}, "healthy": {}, "tool_names": {},
     }
-    for role, name in (("host", "bugx-supervisor"),
-                       ("worker", "bugx-supervisor-worker")):
-        path = state_root / f"{MCP_SESSION_PROOF_FILE_PREFIX}{role}.json"
-        try:
-            if path.is_symlink() or not path.is_file():
-                continue
-            if path.stat().st_size > MCP_SESSION_PROOF_MAX_BYTES:
-                continue
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
-            continue
-        if not isinstance(payload, Mapping):
-            continue
-        if not _mcp_record_matches_current_engine(root, payload):
-            continue
-        if (payload.get("role") != role
-                or not _pid_is_alive(payload.get("pid"))
-                or not _mcp_process_matches_proof(payload)):
-            continue
-        _merge_mcp_observation(observations, name, payload)
-    # DOC-231 A9: schema-2 proofs are scoped by UUID, so concurrent host/worker
-    # connections cannot overwrite one another.  Keep only bounded instance
-    # records and let the target phase/liveness decide whether they are usable.
-    sessions_root = state_root / "mcp-sessions"
-    try:
-        instance_dirs = [
-            path for path in sessions_root.iterdir()
-            if path.is_dir() and not path.is_symlink()
-        ][:32]
-    except OSError:
-        instance_dirs = []
+    selected: dict[str, Mapping[str, object]] = {}
+    retiring: dict[str, Mapping[str, object]] = {}
     from core.skills import mcp_session_proof
-    for instance_dir in instance_dirs:
-        proof_path = instance_dir / "proof.json"
-        try:
-            if mcp_session_proof is None:
-                continue
-            payload = mcp_session_proof.read_proof(
-                proof_path, expected_root=root, now=time.time(),
-            )
-        except (OSError, ValueError, RuntimeError):
-            continue
+
+    now = time.time()
+    for _, payload in mcp_session_proof.iter_session_proofs(
+        state_root, expected_root=root, now=now,
+    ):
         if not _mcp_record_matches_current_engine(root, payload):
             continue
         role = payload.get("role")
+        if role not in {"host", "worker"} or role in selected:
+            continue
+        if not _pid_is_alive(payload.get("pid")) or not _mcp_process_matches_proof(payload):
+            continue
+        if not mcp_session_proof.proof_is_fresh(payload, now=now):
+            continue
+        if payload.get("schema_version") == mcp_session_proof.SCHEMA_VERSION:
+            phase = payload.get("phase")
+            if phase == mcp_session_proof.PHASE_CLOSED:
+                continue
+            if phase == mcp_session_proof.PHASE_RETIRING:
+                retiring.setdefault(str(role), payload)
+                continue
+            if phase != mcp_session_proof.PHASE_ACTIVE:
+                continue
+        selected[str(role)] = payload
+        if len(selected) == 2:
+            break
+
+    for role, payload in {**retiring, **selected}.items():
         name = "bugx-supervisor" if role == "host" else "bugx-supervisor-worker"
-        if (role not in {"host", "worker"}
-                or not _pid_is_alive(payload.get("pid"))
-                or not _mcp_process_matches_proof(payload)):
-            continue
-        if payload.get("phase") == "CLOSED":
-            continue
-        _merge_mcp_observation(observations, name, {
-            **payload,
-            "loaded": True,
-            "callable": payload.get("phase") == "ACTIVE",
-            "healthy": payload.get("phase") == "ACTIVE",
-        })
+        if payload.get("schema_version") == mcp_session_proof.SCHEMA_VERSION:
+            active = payload.get("phase") == mcp_session_proof.PHASE_ACTIVE
+            payload = {**payload, "loaded": True, "callable": active, "healthy": active}
+        _merge_mcp_observation(observations, name, payload)
     return observations if any(observations[key] for key in observations) else {}
 
 

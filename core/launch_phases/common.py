@@ -23,6 +23,16 @@ from typing import Any
 
 from core.host_runtime import host_registry
 import core.hosts as host_plugins
+# 四个启动策略的值域与归一只在 core.runtime.startup_policies 定义；这里再导出供
+# launch_phases 各模块沿用既有导入路径。
+from core.runtime.startup_policies import (  # noqa: F401
+    COMMIT_POLICIES,
+    FIX_MODES,
+    POLLING_POLICIES,
+    REVIEW_MODES,
+    normalize_policy,
+    policy_invalid_message,
+)
 
 # Execution paths & configuration
 AGENT_DIR = Path(__file__).resolve().parent.parent
@@ -456,9 +466,6 @@ PROBE_JSON_CACHE: dict[Path, dict | None] = {}
 RUNTIME_SCHEMA_VERSION = 2
 RUNTIME_STATES = {"idle", "running", "paused", "completed", "aborted"}
 HEARTBEAT_TIMEOUT_SECONDS = 600
-POLLING_POLICIES = {"auto", "manual"}
-REVIEW_MODES = {"manual", "mcp-auto"}
-COMMIT_POLICIES = {"life", "round", "manual", "not_applicable"}
 REVIEW_DECISION_LATER = "later"
 POLLING_DECISION_REQUIRED = 2
 # DOC-236 C7：宿主侧入口（MCP/skill）配置已完成但**必须重启宿主**才能加载。
@@ -978,7 +985,7 @@ def run_verify_life(*args: str) -> int:
                     verify_life.LIFE_FILE = active.life
                     verify_life.SNAPSHOT_FILE = active.life_snapshot
                     verify_life.AUDIT_LOG = active.state_root / "repair-audit.log"
-                    verify_life.LIFE_LOCK_FILE = active.life_lock
+                    verify_life.set_life_lock_file(active.life_lock)
                     bound_layout = True
                 except (OSError, ValueError, RuntimeError):
                     bound_layout = False
@@ -994,7 +1001,7 @@ def run_verify_life(*args: str) -> int:
                 verify_life.LIFE_FILE = base
                 verify_life.SNAPSHOT_FILE = base.with_suffix(".json.snapshot")
                 verify_life.AUDIT_LOG = base.parent / "repair-audit.log"
-                verify_life.LIFE_LOCK_FILE = base.with_name(base.name + ".lock")
+                verify_life.set_life_lock_file(base.with_name(base.name + ".lock"))
             if hasattr(verify_life, "_REPO_ROOT"):
                 verify_life._REPO_ROOT = root
 
@@ -1052,9 +1059,3 @@ _coverage_ratio_failure = coverage_ratio_failure
 
 def _coverage_ratio_failure(*args, **kwargs):
     return coverage_ratio_failure(*args, **kwargs)
-
-#: 修复模式（``bugx ledger set-mode --mode``）的**唯一**事实源。
-#: 此前 ``auto``/``log-only`` 字面量在 CLI help、``pre_state_builder`` 校验与
-#: ``verify_life.VALID_MODES`` 三处各写一份，help 写的是 ``auto|manual`` 而校验
-#: 只收 ``auto|log-only`` —— 用户照着 help 敲 ``--fix-mode manual`` 必然被拒。
-FIX_MODES: tuple[str, ...] = ("auto", "log-only")

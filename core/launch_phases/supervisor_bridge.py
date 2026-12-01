@@ -442,10 +442,9 @@ def _archive_supervisor_state() -> None:
         target = archive_dir / f"{source.name}.{int(time.time())}.{uuid.uuid4().hex[:8]}"
         os.replace(source, target)
     lock = supervisor_state.with_name(supervisor_state.name + ".lock")
-    if lock.exists() or lock.is_symlink():
-        if lock.is_symlink():
-            raise ValueError(f"拒绝清理符号链接 Supervisor 锁: {lock}")
-        lock.unlink()
+    if lock.is_symlink():
+        raise ValueError(f"拒绝清理符号链接 Supervisor 锁: {lock}")
+    # D18: 锁文件永不 unlink，避免在途等待者拿到新 inode 破坏互斥。
     evidence = _common.COVERAGE_EVIDENCE
     if evidence.exists() or evidence.is_symlink():
         if evidence.is_symlink():
@@ -1048,13 +1047,20 @@ def supervisor_mcp_gate(*, review_mode: str | None,
         root = resolve_project_root()
         conflict_hint = ""
         try:
-            state_file = root / ".bugx" / "pollings" / "polling-000001" / "lifecycles" / "lifecycle-000001" / "state" / "host-channel-unavailable.json"
-            if state_file.is_file():
-                data = json.loads(state_file.read_text(encoding="utf-8"))
-                holder_pid = data.get("holder_pid")
-                how = data.get("how_to_unblock")
-                if holder_pid:
-                    conflict_hint = f"\n  ⚠ 诊断发现 host 通道被占用（PID {holder_pid}）；建议：{how or '释放占用或使用 git worktree'}"
+            import core.bugx_paths as _bp
+            from core.mcp_handlers import channel_lifecycle as _channel_lifecycle
+            try:
+                state_root = _bp.require(root).state_root
+            except Exception:
+                state_root = root / ".bugx" / "pollings" / "polling-000001" / "lifecycles" / "lifecycle-000001" / "state"
+            payload, _ = _channel_lifecycle._read_host_channel_unavailable(state_root)
+            if payload is not None:
+                holder_pid = payload.get("holder_pid")
+                how = payload.get("how_to_unblock")
+                conflict_hint = (
+                    f"\n  ⚠ 诊断发现 host 通道被占用（PID {holder_pid}）；"
+                    f"建议：{how or '释放占用或使用 git worktree'}"
+                )
         except Exception:
             pass
         print(f"[launch_bugx] ✗ 必须强制重启宿主：{host} 已配置 Supervisor MCP，但当前会话尚未加载该 MCP 工具链。{conflict_hint}")
@@ -1195,11 +1201,11 @@ def run_fix_mutation_gate(
             return _mutation_not_applicable(f"unsupported_target: {raw}", report_only)
         targets.append(path)
 
-    from core.planning import test_capability_verifier
+    from core.planning import suite_capability_verifier
     reports: list[dict[str, Any]] = []
     for target in targets:
         try:
-            summary = test_capability_verifier.verify_test_capability(
+            summary = suite_capability_verifier.verify_test_capability(
                 target_path=target,
                 test_target=test_target,
                 max_mutants=min(int(descriptor.get("max_mutants", 20)), 50),

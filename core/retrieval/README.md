@@ -102,6 +102,7 @@ flowchart TD
 | `universal_code_matcher.py` | 通用多语言代码模式匹配器，支持跨语言模式搜索 | `UniversalCodeMatcher`, `CodeSpan` |
 | `xerj_bridge.py` | 高性能符号索引器 XERJ 的调用桥接层，提供微秒级符号反查 | `XerjBridge` |
 | `xerj_supervisor.py` | XERJ 守护监控器，管理底层本地索引进程的拉起与内存限制 | `XerjSupervisor` |
+| `pitfall_packs.py` | 分语言/分框架常见坑点包（Pitfall Packs）加载与检索匹配 | `load_pitfall_packs` |
 
 ---
 

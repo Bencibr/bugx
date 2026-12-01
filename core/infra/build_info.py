@@ -12,8 +12,8 @@ import re
 from pathlib import Path
 
 VERSION_ENV = "BUGX_VERSION"
-VERSION_TOKEN = "0.1.7"
-_DEFAULT_VERSION = "0.1.7"
+VERSION_TOKEN = "0.1.8"
+_DEFAULT_VERSION = "0.1.8"
 _VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 
 
@@ -72,10 +72,36 @@ def get_build_id(root: Path | None = None) -> int:
     return 1
 
 
-def bump_build_id(root: Path | None = None) -> int:
-    """原子递增 Build ID 并写入 metadata.txt，返回递增后的新 ID。"""
+def get_metadata_build_id(root: Path | None = None) -> int:
+    """读取 metadata.txt 的 Build ID（**不读** BUGX_BUILD_ID env）。
+
+    DOC-20261130-I：写路径（bump）必须 env 无关——宿主/shell 残留的
+    BUGX_BUILD_ID 会让 bump 以 env+1 写回 metadata 与 CLI 声明，产生
+    +2 跳号（历史实测 2→4、5→7）。读路径 get_build_id 保持 env 优先
+    （供宿主注入展示），仅 bump 基数改用本函数。
+    """
     meta_path = _resolve_metadata_path(root)
-    current = get_build_id(root)
+    if meta_path.is_file():
+        try:
+            match = _BUILD_ID_RE.search(meta_path.read_text(encoding="utf-8"))
+            if match:
+                return int(match.group(1))
+        except OSError:
+            pass
+    return 1
+
+
+def bump_build_id(root: Path | None = None, *, base: int | None = None) -> int:
+    """原子递增 Build ID 并写入 metadata.txt，返回递增后的新 ID。
+
+    ``base`` 显式给定时以它为准；调用方应传 ``get_metadata_build_id(root)``
+    的结果，确保写路径不受 BUGX_BUILD_ID env 影响（见 DOC-20261130-I）。
+    """
+    meta_path = _resolve_metadata_path(root)
+    if base is not None and base >= 1:
+        current = int(base)
+    else:
+        current = get_metadata_build_id(root)
     next_id = current + 1
 
     if meta_path.is_file():

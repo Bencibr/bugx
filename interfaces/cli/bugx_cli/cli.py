@@ -45,16 +45,11 @@ def _fast_dispatch_mcp_serve() -> None:
 
     root_value: str | None = None
     role = "host"
-    takeover = False
     index = 2
     while index < len(raw):
         token = raw[index]
         if token in {"-h", "--help"}:
             return
-        if token == "--takeover":
-            takeover = True
-            index += 1
-            continue
         if token == "--root":
             if index + 1 >= len(raw):
                 return
@@ -118,8 +113,6 @@ def _fast_dispatch_mcp_serve() -> None:
         pass
 
     forwarded = ["serve", "--root", str(root), "--role", role]
-    if takeover:
-        forwarded.append("--takeover")
     command = [sys.executable, str(script), *forwarded]
     if os.name == "nt":
         # Windows execv uses CRT argument joining without preserving spaces.
@@ -594,7 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     doctor.add_argument(
         "--agent", action="append", default=[], dest="agent",
-        help="定向诊断指定 AI 宿主（可多次指定或逗号分隔，如 --agent claude；默认诊断全部宿主）",
+        help="指定宿主或 all；项目常规诊断默认检查当前已识别的宿主",
     )
     doctor.add_argument(
         "--strict", action="store_true",
@@ -620,13 +613,6 @@ def build_parser() -> argparse.ArgumentParser:
     mcp_serve.add_argument(
         "--role", choices=("host", "worker"), default="host",
         help="MCP 通道角色：host 仅主控，worker 仅任务执行",
-    )
-    mcp_serve.add_argument(
-        "--takeover", action="store_true",
-        help=(
-            "DOC-230 3.1 层 3：仅当 host 持有者闲置超阈值且未自退时接管其租约"
-            "（默认关闭）"
-        ),
     )
     mcp_serve.set_defaults(handler=command_mcp)
     mcp_prune = mcp_subparsers.add_parser(
@@ -1503,10 +1489,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_settings.add_argument("--root", type=Path, default=argparse.SUPPRESS, action=_UniqueRootAction,
                        help="项目根目录（默认当前目录）")
     p_settings.add_argument("--set-cloud-sync", choices=["on", "off"], default=None, help="设置是否开启云端同步")
-    p_settings.add_argument("--set-review", choices=["auto", "interactive", "off"], default=None, help="设置审查执行模式")
-    p_settings.add_argument("--set-polling", choices=["auto", "manual", "off"], default=None, help="设置漏洞轮询策略")
-    p_settings.add_argument("--set-auto-fix", choices=["on", "off", "confirm"], default=None, help="设置是否自动修改代码")
-    p_settings.add_argument("--set-commit", choices=["round", "task", "off"], default=None, help="设置代码自动提交策略")
+    p_settings.add_argument("--set-review", choices=["mcp-auto", "manual"], default=None,
+                            help="设置审查执行模式：mcp-auto=Supervisor MCP 协同自动审查；manual=人工复核")
+    p_settings.add_argument("--set-polling", choices=["auto", "manual"], default=None,
+                            help="设置漏洞轮询策略：auto=自动续轮；manual=单轮手动触发")
+    p_settings.add_argument("--set-auto-fix", choices=["auto", "log-only"], default=None,
+                            help="设置修复模式：auto=自动修复并合入补丁；log-only=仅记录证据、不修改源码")
+    p_settings.add_argument("--set-commit", choices=["life", "round", "manual", "none"], default=None,
+                            help="设置代码提交策略：life=每个 Life 提交；round=每轮提交；manual/none=不自动提交")
     p_settings.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 输出")
     p_settings.set_defaults(handler=command_project)
 
@@ -1680,6 +1670,13 @@ def build_parser() -> argparse.ArgumentParser:
     serve_parser = rep_sub.add_parser("serve", help="启动双轨报告本地实时 Web 预览服务")
     serve_parser.add_argument("--host", default="127.0.0.1", help="服务监听地址 (默认 127.0.0.1)")
     serve_parser.add_argument("--port", type=int, default=8080, help="服务监听端口 (默认 8080)")
+    serve_parser.add_argument(
+        "--origin",
+        action="append",
+        metavar="ORIGIN",
+        help="允许的浏览器 Origin（可重复，如 http://localhost:8080）；"
+        "非 loopback 监听时必须显式给出，否则拒绝启动",
+    )
     _add_report_source_args(serve_parser, nested=True)
     serve_parser.add_argument("--once", action="store_true", help="单次请求后退出 (测试模式)")
     serve_parser.set_defaults(handler=command_report)
@@ -1844,7 +1841,15 @@ def main(argv: list[str] | None = None) -> int:
     root = Path(getattr(args, "root", None) or Path.cwd()).expanduser().resolve()
     if getattr(args, "root", None) is not None:
         args.root = root
-    defer_logging = _defer_command_logging_until_authorized(args)
+    engine_args = getattr(args, "engine_args", None) or ["status"]
+    diagnostic_command = (
+        args.command in {"doctor", "log"}
+        or (args.command == "engine" and engine_args[0] == "status")
+        or (args.command == "engine" and engine_args[:2] in (["control"], ["control", "status"]))
+        or (args.command == "supervisor" and args.supervisor_command == "status")
+        or (args.command == "interaction" and args.interaction_command in {"list", "show"})
+    )
+    defer_logging = args.command == "log" or _defer_command_logging_until_authorized(args)
     logger = None if defer_logging else _configure_logging(
         root, getattr(args, "command", "unknown"), args.log_level,
     )
@@ -1865,11 +1870,14 @@ def main(argv: list[str] | None = None) -> int:
         installation_only_diagnosis = (
             args.command == "doctor" and getattr(args, "installation_only", False)
         )
-        if (args.command != "completion" and not read_only_version_check
+        if (args.command not in {"completion", "log"} and not read_only_version_check
                 and not installation_only_diagnosis):
             # Installation-only doctor remains available when assets are broken.
             _ensure_core_importable()
-            if args.command not in {"update", "uninstall", "reset"}:
+            if not diagnostic_command and args.command in {"engine", "autonomous", "audit", "report", "supervisor"}:
+                if system.maybe_auto_update_cli(root):
+                    system.restart_cli_after_auto_update()
+            if not diagnostic_command and args.command not in {"update", "uninstall", "reset"}:
                 from .infra.engine_installer import auto_sync_global_engine_if_newer
                 from .infra.project_reconcile import auto_reconcile_project_if_needed
 
@@ -1881,8 +1889,9 @@ def main(argv: list[str] | None = None) -> int:
                     reconciled, rec_msg = auto_reconcile_project_if_needed(root)
                     if reconciled:
                         print(f"[bugx] ✓ 已自动对齐项目与宿主配置（{rec_msg}）", file=sys.stderr)
-        _maybe_report_installation(args.command)
-        _maybe_flush_pending_crashes(args.command)
+        if not diagnostic_command:
+            _maybe_report_installation(args.command)
+            _maybe_flush_pending_crashes(args.command)
         if args.command == "probe":
             probe_args = getattr(args, "probe_args", [])
             result = int(command_probe(args, probe_args))

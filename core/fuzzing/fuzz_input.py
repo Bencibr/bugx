@@ -76,6 +76,12 @@ for _p in (str(_REPO_ROOT), str(_CORE_DIR)):
 
 import core.bugx_paths as bugx_paths
 
+from core.secure_atomic import (
+    AtomicWriteError,
+    atomic_write_bytes_at,
+    atomic_write_text,
+    open_secure_directory,
+)
 from core.supervisor.worker_execution import run_bounded
 
 SEED_CORPUS = Path(__file__).resolve().parents[1] / "seed_corpus"
@@ -736,9 +742,10 @@ def _save_evolution(evolve: Path, behaviors: set[str],
             "behaviors": sorted(behaviors),
             "seeds": min(len(existing_seeds), max_seeds),
         }, ensure_ascii=False, indent=2) + "\n"
-    temporary = index_path.with_name(f".{index_path.name}.tmp")
-    temporary.write_text(content, encoding="utf-8")
-    temporary.replace(index_path)
+    # D13：旧实现用固定名 .behaviors.json.tmp + write_text，被测仓库内预建的
+    # 同名符号链接可把 JSON 写到任意路径。改为权威原子写（随机临时名、O_EXCL、
+    # 拒绝符号链接目标、0600 与 umask 无关）。
+    atomic_write_text(index_path, content, mode=0o600)
     return written
 
 
@@ -1191,17 +1198,48 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+_SANDBOX_CONTAINER = "bugx-fuzz-sandbox"
+
+
+def _probe_private_temp_dir(container_name: str) -> tuple[Path, str | None]:
+    """D13：在系统临时根内建立/复用私有 ``0700`` 容器并实测可写。
+
+    只调用 ``core.secure_atomic`` 权威 primitive：预建同名符号链接、他人目录、
+    越出可信根一律强失败，最终权限与 umask 无关。返回 ``(容器路径, 失败原因)``，
+    失败原因非空即表示临时面不可用。
+    """
+    temp_root = Path(tempfile.gettempdir())
+    container = temp_root / container_name
+    try:
+        dirfd = open_secure_directory(container, root=temp_root, mode=0o700)
+    except (OSError, AtomicWriteError) as exc:
+        return container, f"{type(exc).__name__}: {exc}"
+    try:
+        probe = f"probe-{os.getpid()}"
+        atomic_write_bytes_at(dirfd, probe, b"", mode=0o600)
+        os.unlink(probe, dir_fd=dirfd)
+    except OSError as exc:
+        return container, f"{type(exc).__name__}: {exc}"
+    finally:
+        os.close(dirfd)
+    return container, None
+
+
 def is_available() -> tuple[bool, str]:
-    """降级契约：机械探活模糊执行前提（解释器 + CPU + 可写临时目录，零子进程）。"""
+    """降级契约：机械探活模糊执行前提（解释器 + CPU + 私有可写样本容器，零子进程）。
+
+    旧实现只 ``os.access`` 世界可写的共享临时根，既不建立目录也不校验链接与属主；
+    现由 ``open_secure_directory`` 建立 ``0700`` 私有容器并原子写探针实测可写。
+    """
     if not sys.executable:
         return False, "缺少 Python 解释器；模糊目标执行不可用"
     cpu = os.cpu_count()
     if not cpu:
         return False, "无法确定 CPU 数量；并发变异调度不可用"
-    tmp = tempfile.gettempdir()
-    if not os.path.isdir(tmp) or not os.access(tmp, os.W_OK):
-        return False, f"模糊样本临时目录不可写: {tmp}"
-    return True, f"执行前提就绪（cpu={cpu}, tmp={tmp}）"
+    container, failure = _probe_private_temp_dir(_SANDBOX_CONTAINER)
+    if failure:
+        return False, f"模糊样本私有容器不可用: {container}: {failure}"
+    return True, f"执行前提就绪（cpu={cpu}, tmp={container}）"
 
 
 def run_static_degraded(

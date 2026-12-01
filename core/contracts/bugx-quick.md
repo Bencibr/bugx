@@ -14,6 +14,8 @@
 
 先确定项目根绝对路径 `<ROOT>` 并执行 `bugx engine --root <ROOT> status --json`；`UNINITIALIZED` 时对同一根目录执行 `pre` 自动准备项目，损坏状态则保留现场并阻断。
 
+`pre` 退出 4 时读取 `BUGX_STARTUP_STATUS` 并保留现有会话。只有实际收到 `BUGX_INTERACTION_REQUEST` 才展示其问题；支持信箱的请求按 `request_id` 提交真实答案，并附带返回的 `resume_args` 续接。覆盖量、宿主心跳和调度轮次都不构成用户决策请求。
+
 1. **知彼**：读 README/构建/测试体系，弄清目标技术栈与安全边界。
 2. **工具**：查 `tools-kb.md` → 场景选型参考 `bugx lesson tool-matrix`。
 3. **经验**：先按单元分类，再按需 `bugx lesson retrieve --query <分类关键词>`（默认 ≤3 条/600 token）；只做同类卡片与当前证据的快速碰撞，正文不预注入。
@@ -23,7 +25,7 @@
 
 - **阶段 Harness 装配**：执行 `bugx engine --root <ROOT> prompt --stage <phase>` 或调用 MCP `bugx_get_stage_harness`。
 - **解析/格式**：`fuzz_input --evolve <dir>` + `minimize_repro`；语义分歧 → `differential_probe`。
-- **静态分析**：`bugx probe --root <ROOT> pattern`；风险排序 → `test_strategy plan`。
+- **静态分析**：`bugx probe --root <ROOT> pattern`；风险排序 → `audit_test_strategy plan`。
 - **闭环复现**：标准零依赖单文件 `repro.py`（Exit 1 失败，Exit 0 修复通过）。
 - **确认归因**：每确认一个 Bug，提交 cycle-review + `tool-feedback` 归因。
 

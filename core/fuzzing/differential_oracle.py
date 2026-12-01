@@ -56,6 +56,11 @@ _CORE_DIR = Path(__file__).resolve().parents[1]
 if str(_CORE_DIR) not in sys.path:
     sys.path.insert(0, str(_CORE_DIR))
 
+from core.secure_atomic import (
+    AtomicWriteError,
+    atomic_write_bytes_at,
+    open_secure_directory,
+)
 from core.supervisor.worker_execution import run_bounded
 from core.fuzzing.fuzz_input import split_argv as _split_argv_shared
 
@@ -1045,14 +1050,46 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+_SANDBOX_CONTAINER = "bugx-fuzz-sandbox"
+
+
+def _probe_private_temp_dir(container_name: str) -> tuple[Path, str | None]:
+    """D13：在系统临时根内建立/复用私有 ``0700`` 容器并实测可写。
+
+    只调用 ``core.secure_atomic`` 权威 primitive：预建同名符号链接、他人目录、
+    越出可信根一律强失败，最终权限与 umask 无关。返回 ``(容器路径, 失败原因)``，
+    失败原因非空即表示临时面不可用。
+    """
+    temp_root = Path(tempfile.gettempdir())
+    container = temp_root / container_name
+    try:
+        dirfd = open_secure_directory(container, root=temp_root, mode=0o700)
+    except (OSError, AtomicWriteError) as exc:
+        return container, f"{type(exc).__name__}: {exc}"
+    try:
+        probe = f"probe-{os.getpid()}"
+        atomic_write_bytes_at(dirfd, probe, b"", mode=0o600)
+        os.unlink(probe, dir_fd=dirfd)
+    except OSError as exc:
+        return container, f"{type(exc).__name__}: {exc}"
+    finally:
+        os.close(dirfd)
+    return container, None
+
+
 def is_available() -> tuple[bool, str]:
-    """降级契约：机械探活沙盒双跑前提（解释器 + 可写临时目录，零子进程）。"""
+    """降级契约：机械探活沙盒双跑前提（解释器 + 私有可写沙盒容器，零子进程）。
+
+    旧实现只对世界可写的共享临时根做 ``os.access(W_OK)``：既不建立目录，也不
+    校验符号链接与属主，探活通过不代表沙盒能私有落盘。现由 ``open_secure_directory``
+    真实建立 ``0700`` 私有容器并做一次原子写探针，失败即降级。
+    """
     if not sys.executable:
         return False, "缺少 Python 解释器；隔离沙盒双跑不可用"
-    tmp = tempfile.gettempdir()
-    if not os.path.isdir(tmp) or not os.access(tmp, os.W_OK):
-        return False, f"沙盒临时目录不可写: {tmp}"
-    return True, f"沙盒临时目录可用: {tmp}"
+    container, failure = _probe_private_temp_dir(_SANDBOX_CONTAINER)
+    if failure:
+        return False, f"沙盒私有临时容器不可用: {container}: {failure}"
+    return True, f"沙盒私有临时容器可用: {container}"
 
 
 def run_static_degraded(

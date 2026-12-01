@@ -121,6 +121,10 @@ from .infra import (
     pi_skill_root,
     project_core,
 )
+# DOC-20261130-C：MissingAgentAssetError 未被 infra/__init__ 重导出，必须从
+# 定义处导入——否则 _ensure_core_importable 的「无 Agent 资源」分支在错误路径
+# 上抛裸 NameError，把「请重新安装 bugx-cli」的友好诊断吞掉（LockHeldError 同类）。
+from .infra.engine_installer import MissingAgentAssetError
 
 
 
@@ -297,7 +301,14 @@ def _ensure_core_importable() -> None:
     # 最终 global_engine 优先。契约见 `docs/03_ai/01_AI_REFERENCE.md`「副本升级门禁」：
     # Python 导入必须优先 `global_engine_root()`（共享引擎是运行时真源），
     # 仅在全局引擎缺失 launch_bugx.py 时才回落到 asset_root。
-    for cand in candidates:
+    # 例外：`bugx install` 本身负责把 asset_root 同步到 global_engine，若此时
+    # 优先加载旧的 global_engine，新增宿主插件（如 catpaw）或新原语会在升级前先报错。
+    ordered = (
+        list(reversed(candidates))
+        if len(sys.argv) >= 2 and sys.argv[1] == "install" and len(candidates) > 1
+        else candidates
+    )
+    for cand in ordered:
         s = str(cand)
         while s in sys.path:
             sys.path.remove(s)

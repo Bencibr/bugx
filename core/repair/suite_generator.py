@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""core/test_generator.py - 自动化全息测试用例与脚手架生成引擎。
+"""core/suite_generator.py - 自动化全息测试用例与脚手架生成引擎。
 
 根据目标单元的 AST 符号签名（函数、方法、类、参数类型、默认值）与推荐的测试技术
 （boundary, negative-control, property-based, concurrency, state-machine 等），
@@ -1095,12 +1095,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False, indent=2))
         else:
             if args.out:
-                print(f"[test_generator] ✓ 成功为 {scope} 生成测试脚手架 -> {args.out}")
+                print(f"[suite_generator] ✓ 成功为 {scope} 生成测试脚手架 -> {args.out}")
             else:
                 print(code)
         return 0
     except GeneratorError as exc:
-        print(f"[test_generator] ✗ 错误: {exc}", file=sys.stderr)
+        print(f"[suite_generator] ✗ 错误: {exc}", file=sys.stderr)
         return 2
 
 

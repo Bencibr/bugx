@@ -33,7 +33,7 @@ if TYPE_CHECKING:  # pragma: no cover - 仅注解
 
 # `rpc` 回退通道：与 core/bugx_mcp_server.py 的 MCP_PROTOCOL_VERSION 对齐。
 _RPC_PROTOCOL_VERSION = "2024-11-05"
-_RPC_DEFAULT_TIMEOUT_SECONDS = 15.0
+_RPC_DEFAULT_TIMEOUT_SECONDS = 45.0
 _RPC_CLIENT_INFO: Mapping[str, object] = {
     "name": "bugx-supervisor-rpc", "version": "1",
 }
@@ -319,6 +319,110 @@ def _rpc_fail(detail: Mapping[str, object], diagnostic: str) -> int:
     return 1
 
 
+_RPC_RETRYABLE_METHODS = frozenset({"ping", "tools/list", "resources/list", "prompts/list"})
+_RPC_RETRYABLE_TOOLS = frozenset({
+    "bugx_supervisor_status",
+    "bugx_supervisor_gate",
+    "bugx_supervisor_coverage",
+    "bugx_supervisor_findings",
+    "bugx_supervisor_file_leases",
+    "bugx_supervisor_merge_status",
+    "bugx_supervisor_hints",
+    "bugx_inspect_source",
+})
+
+
+def _is_retryable_rpc(tool: str | None, method: str | None) -> bool:
+    if tool:
+        return tool in _RPC_RETRYABLE_TOOLS
+    if method:
+        return method in _RPC_RETRYABLE_METHODS
+    return False
+
+
+def _run_rpc_once(
+    server_script: Path,
+    root: Path,
+    role: str,
+    timeout: float,
+    *,
+    tool: str | None,
+    method: str | None,
+    call_arguments: dict[str, object],
+    raw_params: dict[str, object],
+) -> tuple[int, bool]:
+    """Execute one MCP stdio RPC roundtrip; returns ``(exit_code, timed_out)``."""
+    deadline = time.monotonic() + timeout
+    lines: "queue.Queue" = queue.Queue()
+    proc = _rpc_spawn(server_script, root, role)
+    pump = threading.Thread(
+        target=_rpc_pump, args=(proc.stdout, lines), daemon=True,
+    )
+    pump.start()
+
+    def channel_failed(stage: str, response: Any) -> tuple[int, bool]:
+        _rpc_shutdown(proc)
+        if time.monotonic() >= deadline:
+            if proc.poll() is None:
+                proc.kill()
+            return (
+                _rpc_fail(
+                    {"stage": stage},
+                    f"MCP 子进程 {timeout:g}s 内无响应，已 kill（可用 --timeout-seconds 调大）",
+                ),
+                True,
+            )
+        return (
+            _rpc_fail(
+                {"stage": stage, "response": response},
+                "MCP 子进程提前退出（诊断见上方 stderr）",
+            ),
+            False,
+        )
+
+    try:
+        try:
+            _rpc_send(proc, {
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {
+                    "protocolVersion": _RPC_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": dict(_RPC_CLIENT_INFO),
+                },
+            })
+        except (BrokenPipeError, OSError):
+            return _rpc_fail({"stage": "initialize"}, "MCP 子进程在握手前退出"), False
+        handshake = _rpc_recv(lines, deadline)
+        if handshake is None:
+            return channel_failed("initialize", None)
+        if "error" in handshake:
+            return _rpc_fail(handshake, "initialize 握手被拒绝"), False
+        try:
+            _rpc_send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+            if tool:
+                request = {
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": tool, "arguments": call_arguments},
+                }
+            else:
+                request = {"jsonrpc": "2.0", "id": 2, "method": method, "params": raw_params}
+            _rpc_send(proc, request)
+        except (BrokenPipeError, OSError) as exc:
+            return _rpc_fail({"stage": "request"}, f"MCP 子进程写入失败: {exc}"), False
+        response = _rpc_recv(lines, deadline)
+        if response is None:
+            return channel_failed("request", None)
+        print(json.dumps(response, ensure_ascii=False, default=str))
+        if "error" in response:
+            return 1, False
+        result = response.get("result")
+        if isinstance(result, Mapping) and result.get("isError"):
+            return 1, False
+        return 0, False
+    finally:
+        _rpc_shutdown(proc)
+
+
 def _cli_rpc(args: argparse.Namespace) -> int:
     """`rpc` 子命令：单次 MCP JSON-RPC 调用的 CLI 回退通道。
 
@@ -371,69 +475,20 @@ def _cli_rpc(args: argparse.Namespace) -> int:
     except FileNotFoundError as exc:
         return _rpc_fail({"stage": "resolve_server"}, str(exc))
 
-    deadline = time.monotonic() + timeout
-    lines: "queue.Queue" = queue.Queue()
-    proc = _rpc_spawn(server_script, root, role)
-    pump = threading.Thread(
-        target=_rpc_pump, args=(proc.stdout, lines), daemon=True,
+    code, timed_out = _run_rpc_once(
+        server_script, root, role, timeout,
+        tool=tool, method=method, call_arguments=call_arguments, raw_params=raw_params,
     )
-    pump.start()
-
-    def channel_failed(stage: str, response: Any) -> int:
-        _rpc_shutdown(proc)
-        if time.monotonic() >= deadline:
-            if proc.poll() is None:
-                proc.kill()
-            return _rpc_fail(
-                {"stage": stage},
-                f"MCP 子进程 {timeout:g}s 内无响应，已 kill（可用 --timeout-seconds 调大）",
-            )
-        return _rpc_fail(
-            {"stage": stage, "response": response},
-            "MCP 子进程提前退出（诊断见上方 stderr）",
+    if timed_out and _is_retryable_rpc(tool, method):
+        print(
+            "[supervisor rpc] ↻ 只读/幂等请求超时被杀，正在自动重试 1 次…",
+            file=sys.stderr,
         )
-
-    try:
-        try:
-            _rpc_send(proc, {
-                "jsonrpc": "2.0", "id": 1, "method": "initialize",
-                "params": {
-                    "protocolVersion": _RPC_PROTOCOL_VERSION,
-                    "capabilities": {},
-                    "clientInfo": dict(_RPC_CLIENT_INFO),
-                },
-            })
-        except (BrokenPipeError, OSError):
-            return _rpc_fail({"stage": "initialize"}, "MCP 子进程在握手前退出")
-        handshake = _rpc_recv(lines, deadline)
-        if handshake is None:
-            return channel_failed("initialize", None)
-        if "error" in handshake:
-            return _rpc_fail(handshake, "initialize 握手被拒绝")
-        try:
-            _rpc_send(proc, {"jsonrpc": "2.0", "method": "notifications/initialized"})
-            if tool:
-                request = {
-                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-                    "params": {"name": tool, "arguments": call_arguments},
-                }
-            else:
-                request = {"jsonrpc": "2.0", "id": 2, "method": method, "params": raw_params}
-            _rpc_send(proc, request)
-        except (BrokenPipeError, OSError) as exc:
-            return _rpc_fail({"stage": "request"}, f"MCP 子进程写入失败: {exc}")
-        response = _rpc_recv(lines, deadline)
-        if response is None:
-            return channel_failed("request", None)
-        print(json.dumps(response, ensure_ascii=False, default=str))
-        if "error" in response:
-            return 1
-        result = response.get("result")
-        if isinstance(result, Mapping) and result.get("isError"):
-            return 1
-        return 0
-    finally:
-        _rpc_shutdown(proc)
+        code, _ = _run_rpc_once(
+            server_script, root, role, timeout,
+            tool=tool, method=method, call_arguments=call_arguments, raw_params=raw_params,
+        )
+    return code
 
 
 def main(argv: Sequence[str] | None = None, *, api: Any | None = None) -> int:
@@ -513,12 +568,13 @@ def main(argv: Sequence[str] | None = None, *, api: Any | None = None) -> int:
     heartbeat = common("heartbeat")
     heartbeat.add_argument("--worker", required=True)
     heartbeat.add_argument("--lease-seconds", type=float, default=1800.0)
-    heartbeat.add_argument("--heartbeat-nonce")
+    heartbeat.add_argument("--heartbeat-nonce", required=True)
 
     tool_call = common("tool-call")
     tool_call.add_argument("--worker", required=True)
     tool_call.add_argument("--cost-units", type=float, default=0.0)
     tool_call.add_argument("--tool-name")
+    tool_call.add_argument("--heartbeat-nonce", required=True)
 
     checkpoint = common("checkpoint")
     checkpoint.add_argument("--worker", required=True)
@@ -609,6 +665,36 @@ def main(argv: Sequence[str] | None = None, *, api: Any | None = None) -> int:
     admit.add_argument("--reason", required=True)
     admit.add_argument("--expected-revision", type=int, default=None)
 
+    common("file-leases")
+    common("merge-status")
+    # DOC-20261130-H：宿主实况视图（注册表 + 在途 claims 聚合）。
+    hosts_p = common("hosts")
+    hosts_p.add_argument("--json", action="store_true", help="机器可读输出")
+    hosts_p.add_argument(
+        "--prune", action="store_true",
+        help="同时物理清除离线超保留期的僵尸条目（写 hosts.json）",
+    )
+    mq_enq = common("merge-enqueue")
+    mq_enq.add_argument("--lease-id", required=True)
+    mq_enq.add_argument("--worker-id", required=True)
+    mq_enq.add_argument("--worktree-path", required=True)
+    mq_enq.add_argument("--worktree-branch", required=True)
+    mq_enq.add_argument("--base-head", required=True)
+    mq_enq.add_argument("--finding-id", action="append", default=[])
+    mq_enq.add_argument("--verify-argv", default=None, help="JSON 数组格式的 Post-Rebase 验证 argv")
+    mq_enq.add_argument("--session-id", default=None)
+    mq_enq.add_argument("--max-attempts", type=int, default=3)
+
+    mq_proc = common("merge-process")
+    mq_proc.add_argument("--session-id", default=None)
+    mq_proc.add_argument("--integration-branch", default=None)
+    mq_proc.add_argument("--allow-hotspot-direct", action="store_true")
+    mq_proc.add_argument("--keep-worktree", action="store_true")
+
+    mq_land = common("merge-land")
+    mq_land.add_argument("--integration-branch", default=None)
+    mq_land.add_argument("--keep-integration", action="store_true")
+
     rpc = sub.add_parser(
         "rpc",
         help="单次 MCP JSON-RPC 调用：spawn `bugx mcp serve`，握手后调用工具或原始方法并回传响应（宿主 MCP 路由不可用时的 CLI 回退通道）",
@@ -620,7 +706,7 @@ def main(argv: Sequence[str] | None = None, *, api: Any | None = None) -> int:
     rpc.add_argument("--root", type=Path, required=True, help="项目根目录")
     rpc.add_argument(
         "--role", choices=("host", "worker"), default="worker",
-        help="MCP 通道角色；默认 worker（不持有主控租约，适合回退探测）",
+        help="MCP 通道角色；默认 worker（不承担宿主控制面动作，适合只读 RPC 回退）",
     )
     rpc.add_argument(
         "--tool", default=None,
@@ -657,6 +743,70 @@ def main(argv: Sequence[str] | None = None, *, api: Any | None = None) -> int:
         args.coverage_manifest = default_coverage_manifest(args.root.resolve())
     try:
         supervisor = cli_supervisor(args)
+        if args.command == "hosts":
+            # DOC-20261130-H：宿主实况视图——registry 活性 + 账本在途 claims
+            # 聚合（真源在 supervisor state，registry 只补活性/容量/域）。
+            from core.supervisor import host_registry as _host_registry
+
+            if getattr(args, "prune", False):
+                pruned = _host_registry.prune_stale_hosts(
+                    supervisor.state_path.parent,
+                )
+                print(
+                    f"[supervisor hosts] 已清除僵尸条目 {len(pruned)} 条",
+                    file=sys.stderr,
+                )
+            active_claims: dict[str, object] = {}
+            settlement_block: dict[str, object] | None = None
+            try:
+                runtime_state = supervisor.status()
+                active_claims = dict(getattr(runtime_state, "active_claims", None) or {})
+                raw_settlement = getattr(runtime_state, "settlement", None)
+                if isinstance(raw_settlement, dict):
+                    settlement_block = dict(raw_settlement)
+            except SupervisorError:
+                active_claims = {}
+            view = _host_registry.live_hosts_view(
+                supervisor.state_path.parent, active_claims,
+                settlement=settlement_block,
+            )
+            if getattr(args, "json", False):
+                print(json.dumps(view, ensure_ascii=False, sort_keys=True))
+            else:
+                totals = view["totals"]
+                print(
+                    f"[supervisor hosts] hosts={totals['hosts']} "
+                    f"active_claims={totals['active_claims']} "
+                    f"pruned_stale={view['pruned_stale']}"
+                )
+                settlement_view = view.get("settlement")
+                if isinstance(settlement_view, dict):
+                    print(
+                        "  settlement: "
+                        f"phase={settlement_view.get('phase')} "
+                        f"owner={settlement_view.get('owner_host_id')} "
+                        f"deadline={settlement_view.get('deadline')}"
+                    )
+                for item in view["hosts"]:
+                    print(
+                        f"  {str(item['host_id'])[:28]:28} state={item['state']:<8} "
+                        f"hb_age={item['heartbeat_age_seconds']}s "
+                        f"max_conc={item['max_concurrency']} "
+                        f"inflight={len(item['inflight_claims'])} "
+                        f"domain={item['active_domain']}"
+                    )
+                    for claim in item["inflight_claims"]:
+                        print(
+                            f"    - {claim['worker_id']} "
+                            f"state={claim['execution_state']} "
+                            f"units={len(claim['unit_ids'])} "
+                            f"lease_left={claim['lease_remaining_seconds']}s"
+                        )
+                for host_id, claims_list in view["claims_without_registry"].items():
+                    print(
+                        f"  [unregistered] {host_id}: {len(claims_list)} claims"
+                    )
+            return 0
         if args.command == "start":
             trusted_units = load_manifest_units(args.root.resolve(), args.coverage_manifest)
             supplied_units = list(args.coverage_unit)
@@ -711,6 +861,7 @@ def main(argv: Sequence[str] | None = None, *, api: Any | None = None) -> int:
         elif args.command == "tool-call":
             value = supervisor.record_tool_call(
                 args.worker, cost_units=args.cost_units, tool_name=args.tool_name,
+                heartbeat_nonce=args.heartbeat_nonce,
             )
         elif args.command == "checkpoint":
             payload = dict(load_checkpoint_payload(args.input))
@@ -798,6 +949,35 @@ def main(argv: Sequence[str] | None = None, *, api: Any | None = None) -> int:
                 risk_score=args.risk_score,
                 reason=args.reason,
                 expected_revision=args.expected_revision,
+            )
+        elif args.command == "file-leases":
+            value = supervisor.project_file_leases()
+        elif args.command == "merge-status":
+            value = supervisor.merge_queue_status()
+        elif args.command == "merge-enqueue":
+            verify_argv = json.loads(args.verify_argv) if getattr(args, "verify_argv", None) else None
+            value = supervisor.enqueue_merge(
+                lease_id=args.lease_id,
+                worker_id=args.worker_id,
+                worktree_path=args.worktree_path,
+                worktree_branch=args.worktree_branch,
+                base_head=args.base_head,
+                finding_ids=args.finding_id or (),
+                verify_command=verify_argv,
+                session_id=args.session_id,
+                max_attempts=args.max_attempts,
+            )
+        elif args.command == "merge-process":
+            value = supervisor.process_merge_queue(
+                session_id=args.session_id,
+                integration_branch=args.integration_branch,
+                allow_hotspot_direct=getattr(args, "allow_hotspot_direct", False),
+                cleanup_merged_worktree=not getattr(args, "keep_worktree", False),
+            )
+        elif args.command == "merge-land":
+            value = supervisor.land_integration_branch(
+                integration_branch=args.integration_branch,
+                cleanup_integration=not getattr(args, "keep_integration", False),
             )
         else:
             value = supervisor.fail(args.reason)

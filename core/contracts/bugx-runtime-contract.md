@@ -1,4 +1,4 @@
-# BugX 运行时契约（0.1.7）
+# BugX 运行时契约（0.1.8）
 
 这是部署到用户级全局引擎 `~/.bugx/core/` 的最小运行时契约。项目不再保存
 `.bugx/core` 可执行入口；需要定位本文件时使用 `bugx engine path --name bugx-runtime-contract.md`。
@@ -214,12 +214,13 @@ remediation、测试/Live 复验失败、MCP 需要重启、认证失效或同�
 `report_policy`、`startup_action`、`aborted_session`、`coverage_bootstrap`、`strategy_plan`。
 Round 阶段没有独立交互 id：报告处置由 L1 一次采集的 `report_policy`
 （`none`/`local`/`submit`）决定，L5 `post` 按该策略无交互执行（DOC-236 C6）；
-L1 的采集入口即 `report_policy` gate（答案经 `pre --report-policy <value>` 重试，
-来源记录在 `runtime.report_policy_source`，已决策来源不再重复询问）。
+L1 的采集入口即 `report_policy` gate。显式报告策略或当前请求的真实信箱答复会记录到
+`runtime.report_policy_source`，已确认来源不再重复询问。
 适配层不得对清单之外的 id 做特殊分支。
-退出码语义：`2` 且本次**没有**输出新的 `BUGX_INTERACTION_REQUEST` =
-启动已被用户选择停止（stop/later/restart），宿主**不得重试**；
-`2` 且有新 REQUEST = 停留当前 gate，按答案重试。
+`2` 且有本次的 `BUGX_INTERACTION_REQUEST` 才进入对应用户门禁。带 `resume_args`
+的问题使用同一 `request_id` 提交答案，再用返回参数续接。无本次请求时按明确的命令结果
+报告停止或错误。退出 `4` 时按 `BUGX_STARTUP_STATUS` 报告已有会话或恢复需求。
+覆盖量、调度轮次或预算状态只作为观察信息。宿主不得把这些字段拼成新的用户门禁。
 
 宿主权限边界：`core/bugx.md` frontmatter 的 `permission` deny 矩阵与 `temperature` 只有
 OpenCode 入口（原样安装 Agent 模板）会原生消费；其余宿主必须在部署时用宿主等价机制

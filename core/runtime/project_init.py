@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ import core.secure_atomic as secure_atomic
 
 CONFIG_SCHEMA_VERSION = 2
 _POLICY_DEFAULTS = {
-    "review_mode": "auto",
+    "review_mode": "mcp-auto",
     "fix_mode": "auto",
     "polling_policy": "auto",
     "commit_policy": "round",
@@ -30,20 +31,6 @@ _POLICY_DEFAULTS = {
     "session_recovery": "resume",
     "startup_action": "start",
 }
-
-
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return True
 
 
 def _read_config(path: Path) -> dict[str, Any]:
@@ -133,31 +120,16 @@ def _engine_version(engine_root: Path) -> str:
     return match.group(1)
 
 
-def _acquire_lock(root: Path) -> Path:
+@contextmanager
+def _acquire_lock(root: Path, *, timeout: float = 30.0):
     lock = root / ".bugx" / "init.lock"
-    for attempt in range(2):
-        try:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            try:
-                if lock.is_symlink():
-                    raise RuntimeError(f"初始化锁是符号链接: {lock}")
-                state = json.loads(lock.read_text(encoding="utf-8"))
-                pid = int(state.get("pid", 0)) if isinstance(state, dict) else 0
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                pid = 0
-            if _pid_alive(pid):
-                raise RuntimeError(f"项目初始化正在由 PID {pid} 执行")
-            if attempt:
-                raise RuntimeError("无法安全回收孤儿初始化锁")
-            lock.unlink(missing_ok=True)
-            continue
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"pid": os.getpid(), "created_at": time.time()}, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        return lock
-    raise RuntimeError("无法获取项目初始化锁")
+    try:
+        with secure_atomic.file_lock(lock, shared=False, mode="wait", timeout=timeout):
+            yield lock
+    except TimeoutError as exc:
+        raise RuntimeError(f"项目初始化锁等待超时（{timeout:.0f}s），可能有另一进程正在执行") from exc
+    except (secure_atomic.AtomicWriteError, OSError) as exc:
+        raise RuntimeError(f"无法安全获取项目初始化锁: {lock}: {exc}") from exc
 
 
 def _record_stage(root: Path, stage: str) -> None:
@@ -552,10 +524,9 @@ def prepare_project(root: Path, engine_root: Path) -> dict[str, Any]:
     if not root.is_dir():
         raise RuntimeError(f"项目根目录不存在: {root}")
     bugx_paths.assert_no_symlink_components(root / ".bugx")
-    (root / ".bugx").mkdir(mode=0o700, exist_ok=True)
+    bugx_paths.ensure_dir(root / ".bugx", mode=0o700)
 
-    lock = _acquire_lock(root)
-    try:
+    with _acquire_lock(root):
         config_path = root / ".bugx" / "config.json"
         manifest_path = root / ".bugx" / "manifest.json"
         if manifest_path.is_symlink():
@@ -589,8 +560,6 @@ def prepare_project(root: Path, engine_root: Path) -> dict[str, Any]:
             "initialized": initialized_layout,
             "fingerprint": fingerprint,
         }
-    finally:
-        lock.unlink(missing_ok=True)
 
 
 def run_init_pipeline(root: Path, engine_root: Path) -> dict[str, Any]:
@@ -605,7 +574,7 @@ def run_init_pipeline(root: Path, engine_root: Path) -> dict[str, Any]:
     if not root.is_dir():
         raise RuntimeError(f"项目根目录不存在: {root}")
     bugx_paths.assert_no_symlink_components(root / ".bugx")
-    (root / ".bugx").mkdir(mode=0o700, exist_ok=True)
+    bugx_paths.ensure_dir(root / ".bugx", mode=0o700)
     config_path = root / ".bugx" / "config.json"
     config = _read_config(config_path)
     fingerprint = project_profile.compute_build_fingerprint(root)
@@ -617,11 +586,10 @@ def run_init_pipeline(root: Path, engine_root: Path) -> dict[str, Any]:
             "optional_mcps": config.get("optional_mcp_probe") or {},
         }
 
-    lock = _acquire_lock(root)
     # Reaching the pipeline means schema, fingerprint, or readiness drifted.
     # Any successful rebuild needs a fresh one-use handoff ticket.
     initialized = True
-    try:
+    with _acquire_lock(root):
         _record_stage(root, "profiling")
         current = project_profile.compute_build_fingerprint(root)
         bugx_paths.initialize(root, bugx_version=_engine_version(engine_root))
@@ -646,5 +614,3 @@ def run_init_pipeline(root: Path, engine_root: Path) -> dict[str, Any]:
             "fingerprint": current, "resume_ticket": ticket,
             "optional_mcps": optional_mcp_report,
         }
-    finally:
-        lock.unlink(missing_ok=True)

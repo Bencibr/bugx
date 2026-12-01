@@ -20,7 +20,6 @@ Supervisor 已接纳但不再代表当前目标的证据语义。
 
 from __future__ import annotations
 
-import errno
 import json
 import os
 import tempfile
@@ -31,18 +30,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
 
-import core.bugx_paths as bugx_paths
 from core.retrieval import symbol_index
-
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - Windows fallback uses msvcrt below.
-    fcntl = None
-
-try:  # pragma: no cover - Windows-only module.
-    import msvcrt
-except ImportError:  # pragma: no cover
-    msvcrt = None  # type: ignore[assignment]
 
 
 SCHEMA_VERSION = 1
@@ -244,42 +232,21 @@ def _thread_lock(path: Path) -> threading.RLock:
 def _exclusive_lock(path: Path) -> Iterator[None]:
     """同时覆盖同进程线程和跨进程 worker。
 
-    LOG-04：Windows 上没有 ``fcntl``，而 Worker 是独立进程，仅有进程内
-    ``threading.RLock`` 无法阻止跨进程的 read-modify-write 丢更新。这里补
-    ``msvcrt.locking`` 分支（与 ``bugx_mcp_server._ControllerLease``、
-    ``audit_supervisor._file_lock`` 同型）；POSIX 路径保持 ``fcntl.flock`` 不变。
-    锁文件本身也不能被符号链接替换：先做词法预检，再用 ``O_NOFOLLOW`` 原子打开，
+    LOG-04 / D18：Worker 是独立进程，仅有进程内 ``threading.RLock`` 无法阻止
+    跨进程的 read-modify-write 丢更新；跨进程排他、符号链接拒绝与
+    ``O_NOFOLLOW`` 打开统一由 :func:`core.secure_atomic.file_lock` 承担，
     避免 ``is_symlink`` 与 ``open`` 之间的 TOCTOU 窗口。
     """
     lock = _thread_lock(path)
     with lock:
-        bugx_paths.assert_no_symlink_components(path, error_cls=EvidenceError)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        from core.secure_atomic import file_lock
+
         try:
-            descriptor = os.open(path, open_flags, 0o600)
-        except OSError as exc:
-            if exc.errno == errno.ELOOP:
-                raise EvidenceError(f"拒绝使用符号链接证据锁: {path}") from exc
-            raise EvidenceError(f"无法安全打开证据锁: {path}") from exc
-        with os.fdopen(descriptor, "a+", encoding="utf-8") as handle:
-            if fcntl is not None:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-            elif msvcrt is not None:  # pragma: no cover - Windows 由模拟测试覆盖
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-            else:  # pragma: no cover - unsupported platform
-                raise EvidenceError(
-                    "证据锁在当前平台不可用（fcntl 和 msvcrt 均缺失）"
-                )
-            try:
+            # 临界区只有一次证据索引原子写；10s 上界对齐 audit_supervisor._file_lock。
+            with file_lock(path, shared=False, mode="wait", timeout=10.0):
                 yield
-            finally:
-                if fcntl is not None:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                elif msvcrt is not None:  # pragma: no cover - Windows 由模拟测试覆盖
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError as exc:
+            raise EvidenceError(f"无法安全获取证据锁: {path}: {exc}") from exc
 
 
 def _atomic_json_write(path: Path, payload: Mapping[str, Any]) -> None:
@@ -375,13 +342,15 @@ def record_authority_check(
     记录可信。读取判定路径（DIM3 R-1 P1 归属、沿链逐跳）在把一条记录
     当作「本地权威」之前，须补齐与 store/validate 同口径的两层校验：
 
-    1. **sha 完整性**：``artifact_sha256`` 与实际 artifact 文件一致
+    1. **receipt 完整性**：带 ``execution_receipt_sha256`` 的记录须用
+       checkpoint 单一实现从 receipt 字段重算并逐字匹配；
+    2. **sha 完整性**：``artifact_sha256`` 与实际 artifact 文件一致
        （``_resolve_artifact`` + ``sha256_file``，含越界/符号链接/缺失防
        御）——防已落盘证据被离线篡改后按形状放行为伪权威；
-    2. **stale 标志**：Supervisor 已标记 ``target_drifted`` 的记录是非
+    3. **stale 标志**：Supervisor 已标记 ``target_drifted`` 的记录是非
        current 收容产物，不构成任何方向的权威（既不证明覆盖、也不构成
        推翻——证据产生于漂移执行窗口，对新旧 target 都无裁决力）；
-    3. （可选）**当前指纹一致性**：``target_fingerprint`` 与当前 workspace
+    4. （可选）**当前指纹一致性**：``target_fingerprint`` 与当前 workspace
        指纹一致（supervisor ``invalidate_coverage`` L1-ADV-D4 同语义：目标
        字节一变旧证据即失效）。仅在判定**本地**记录权威时启用；沿链跳的
        祖先记录必然来自不同会话的指纹，绝不可启用（否则跨 Session 继承
@@ -392,6 +361,9 @@ def record_authority_check(
     """
     if record.target_drifted:
         return False, "supervisor 已标记 target_drifted（非 current 收容产物）"
+    digest_error = _execution_receipt_digest_error(record)
+    if digest_error is not None:
+        return False, digest_error
     if not SHA256_RE.fullmatch(str(record.artifact_sha256 or "")):
         return False, "artifact_sha256 不是合法 sha256 形态"
     try:
@@ -466,6 +438,41 @@ def _supersede_allowed(
     return not (existing.status == "passed" and incoming.status != "passed")
 
 
+def _execution_receipt_digest_error(record: EvidenceRecord) -> str | None:
+    """Recompute a claim-bound receipt digest with the checkpoint implementation."""
+    if record.execution_receipt_sha256 is None:
+        return None
+    try:
+        from core.supervisor.checkpoint_pipeline import (
+            execution_receipt_sha256,
+            normalize_execution_receipt,
+        )
+
+        receipt = normalize_execution_receipt(
+            {
+                "schema_version": 1,
+                "execution_id": record.execution_id,
+                "worker_id": record.worker_id,
+                "lease_id": record.lease_id,
+                "command": record.command,
+                "exit_code": record.exit_code,
+                "artifact_path": record.artifact_path,
+                "artifact_sha256": record.artifact_sha256,
+                "status": record.status,
+            },
+            record.unit_id,
+        )
+        actual = execution_receipt_sha256(receipt)
+    except (ImportError, TypeError, ValueError) as exc:
+        return f"execution_receipt_sha256 无法复核: {exc}"
+    if record.execution_receipt_sha256 != actual:
+        return (
+            "execution_receipt_sha256 不匹配: "
+            f"expected={record.execution_receipt_sha256} actual={actual}"
+        )
+    return None
+
+
 def _validate_record(record: EvidenceRecord, workspace_root: Path) -> VerificationResult:
     errors: list[str] = []
     string_fields = (
@@ -524,10 +531,13 @@ def _validate_record(record: EvidenceRecord, workspace_root: Path) -> Verificati
         value = getattr(record, field)
         if value is not None and (not isinstance(value, str) or not value.strip()):
             errors.append(f"{field} 必须是非空字符串或省略")
-    if record.execution_receipt_sha256 is not None and not SHA256_RE.fullmatch(
-        str(record.execution_receipt_sha256)
-    ):
-        errors.append("execution_receipt_sha256 必须是 64 位十六进制 SHA-256 或省略")
+    if record.execution_receipt_sha256 is not None:
+        if not SHA256_RE.fullmatch(str(record.execution_receipt_sha256)):
+            errors.append("execution_receipt_sha256 必须是 64 位十六进制 SHA-256 或省略")
+        else:
+            digest_error = _execution_receipt_digest_error(record)
+            if digest_error is not None:
+                errors.append(digest_error)
     return VerificationResult(not errors, tuple(errors), record if not errors else None)
 
 
@@ -592,6 +602,18 @@ def _validate_manifest_values(
             continue
         records.append(record)
         if expected_targets and record.unit_id in expected_targets:
+            if (
+                record.status == "passed"
+                and record.execution_receipt_sha256 is None
+            ):
+                invalid.append({
+                    "index": index,
+                    "unit_id": record.unit_id,
+                    "errors": [
+                        "当前 passed 证据缺少 execution_receipt_sha256，"
+                        "无摘要旧记录仅可用于历史视图"
+                    ],
+                })
             if record.target_fingerprint != expected_targets[record.unit_id]:
                 stale.append({
                     "index": index,

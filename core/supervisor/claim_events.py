@@ -44,6 +44,23 @@ def append_event(
         "prev_hash": state.audit_head,
         **fields,
     }
+    # 事件链压缩（DOC-STORAGE-V2）：单字段序列化 >8KB 时替换为 sha256 摘要
+    # 占位（实证：run_started 内嵌全量 coverage_units 曾占快照 834KB）。
+    import hashlib as _hl
+    import json as _jev
+    for _k, _v in list(fields.items()):
+        try:
+            _blob = _jev.dumps(_v, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            continue
+        if len(_blob) > 8192:
+            event[_k] = {
+                "__compact__": {
+                    "sha256": _hl.sha256(_blob.encode("utf-8")).hexdigest(),
+                    "bytes": len(_blob),
+                    "count": len(_v) if hasattr(_v, "__len__") else None,
+                }
+            }
     event["hash"] = event_hash(event)
     state.history.append(event)
     if len(state.history) > MAX_HISTORY_EVENTS:

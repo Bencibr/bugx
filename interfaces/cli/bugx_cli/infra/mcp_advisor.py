@@ -448,6 +448,9 @@ def provision_targeted_mcp_runtime(root: Path, selected: set[str]) -> set[str]:
     requested = (selected & set(OPENCODE_MCP_PACKAGES)) - disabled
     if not requested:
         return set()
+    already_installed = requested & installed_runtime_servers()
+    if already_installed == requested:
+        return already_installed
     now = time.time()
     if os.environ.get("BUGX_MCP_FORCE_PROVISION", "").strip() not in {"1", "true", "yes"}:
         recent = _recent_failures(requested, now)
@@ -468,7 +471,7 @@ def provision_targeted_mcp_runtime(root: Path, selected: set[str]) -> set[str]:
             if str(engine) not in sys.path:
                 sys.path.insert(0, str(engine))
             spec = importlib.util.spec_from_file_location(
-                "bugx_project_init_mcp_probe", engine / "project_init.py",
+                "bugx_project_init_mcp_probe", engine / "runtime" / "project_init.py",
             )
             if spec is None or spec.loader is None:
                 return set()
@@ -916,20 +919,9 @@ def _is_attached_to_live_parent(entry: dict[str, object], live: set[int] | None)
 
 def _mcp_process_activity_age(state_root: Path, pid: int) -> float | None:
     """该 PID 自己发布的 session proof 距今秒数；无 proof 返回 None（视为遗弃）。"""
-    for name in ("mcp-session-proof-host.json", "mcp-session-proof-worker.json"):
-        path = state_root / name
-        try:
-            if path.is_symlink() or not path.is_file():
-                continue
-            payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeError, json.JSONDecodeError):
-            continue
-        if not isinstance(payload, dict) or payload.get("pid") != pid:
-            continue
-        updated_at = payload.get("updated_at")
-        if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool):
-            return max(0.0, time.time() - float(updated_at))
-    return None
+    from core.skills import mcp_session_proof
+
+    return mcp_session_proof.session_proof_activity_age(state_root, pid)
 
 
 def _claimed_process_pids(state_root: Path) -> set[int]:

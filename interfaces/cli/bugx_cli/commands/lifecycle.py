@@ -527,11 +527,14 @@ def _backup_tree_external(
         source = source.resolve()
     if not source.exists():
         return destination
-    destination.parent.mkdir(parents=True, exist_ok=True)
+    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if source.is_file():
         shutil.copy2(source, destination)
         destination.chmod(0o600)
         return destination
+    # 先按 0700 建好归档根再往里拷贝：旧实现 copytree 之后才遍历 chmod，
+    # 拷贝窗口内整个 ~/.bugx 备份按 umask 默认权限（0755/0644）对外可读。
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     # copytree 使用 symlinks=True 保留符号链接结构，不再因包含软链接报错；
     # dirs_exist_ok 允许与 P2-1 重定向的逐文件卸载备份合并到同一外部归档。
     shutil.copytree(
@@ -630,6 +633,10 @@ def _self_backup_root() -> Path:
     preferred = Path.home() / f".bugx-self-uninstall-backup-{time.time_ns()}"
     if os.name == "nt" and len(str(preferred)) + 220 >= 240:
         preferred = Path(tempfile.gettempdir()) / preferred.name
+    # 备份根含整份 ~/.bugx（凭据、账本、会话证明）。``resolve()`` 会先把符号
+    # 链接段折叠进目标，因此**解析后**再断言等于永不检验（旧实现的空转门）；
+    # 必须先断言未解析路径，再解析并复验（与 secure_atomic 的 pre/post 口径一致）。
+    _assert_no_symlink_components(preferred)
     base = preferred.resolve()
     _assert_no_symlink_components(base)
     return base
@@ -1877,6 +1884,13 @@ def _uninstall_dry_run_preview(
             seen.add(label)
             planned.append(label)
 
+    retained_paths = frozenset(
+        str(record.get("path"))
+        for item in installed
+        if isinstance(item, dict) and item.get("name") not in selected_names
+        for record in (item.get("files") if isinstance(item.get("files"), list) else [])
+        if isinstance(record, dict) and isinstance(record.get("path"), str)
+    )
     for item in installed:
         if not isinstance(item, dict) or item.get("name") not in selected_names:
             continue
@@ -1891,6 +1905,9 @@ def _uninstall_dry_run_preview(
             expected = record.get("sha256")
             if not isinstance(relative, str) or not isinstance(expected, str):
                 preserved.append(f"{relative or '<unknown>'}（清单缺少哈希）")
+                continue
+            if relative in retained_paths:
+                preserved.append(f"{relative}（仍由其它保留宿主使用）")
                 continue
             target = _safe_record_target(root, relative)
             if target.is_symlink():
@@ -2125,6 +2142,15 @@ def command_uninstall(args: argparse.Namespace) -> int:
         # .bugx（连同其中的 .bugx/backups）后这些备份仍然可恢复。
         uninstall_backup_dir = backup_root / "project-uninstall-backups"
 
+    # 其它**保留**宿主仍登记的路径（物理共用入口，例如 FunIDE 与 GitHub Copilot 共用
+    # .github/agents/bugx.agent.md）：卸载被选中宿主时不得删除这些文件。
+    retained_paths = frozenset(
+        str(record.get("path"))
+        for item in installed
+        if isinstance(item, dict) and item.get("name") not in selected_names
+        for record in (item.get("files") if isinstance(item.get("files"), list) else [])
+        if isinstance(record, dict) and isinstance(record.get("path"), str)
+    )
     removed: list[str] = []
     preserved: list[str] = []
     remaining: list[object] = []
@@ -2153,7 +2179,7 @@ def command_uninstall(args: argparse.Namespace) -> int:
                 or record.get("path") != ".agents/plugins/marketplace.json"
             ]
         for record in records:
-            _remove_owned_record(root, record, name, removed, preserved, uninstall_backup_dir, force=force)
+            _remove_owned_record(root, record, name, removed, preserved, uninstall_backup_dir, force=force, retained_paths=retained_paths)
         _remove_host_mcp_entries_for(
             root, name, removed, preserved, backup_dir=uninstall_backup_dir,
             remaining_mcp_hosts=remaining_mcp_hosts,
@@ -2289,7 +2315,7 @@ def command_uninstall(args: argparse.Namespace) -> int:
             adapter = known.get(name)
             if (adapter is not None and adapter.name in _SWEEPABLE_SKILL_ADAPTERS
                     and (global_engine_root() / "bugx.md").is_file()):
-                _sweep_unrecorded_host_entry(root, adapter, removed, preserved, uninstall_backup_dir, force=force)
+                _sweep_unrecorded_host_entry(root, adapter, removed, preserved, uninstall_backup_dir, force=force, retained_paths=retained_paths)
             else:
                 preserved.append(f"{name}（当前项目没有本版本安装记录，未删除宿主文件）")
 
@@ -2305,7 +2331,7 @@ def command_uninstall(args: argparse.Namespace) -> int:
                     remaining_mcp_hosts=remaining_mcp_hosts,
                 )
                 if (global_engine_root() / "bugx.md").is_file():
-                    _sweep_unrecorded_host_entry(root, adapter, removed, preserved, uninstall_backup_dir, force=force)
+                    _sweep_unrecorded_host_entry(root, adapter, removed, preserved, uninstall_backup_dir, force=force, retained_paths=retained_paths)
 
     if not args.purge_data and hosts_path.exists():
         _write_private_json(hosts_path, {
