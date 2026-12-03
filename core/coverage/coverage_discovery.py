@@ -1066,8 +1066,12 @@ def announce_feature_surface(root: Path, surfaces: list[dict[str, Any]]) -> None
         pass
 
 
-def extract_feature_surface(root: Path) -> list[dict[str, Any]]:
-    """提取工程中的业务特性切面与端点（Web API 路由、CLI 命令端点等）。"""
+def extract_feature_surface(root: Path, *, announce: bool = True) -> list[dict[str, Any]]:
+    """提取工程中的业务特性切面与端点（Web API 路由、CLI 命令端点等）。
+
+    ``announce=False`` 用于只读扫描方（如契约候选扫描）：端点事实照常返回，
+    但不写入活图谱，避免非覆盖流程产生隐藏状态写入。
+    """
     root = root.resolve()
     surfaces: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -1138,7 +1142,8 @@ def extract_feature_surface(root: Path) -> list[dict[str, Any]]:
                             "framework": fw,
                         })
 
-    announce_feature_surface(root, surfaces)
+    if announce:
+        announce_feature_surface(root, surfaces)
     return surfaces
 
 

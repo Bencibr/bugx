@@ -473,6 +473,33 @@ def confidence_calibration(runtime: dict | None = None) -> dict | None:
         "overconfident_warning": overconfident,
     }
 
+def _round_life_run_seconds(runtime: dict, round_no: object) -> tuple[float | None, int]:
+    """本轮命中的 life 活跃时长求和；无数据返回 None，绝不伪造 0。
+
+    ``life_runs`` 在 life 边界落盘，按 ``round_id`` 或 ``round_at_finish``
+    归属轮次。缺失/损坏的条目直接跳过；一条都没命中时视为未计量。
+    """
+    runs = runtime.get("life_runs")
+    if not isinstance(runs, list) or round_no is None:
+        return None, 0
+    total = 0.0
+    matched = 0
+    for item in runs:
+        if not isinstance(item, dict):
+            continue
+        if item.get("round_id") != round_no and item.get("round_at_finish") != round_no:
+            continue
+        elapsed = item.get("elapsed_seconds")
+        if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)):
+            continue
+        if elapsed < 0:
+            continue
+        total += float(elapsed)
+        matched += 1
+    if matched == 0:
+        return None, 0
+    return total, matched
+
 def efficiency_card(runtime: dict, round_result: dict) -> dict:
     """E3：轮级效率遥测——每命中耗时、token 成本与知识卡片利用率。"""
     credited = int(round_result.get("credited", 0) or 0)
@@ -497,12 +524,31 @@ def efficiency_card(runtime: dict, round_result: dict) -> dict:
     if token_method == "unmeasured":
         tokens = None
     context = runtime.get("lesson_context") or {}
+    life_active, life_runs_counted = _round_life_run_seconds(
+        runtime, round_result.get("round"),
+    )
+    timing = {
+        "wall_clock_seconds": round(duration, 3),
+        "life_active_seconds": (
+            round(life_active, 3) if life_active is not None else None
+        ),
+        "life_runs_counted": life_runs_counted,
+        # 并行度 = 各 life 活跃时长之和 / 墙钟。>1 表示本轮存在并行/重叠工作；
+        # 任一输入缺失时置空，避免把 0 当作真实并行度。
+        "parallelism_ratio": (
+            round(life_active / duration, 3)
+            if life_active is not None and life_active > 0 and duration > 0
+            else None
+        ),
+        "coverage": "life_runs" if life_active is not None else "unmeasured",
+    }
     card = {
         "round": round_result.get("round"),
         "credited": credited,
         "findings": round_result.get("findings", 0),
         "duration_seconds": round(duration, 3),
         "seconds_per_credited": round(duration / credited, 3) if credited else None,
+        "timing": timing,
         "token_count": tokens,
         "token_method": token_method,
         "tokens_per_credited": (
@@ -538,6 +584,13 @@ def print_post_intelligence(runtime: dict, round_result: dict) -> dict:
         f"P{card['lesson_cards_prefetched']}+T{card['tool_cards_prefetched']}"
         f"+I{card['incident_cards_prefetched']}"
     )
+    if card["timing"]["parallelism_ratio"] is not None:
+        print(
+            f"并行度：life 活跃 {card['timing']['life_active_seconds']}s / "
+            f"墙钟 {card['timing']['wall_clock_seconds']}s = "
+            f"{card['timing']['parallelism_ratio']}× "
+            f"（{card['timing']['life_runs_counted']} 个 life）"
+        )
     if calibration:
         print(
             f"校准：confirmed {calibration['confirmed']}"

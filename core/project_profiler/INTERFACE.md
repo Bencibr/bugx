@@ -12,10 +12,15 @@
 
 > **Notice**: Do NOT edit this section manually. Any drift will be rejected by `test_spec_consistency`.
 
+- **`CODE_ANALYSIS_MAX_BYTES`** (symbol)
+- **`CODE_ANALYSIS_MAX_FILES`** (symbol)
+- **`CODE_ANALYSIS_MAX_FILE_BYTES`** (symbol)
 - **`DEFAULT_BYTE_LIMIT`** (symbol)
+- **`DEFAULT_CONTENT_BUDGET_BYTES`** (symbol)
 - **`DEFAULT_FILE_LIMIT`** (symbol)
 - **`DETECTOR_VERSION`** (symbol)
 - **`DETECTOR_VERSION_BASE`** (symbol)
+- **`FINGERPRINT_SAMPLE_BYTES`** (symbol)
 - **`FORMS`** (symbol)
 #### `class HeuristicProfileClassifier` - DOC-200: 基于文件系统拓扑的主根系锚定与从属固件孤立特征自判器。
 - **Public Methods**:
@@ -48,12 +53,15 @@
 - **`def classify_profile(profile: Mapping[str, Any]) -> dict[str, Any]`** - Compile facts into the bounded action-facing classification object.
 - **`def compile_audit_strategy(profile: Mapping[str, Any]) -> dict[str, Any]`** - Compile classification facts into the small plan consumed by workers.
 - **`def compute_build_fingerprint(root: str | os.PathLike[str]) -> str`** - Hash a bounded set of build manifests using metadata-only stat records.
-- **`def detect_project_profile(root: str | os.PathLike[str], *, file_limit: int = DEFAULT_FILE_LIMIT, byte_limit: int = DEFAULT_BYTE_LIMIT, persist: bool = True, allow_llm: bool = True) -> dict[str, Any]`** - Detect a normalized ProjectProfile without executing project code.
+- **`def detect_project_profile(root: str | os.PathLike[str], *, file_limit: int = DEFAULT_FILE_LIMIT, byte_limit: int | None = None, content_budget: int = DEFAULT_CONTENT_BUDGET_BYTES, persist: bool = True, allow_llm: bool = True) -> dict[str, Any]`** - Detect a normalized ProjectProfile without executing project code.
+- **`def ensure_module_digests(ledger_path: str | os.PathLike[str], profile: Mapping[str, Any] | None = None) -> dict[str, Any]`** - Backfill module L0 rows for an existing profile generation.
 - **`def ensure_project_profile(ledger_path: str | os.PathLike[str], root: str | os.PathLike[str], *, producer_version: str = 'unknown', force: bool = False) -> tuple[dict[str, Any], bool]`** - Reuse a stable profile when inputs did not change; otherwise update it.
 - **`def export_project_profile(profile: Mapping[str, Any], output: str | os.PathLike[str]) -> None`** - Write a human/debug snapshot; SQLite remains the source of truth.
+- **`def load_module_digests(ledger_path: str | os.PathLike[str]) -> dict[str, Any]`** - Read module L0 digests only when they match the current profile generation.
 - **`def load_project_profile(ledger_path: str | os.PathLike[str]) -> dict[str, Any] | None`** - Read the single project-profile row from an already migrated ledger.
 - **`def routing_tags(profile: Mapping[str, Any]) -> dict[str, list[str]]`** - Return only the stable tags consumed by knowledge retrieval.
 - **`def save_project_profile(ledger_path: str | os.PathLike[str], profile: Mapping[str, Any], *, producer_version: str = 'unknown', revision: int | None = None) -> dict[str, Any]`** - Atomically upsert the project profile; knowledge hashes exclude this row.
+- **`def scan_project_files(root: str | os.PathLike[str], *, file_limit: int = DEFAULT_FILE_LIMIT, content_budget: int = DEFAULT_CONTENT_BUDGET_BYTES, sample_bytes: int = FINGERPRINT_SAMPLE_BYTES) -> ProfileFileScan`** - Inventory every file and spend content reads inside a bounded budget.
 - **`def wire_project_profile(profile: Mapping[str, Any]) -> dict[str, Any]`** - 按 DOC-057 设计项 4 生成云端看板用的紧凑投影。
 
 <!-- generated:end -->

@@ -8,8 +8,21 @@ from typing import Any
 PROFILE_SCHEMA_VERSION = 2
 DETECTOR_VERSION_BASE = "2"
 PROFILE_ROW_KEY = "project"
-DEFAULT_FILE_LIMIT = 4000
+# The project profile now uses a two-budget scan:
+#   - inventory: every file contributes path/extension signals (file_limit);
+#   - content: manifests are always read, other files are sampled within a
+#     bounded content budget so huge repositories stay usable.
+# DEFAULT_FILE_LIMIT is the inventory ceiling; DEFAULT_CONTENT_BUDGET_BYTES is
+# the total sample-read budget (not a hard project-size ceiling).
+DEFAULT_FILE_LIMIT = 100_000
 DEFAULT_BYTE_LIMIT = 16 * 1024 * 1024
+DEFAULT_CONTENT_BUDGET_BYTES = 64 * 1024 * 1024
+FINGERPRINT_SAMPLE_BYTES = 64 * 1024
+CODE_ANALYSIS_MAX_FILES = 4000
+# Files above this size are excluded from deep code metrics (not from
+# classification): a single generated 200 KB source file can dominate runtime.
+CODE_ANALYSIS_MAX_FILE_BYTES = 64 * 1024
+CODE_ANALYSIS_MAX_BYTES = 64 * 1024 * 1024
 MAX_MANIFEST_BYTES = 256 * 1024
 MAX_COMMANDS = 32
 MAX_EVIDENCE = 96

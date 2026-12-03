@@ -1,6 +1,6 @@
 # BugX Retrieval Engine (代码切片、拓扑与混合检索增强引擎)
 
-> **版本契约**: `0.1.9` | **所属分层**: `Layer 2: 分析、切片与探测引擎`
+> **版本契约**: `0.1.20` | **所属分层**: `Layer 2: 分析、切片与探测引擎`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 物理条目索引覆盖)
 
@@ -92,8 +92,10 @@ flowchart TD
 | `knowledge_sources.py` | 知识来源拓扑解析与分层范围路径映射 | `source_paths`, `path_for_source` |
 | `knowledge_sync.py` | 多项目/云端安全知识库增量双向同步与一致性校验 | `KnowledgeSyncError`, `sync_knowledge` |
 | `memory_store.py` | 嵌入向量与代码片段内存轻量级存储器，支持余弦相似度与元数据过滤 | `MemoryStore` |
+| `mental_model.py` | 仓库级心智模型的确定性聚合：本地 incident/review/tool_usage 的类别、签名与工具偏好（DOC-012） | `build_mental_model` |
 | `query_planner.py` | 检索查询规划器，将复杂的审计问题拆解为符号精确查找、语义向量检索与调用拓扑追踪 | `QueryPlanner` |
 | `rrf_engine.py` | 倒数排名融合（RRF）算法实现，将多路召回（关键词 + 语义 + 图拓扑）无量纲加权融合 | `rrf_score_fusion` |
+| `savings_ledger.py` | 进程会话级 token 节省账本，遵循每文件一次/单次 8 文件/无新文件不记账的诚实规则（DOC-011） | `SavingsLedger`, `record_retrieval_savings`, `savings_snapshot` |
 | `slice_extractor.py` | 代码依赖切片提取器，基于 AST 与污点传播抽取与漏洞相关的最小代码子集 | `SliceExtractor` |
 | `slice_normalizer.py` | 切片规范化器，去除注释冗余、规整缩进并对齐行号，降低 Token 开销 | `normalize_slice` |
 | `slice_spec.py` | 多语言切片规范规范定义（支持 Python, Go, C/C++, Java, JS/TS 等） | `SliceSpecification` |

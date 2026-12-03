@@ -46,6 +46,7 @@ flowchart TD
 | 文件名 | 职责与功能定位 | 关键类 / 函数 |
 | :--- | :--- | :--- |
 | `__init__.py` | Python 包初始化与核心模块符号导出 | `__all__` |
+| `contract_discovery.py` | 同仓 API 契约 provider/consumer 归一化与悬空调用候选扫描（DOC-011） | `discover_contracts`, `normalize_route`, `route_matches` |
 | `coverage_ai_review.py` | 利用大模型分析未覆盖逻辑，推导潜在漏洞场景与复核评审 | `apply_verdicts`, `write_review_packages` |
 | `coverage_backfill.py` | 自动补齐历史测试未覆盖区域，在 auto 模式下诚实回填计划字段 | `auto_backfill_rows` |
 | `coverage_bootstrap.py` | 覆盖率引擎启动引导，动态注入探针与追踪拦截器，初始化两阶段清单 | `CoverageBootstrapError`, `bootstrap`, `inspect` |

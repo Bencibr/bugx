@@ -266,7 +266,13 @@ def serve(
                         "prompts": {"listChanged": False},
                     },
                     "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-                    "instructions": "每个工具调用都立即返回；根据 next_action 继续，不要等待长连接结果。",
+                    "instructions": (
+                        "每个工具调用都立即返回；根据 next_action 继续，不要等待长连接结果。"
+                        "遍历顺序：先侦察（bugx_knowledge_route、bugx_harness_status、"
+                        "bugx_supervisor_status/gate/coverage），再按 next_action 定向取证；"
+                        "工具注解 readOnlyHint=true 表示该调用不写持久状态，可安全并发/重试；"
+                        "不要重复全量读取同一范围。"
+                    ),
                 }
             elif method in {"ping", "$/ping"}:
                 result = {}

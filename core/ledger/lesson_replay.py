@@ -22,6 +22,7 @@ import argparse
 import importlib.util
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -121,7 +122,9 @@ def evaluate(ledger_path: Path, cases_path: Path, *, limit: int = 6,
 
 
 def evaluate_gain(ledger_path: Path, *, limit: int = 6,
-                  token_budget: int = 1200, byte_budget: int = 9000) -> dict[str, Any]:
+                  token_budget: int = 1200, byte_budget: int = 9000,
+                  now: str | None = None,
+                  current_fingerprint: str | None = None) -> dict[str, Any]:
     """时序 holdout：incident 发生时，既有模式能否被签名检索命中。
 
     对每个绑定了 pattern 的 incident，只用 ``created_at`` 早于该 incident 的
@@ -130,6 +133,7 @@ def evaluate_gain(ledger_path: Path, *, limit: int = 6,
     这是检索层的知识增益代理指标；真实 Bug 发现率提升仍需独立 A/B 运行。
     """
     ledger = _ledger_module()
+    as_of = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
     incidents = [
         item for item in ledger.list_incidents(ledger_path)
         if item.get("pattern_id") and item.get("signature")
@@ -150,13 +154,15 @@ def evaluate_gain(ledger_path: Path, *, limit: int = 6,
         rows = ledger.retrieve(
             ledger_path, query=query, limit=limit,
             token_budget=token_budget, byte_budget=byte_budget,
-            created_before=moment,
+            created_before=moment, now=as_of,
+            current_fingerprint=current_fingerprint,
         )
         returned = [row.get("pattern_id") for row in rows if row.get("pattern_id")]
         baseline_rows = ledger.retrieve(
             ledger_path, query="", limit=limit,
             token_budget=token_budget, byte_budget=byte_budget,
-            created_before=moment,
+            created_before=moment, now=as_of,
+            current_fingerprint=current_fingerprint,
         )
         baseline_returned = [
             row.get("pattern_id") for row in baseline_rows if row.get("pattern_id")
@@ -169,15 +175,22 @@ def evaluate_gain(ledger_path: Path, *, limit: int = 6,
             signature_reciprocal.append(1.0 / (returned.index(target) + 1))
         if baseline_hit:
             baseline_hits += 1
+        usage = budget_summary(rows)
         evaluated.append({
             "incident_id": item["incident_id"], "pattern_id": target,
             "created_at": moment, "hit": hit, "baseline_hit": baseline_hit,
             "returned_pattern_ids": returned,
+            "tokens_estimate": usage["tokens"],
+            "bytes": usage["bytes"],
+            "token_method": usage["token_method"],
         })
     total = len(evaluated)
+    total_tokens = sum(item["tokens_estimate"] for item in evaluated)
+    total_bytes = sum(item["bytes"] for item in evaluated)
     return {
         "schema_version": 1,
         "evaluation": "temporal-knowledge-gain",
+        "as_of": as_of,
         "incidents_total": len(incidents),
         "evaluated": total,
         "pattern_not_yet_born": not_yet_born,
@@ -188,7 +201,114 @@ def evaluate_gain(ledger_path: Path, *, limit: int = 6,
         ) if signature_reciprocal else None,
         "baseline_hits": baseline_hits,
         "baseline_hit_rate": round(baseline_hits / total, 4) if total else None,
+        "tokens_total": total_tokens,
+        "bytes_total": total_bytes,
+        "tokens_per_hit": round(total_tokens / signature_hits, 2) if signature_hits else None,
+        "bytes_per_hit": round(total_bytes / signature_hits, 2) if signature_hits else None,
         "comparison_scope": "retrieval-level proxy at incident time; not an end-to-end bug-discovery A/B result",
+        "budget": {"limit": limit, "token_budget": token_budget, "byte_budget": byte_budget},
+        "cases": evaluated,
+    }
+
+
+def evaluate_freshness(ledger_path: Path, *, limit: int = 6,
+                       token_budget: int = 1200, byte_budget: int = 9000,
+                       now: str | None = None,
+                       current_fingerprint: str | None = None) -> dict[str, Any]:
+    """A/B the same incident set with base vs freshness scoring.
+
+    The gate is intentionally asymmetric: freshness may not lose more than
+    2pp of hit rate and may not reduce MRR. Cost is reported, never gated.
+    """
+    ledger = _ledger_module()
+    as_of = now or datetime.now(timezone.utc).isoformat(timespec="seconds")
+    incidents = [
+        item for item in ledger.list_incidents(ledger_path)
+        if item.get("pattern_id") and item.get("signature")
+    ]
+    evaluated: list[dict[str, Any]] = []
+    not_yet_born = 0
+    base_hits = fresh_hits = 0
+    base_rr = fresh_rr = 0.0
+    tokens_base = tokens_fresh = 0
+    for item in incidents:
+        moment = str(item["created_at"])
+        pattern = ledger.read_pattern(ledger_path, item["pattern_id"])
+        if pattern is None:
+            continue
+        if not ledger.created_not_after(pattern["created_at"], moment):
+            not_yet_born += 1
+            continue
+        query = " ".join([str(item["signature"]), str(item.get("summary") or "")])
+        target = item["pattern_id"]
+
+        def run(scoring: str) -> list[dict[str, Any]]:
+            return ledger.retrieve(
+                ledger_path, query=query, limit=limit,
+                token_budget=token_budget, byte_budget=byte_budget,
+                created_before=moment, now=as_of,
+                current_fingerprint=current_fingerprint, scoring=scoring,
+            )
+
+        base_rows = run("base")
+        fresh_rows = run("freshness")
+        base_returned = [row.get("pattern_id") for row in base_rows if row.get("pattern_id")]
+        fresh_returned = [row.get("pattern_id") for row in fresh_rows if row.get("pattern_id")]
+        base_hit = target in base_returned
+        fresh_hit = target in fresh_returned
+        base_hits += int(base_hit)
+        fresh_hits += int(fresh_hit)
+        if base_hit:
+            base_rr += 1.0 / (base_returned.index(target) + 1)
+        if fresh_hit:
+            fresh_rr += 1.0 / (fresh_returned.index(target) + 1)
+        base_usage = budget_summary(base_rows)
+        fresh_usage = budget_summary(fresh_rows)
+        tokens_base += base_usage["tokens"]
+        tokens_fresh += fresh_usage["tokens"]
+        evaluated.append({
+            "incident_id": item["incident_id"], "pattern_id": target,
+            "created_at": moment, "base_hit": base_hit, "freshness_hit": fresh_hit,
+            "stale_patterns": sum(1 for row in fresh_rows if row.get("stale")),
+            "tokens_base": base_usage["tokens"],
+            "tokens_freshness": fresh_usage["tokens"],
+        })
+    total = len(evaluated)
+    base_rate = round(base_hits / total, 4) if total else None
+    fresh_rate = round(fresh_hits / total, 4) if total else None
+    hit_delta = round(fresh_rate - base_rate, 4) if total else None
+    base_mrr = round(base_rr / total, 4) if total else None
+    fresh_mrr = round(fresh_rr / total, 4) if total else None
+    mrr_delta = round(fresh_mrr - base_mrr, 4) if total else None
+    return {
+        "schema_version": 1,
+        "evaluation": "freshness-ab",
+        "as_of": as_of,
+        "current_fingerprint": current_fingerprint,
+        "incidents_total": len(incidents),
+        "evaluated": total,
+        "pattern_not_yet_born": not_yet_born,
+        "base_hits": base_hits,
+        "freshness_hits": fresh_hits,
+        "base_hit_rate": base_rate,
+        "freshness_hit_rate": fresh_rate,
+        "hit_rate_delta": hit_delta,
+        "base_mrr": base_mrr,
+        "freshness_mrr": fresh_mrr,
+        "mrr_delta": mrr_delta,
+        "tokens_base": tokens_base,
+        "tokens_freshness": tokens_fresh,
+        "tokens_delta": tokens_fresh - tokens_base,
+        "gate": {
+            "hit_rate_delta_min": -0.02,
+            "mrr_delta_min": 0.0,
+            # 0 命中的 A/B 没有区分力：既不能判通过，也不能判失败。
+            "informative": (base_hits + fresh_hits) > 0 if total else False,
+            "passed": (
+                hit_delta >= -0.02 and mrr_delta >= 0.0
+            ) if total and (base_hits + fresh_hits) > 0 else None,
+        },
+        "comparison_scope": "retrieval-level; not an end-to-end bug-discovery A/B result",
         "budget": {"limit": limit, "token_budget": token_budget, "byte_budget": byte_budget},
         "cases": evaluated,
     }
@@ -245,14 +365,23 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--byte-budget", type=int, default=9000)
     parser.add_argument("--holdout-mod", type=int, default=5)
     parser.add_argument("--holdout-remainder", type=int, default=0)
-    parser.add_argument("--mode", choices=("cases", "gain", "tools"), default="cases",
-                        help="cases=模式检索回放；gain=incident 时序 holdout；tools=工具经验回放")
+    parser.add_argument("--mode", choices=("cases", "gain", "freshness", "tools"), default="cases",
+                        help="cases=模式检索回放；gain=incident 时序 holdout；freshness=新鲜度 A/B；tools=工具经验回放")
+    parser.add_argument("--now", help="固定评估时刻（ISO8601），默认当前 UTC 秒")
+    parser.add_argument("--current-fingerprint", help="当前项目 source_fingerprint")
     args = parser.parse_args(argv)
     try:
         if args.mode == "gain":
             payload: dict[str, Any] = evaluate_gain(
                 args.ledger, limit=args.limit,
                 token_budget=args.token_budget, byte_budget=args.byte_budget,
+                now=args.now, current_fingerprint=args.current_fingerprint,
+            )
+        elif args.mode == "freshness":
+            payload = evaluate_freshness(
+                args.ledger, limit=args.limit,
+                token_budget=args.token_budget, byte_budget=args.byte_budget,
+                now=args.now, current_fingerprint=args.current_fingerprint,
             )
         elif args.mode == "tools":
             payload = evaluate_tools(args.ledger, _cases(args.cases), limit=4)

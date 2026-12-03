@@ -502,7 +502,10 @@ def commit_boundary(runtime: dict, round_result: dict, *, final: bool) -> tuple[
         + (f" Life {runtime.get('lifecycle_cycles_completed', 0)}" if boundary == "life" else "")
     )
     startup_dirty = [
-        str(item) for item in (runtime.get("startup_git_dirty_paths") or [])
+        str(item)
+        for item in (
+            (runtime.get("startup_git_state") or {}).get("dirty_paths") or []
+        )
         if isinstance(item, str) and item
     ]
     touched_files = [

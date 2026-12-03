@@ -36,8 +36,9 @@
   - `persist(self, state: RunState) -> None`
   - `read(self) -> RunState`
   - `read_backup(self) -> RunState`
-  - `read_primary(self) -> RunState`
+  - `read_primary(self, *, migrate_legacy_fence: bool = True) -> RunState`
   - `revision_path(self) -> Path`
+  - `write_coverage_generation(self, state: RunState) -> str`
 
 #### `class Status(str, Enum)` - Supervisor 对外暴露的明确状态。
 
@@ -45,10 +46,22 @@
 - **Public Methods**:
   - `__init__(self, workspace_root: str | os.PathLike[str], budget: RunBudget | None = None, *, state_path: str | os.PathLike[str] | None = None, clock: Callable[[], float] | None = None, mono_clock: Callable[[], float] | None = None, coverage_ledger_path: str | os.PathLike[str] | None = None) -> None`
   - `budget(self) -> RunBudget`
+  - `check_peer_barrier(self, *, current_host_id: str | None = None) -> dict[str, object]`
   - `decision_snapshot(self) -> dict[str, object]`
+  - `detach_host(self, *, host_id: str, reason: str = 'detached') -> dict[str, object]`
+  - `enqueue_merge(self, *, lease_id: str, worker_id: str, worktree_path: str | Path, worktree_branch: str, base_head: str, finding_ids: Sequence[str] = (), verify_command: Sequence[str] | None = None, owner_host_id: str | None = None, session_id: str | None = None, request_id: str | None = None, max_attempts: int = 3, artifact_root: str | None = None) -> dict[str, object]`
   - `fail(self, reason: str, *, expected_revision: int | None = None) -> RunState`
   - `fix_finding_severity(self, *, finding: str, severity: str, reason: str | None = None, expected_revision: int | None = None) -> dict[str, object]`
+  - `land_integration_branch(self, *, integration_branch: str | None = None, cleanup_integration: bool = True) -> dict[str, object]`
+  - `merge_queue_status(self) -> dict[str, object]`
+  - `poll_snapshot(self, since_revision: int, *, refresh_ttl: float = 10.0) -> dict[str, object] | None`
+  - `process_merge_queue(self, *, session_id: str | None = None, integration_branch: str | None = None, derived_hotspot_paths: Sequence[str] | None = None, allow_hotspot_direct: bool = False, hotspot_regenerator: Any = None, verify_timeout_seconds: float = 120.0, cleanup_merged_worktree: bool = True) -> dict[str, object]`
+  - `project_file_leases(self, *, scavenge: bool = True) -> dict[str, object]`
+  - `pull_units_for_host(self, *, host_id: str, max_concurrency: int = 4, lease_seconds: float | None = None, worker_prefix: str | None = None, host_kind: str = 'mcp-host', entrypoint: str | None = None, preferred_domain: str | None = None, cluster_by_domain: bool = True, write_access: bool | None = None, isolate_worktree: bool = False) -> dict[str, object]`
   - `recover(self, reset_worker_attempts: bool = False) -> RunState`
+  - `release_settlement(self, *, host_id: str, completed: bool, reason: str = '') -> dict[str, object] | None`
+  - `request_settlement(self, *, host_id: str, drain_timeout_seconds: float | None = None) -> dict[str, object]`
+  - `seal_lifecycle(self, *, outcome: str, stop_reason: str | None = None, report_path: str | None = None, expected_revision: int | None = None, force: bool = False) -> dict[str, object]`
   - `start(self, *, life_score: float = 1.0, coverage_units: Sequence[str] = (), run_id: str | None = None, project_id: str | None = None, session_id: str | None = None, round_id: str | None = None, life_id: str | None = None, plan_hash: str | None = None, life_kind: str = 'mine') -> RunState`
   - `start_graph(self, *, graph_id: str, goal: str, origin_root: str, snapshot_digest: str, tasks: Sequence[GraphTask | Mapping[str, object]], expected_revision: int | None = None) -> GraphRun`
   - `status(self) -> RunState`
@@ -61,7 +74,7 @@
 - **`def adaptive_lease_seconds(state: RunState) -> float`** - 按**观测到的执行耗时**推导租约长度，替代写死的 1800s。
 - **`append_event`** (symbol)
 - **`def apply_status_budget(state: RunState, now: float) -> None`** - Apply status-query budget gates after the caller refreshes leases.
-- **`def assert_target_fingerprint(workspace_root: Path, expected_fingerprint: str | None, state: RunState, now: float) -> None`** - Reject work against a changed source/coverage target.
+- **`def assert_target_fingerprint(workspace_root: Path, expected_fingerprint: str | None, state: RunState, now: float, *, scoped_units: Iterable[str] | None = None) -> None`** - Reject work against a changed source/coverage target.
 - **`def attach_evidence_receipts(findings: list[dict[str, object]], evidence: Mapping[str, Mapping[str, object]] | None) -> None`** - F1'（Round7 审计条件一）：checkpoint 摄入侧 receipt 关联管道。
 - **`module audit_supervisor`** - 外部 Supervisor：用独立预算协调并发 bugx worker。
 - **`def claimed_units_this_round(state: RunState) -> set[str]`** - Round-scoped duplicate guard for ``claim``.

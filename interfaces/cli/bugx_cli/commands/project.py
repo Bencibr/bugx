@@ -156,7 +156,7 @@ def command_project(args: argparse.Namespace) -> int:
             profile = project_profile.detect_project_profile(root)
             from core.cloud_sync import cloud_client
             client = cloud_client.CloudClient()
-            if not client or not client.is_authenticated():
+            if not client or not client.cred.is_authenticated():
                 if as_json:
                     print(json.dumps({"status": "unauthenticated", "error": "未登录云端，请先运行 bugx auth login"}, ensure_ascii=False, indent=2))
                     return 1
@@ -196,8 +196,50 @@ def command_project(args: argparse.Namespace) -> int:
             _save_project_binding(
                 root, pid, identity["slug"], identity["project_key"], account_id,
             )
+            # 本地账本与云端保持一致：有账本时落盘本次检测结果，后续同步/
+            # 启动都复用同一份画像，避免 project sync 成功后本地仍缓存退化扫描。
+            # 尚未执行 bugx init 的目录允许直接上传，不因本地落盘失败阻断同步。
+            if ledger_path.with_suffix(".sqlite3").is_file():
+                try:
+                    profile = project_profile.save_project_profile(
+                        ledger_path, profile, producer_version=__version__,
+                    )
+                except Exception:
+                    pass
             # DOC-057 设计项 4：云端只接收紧凑投影，完整 profile 留在本地。
-            res = client.put_project_profile(pid, project_profile.wire_project_profile(profile))
+            payload = project_profile.wire_project_profile(profile)
+            operation_id = f"profile-{profile.get('profile_hash', 'unknown')}"
+            force = bool(getattr(args, "force", False))
+            remote = client.get_project_profile(pid)
+            base_revision = 0
+            if remote.ok:
+                remote_data = client._data(remote)
+                remote_hash = str(remote_data.get("profile_hash") or "")
+                if remote_hash and remote_hash == profile.get("profile_hash"):
+                    if as_json:
+                        print(json.dumps({"status": "ok", "project_id": pid, "synced": True, "detail": "项目画像已是最新"}, ensure_ascii=False, indent=2))
+                    else:
+                        print(f"[bugx project] ✓ 项目画像已是最新 (Project ID: {pid})")
+                    return 0
+                base_revision = int(remote_data.get("profile_revision") or remote_data.get("revision") or 0)
+            elif remote.status not in {404, 405}:
+                raise ValueError(f"云端画像读取失败 code={remote.status} {remote.error}")
+            res = client.put_project_profile(
+                pid, payload, base_revision=base_revision, operation_id=operation_id,
+                force=force,
+            )
+            if not res.ok and res.status == 409:
+                latest = client.get_project_profile(pid)
+                if not latest.ok:
+                    raise ValueError(f"画像冲突后重读失败 code={latest.status} {latest.error}")
+                latest_data = client._data(latest)
+                latest_revision = int(latest_data.get("profile_revision") or latest_data.get("revision") or 0)
+                res = client.put_project_profile(
+                    pid, payload, base_revision=latest_revision, operation_id=operation_id,
+                    force=force,
+                )
+            if not res.ok:
+                raise ValueError(f"云端画像写入失败 code={res.status} {res.error}")
             if as_json:
                 print(json.dumps({"status": "ok", "project_id": pid, "synced": True, "result": res.data}, ensure_ascii=False, indent=2))
             else:

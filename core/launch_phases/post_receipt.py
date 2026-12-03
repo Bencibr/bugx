@@ -6,7 +6,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -18,6 +17,11 @@ from core.launch_phases.common import (
     resolve_project_root,
     uses_project_layout,
     bugx_paths,
+)
+from core.launch_phases.git_state import (
+    capture_git_state,
+    split_runtime_state_paths,
+    worktree_digest,
 )
 from core.launch_phases.session_runtime import (
     append_runtime_event,
@@ -43,6 +47,7 @@ _PROJECT_ARTIFACT_ALIASES = {
     "bugx-life.json": "life.json",
 }
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_GIT_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
 _COMPLETE_OUTCOMES = frozenset({"COMPLETE", "COMPLETE_WITH_FINDINGS"})
 _INCOMPLETE_OUTCOMES = frozenset({"INCOMPLETE", "BLOCKED"})
@@ -150,6 +155,75 @@ def _verify_receipt_before_publish(staged_path: Path) -> None:
         raise ValueError(f"验收收据暂存自检失败: {verification.get('reason')}")
 
 
+def build_source_binding(runtime: dict, root: Path, end_state: dict) -> dict[str, Any]:
+    """Build the DOC-013 source binding block for an acceptance receipt."""
+    start = runtime.get("startup_git_state")
+    start = start if isinstance(start, dict) else {}
+    start_scan = str(start.get("scan") or "unavailable")
+    start_capture = start_scan
+    if start_scan == "ok":
+        start_capture = "resumed" if start.get("resumed") else "ok"
+    start_head = str(start.get("head")) if start.get("head") else None
+    start_dirty_raw = start.get("dirty_paths") if start_scan == "ok" else None
+    end_scan = str(end_state.get("scan") or "error")
+    end_dirty_raw = end_state.get("dirty_paths") if end_scan == "ok" else None
+    start_source, _start_runtime = split_runtime_state_paths(root, start_dirty_raw)
+    end_source, runtime_state = split_runtime_state_paths(root, end_dirty_raw)
+    evidence_names = set(ACCEPTANCE_ARTIFACT_KEYS) | {
+        "acceptance-evidence-receipt.json",
+    }
+
+    def _split_evidence(paths: list[str]) -> tuple[list[str], list[str]]:
+        source: list[str] = []
+        evidence: list[str] = []
+        for rel in paths:
+            (evidence if Path(rel).name in evidence_names else source).append(rel)
+        return source, evidence
+
+    start_source, start_evidence = _split_evidence(start_source)
+    end_source, end_evidence = _split_evidence(end_source)
+    runtime_state = sorted(set(runtime_state) | set(start_evidence) | set(end_evidence))
+    if start_dirty_raw is None or end_dirty_raw is None:
+        new_dirty: list[str] | None = None
+    else:
+        new_dirty = sorted(set(end_source) - set(start_source))
+    digest: str | None = None
+    digest_status = "ok"
+    if new_dirty:
+        digest, digest_status = worktree_digest(root, new_dirty)
+    head_end = end_state.get("head") or None
+    if start_head and head_end:
+        head_drift = "none" if start_head == head_end else "advanced"
+    else:
+        head_drift = "unknown"
+    if not head_end:
+        status = "unknown"
+    elif end_scan != "ok" or start_capture not in {"ok", "resumed"}:
+        status = "partial"
+    elif new_dirty:
+        status = "dirty_declared"
+    else:
+        status = "bound"
+    return {
+        "schema": 1,
+        "kind": "acceptance",
+        "repo_root": end_state.get("repo_root") or start.get("repo_root"),
+        "head_start": start_head,
+        "start_capture": start_capture,
+        "dirty_start": start_source if start_dirty_raw is not None else None,
+        "dirty_end": end_source if end_dirty_raw is not None else None,
+        "new_dirty_paths": new_dirty,
+        "runtime_state_paths": runtime_state,
+        "dirty_scan_end": end_scan,
+        "head_drift": head_drift,
+        "commit_policy": runtime.get("commit_policy"),
+        "commit_status": runtime.get("commit_status"),
+        "worktree_digest": digest,
+        "worktree_digest_status": digest_status,
+        "status": status,
+    }
+
+
 def write_acceptance_receipt(runtime: dict, outcome: str) -> Path | None:
     """原子固化标准化验收凭证收据 (DOC-154 / AGENTS.md 第 6 完成门)。"""
     try:
@@ -176,21 +250,9 @@ def write_acceptance_receipt(runtime: dict, outcome: str) -> Path | None:
         state_dir.mkdir(parents=True, exist_ok=True)
         receipt_path = state_dir / "acceptance-evidence-receipt.json"
 
-        # Git Commit
-        commit_hash = "unknown"
-        try:
-            res = subprocess.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=str(root),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            if res.returncode == 0 and res.stdout.strip():
-                commit_hash = res.stdout.strip()
-        except Exception:
-            pass
+        # Git state (DOC-013): read-only end snapshot for source binding.
+        git_state = capture_git_state(root)
+        commit_hash = git_state.get("head") or "unknown"
 
         # Engine Version
         engine_version = "unknown"
@@ -271,8 +333,9 @@ def write_acceptance_receipt(runtime: dict, outcome: str) -> Path | None:
         )
 
         base_json_fn = _get_pp_attr("baseline_json", baseline_json)
+        source_binding = build_source_binding(runtime, root, git_state)
         receipt_data = {
-            "receipt_version": "1.0",
+            "receipt_version": "1.1",
             "timestamp": time.time(),
             "git_commit": commit_hash,
             "engine_version": engine_version,
@@ -288,6 +351,7 @@ def write_acceptance_receipt(runtime: dict, outcome: str) -> Path | None:
             "fix_mode": (base_json_fn() or {}).get("mode", "auto"),
             "coverage_debt_units": debt_units,
             "coverage_complete": coverage_complete,
+            "source_binding": source_binding,
             "artifact_hashes": artifact_hashes,
             "round_delta": {
                 "lifecycle_cycles_completed": runtime.get("lifecycle_cycles_completed", 0),
@@ -383,7 +447,48 @@ class ReceiptVerificationResult(tuple):
         return default
 
 
-def verify_acceptance_receipt(receipt_path: Path) -> ReceiptVerificationResult:
+def validate_source_binding(data: Mapping[str, Any]) -> str | None:
+    """Validate the DOC-013 source binding block; return an error or None."""
+    binding = data.get("source_binding")
+    if not isinstance(binding, dict):
+        return "缺少 source_binding"
+    if binding.get("schema") != 1:
+        return "source_binding.schema 必须为 1"
+    kind = binding.get("kind")
+    if kind not in ("acceptance", "index"):
+        return "source_binding.kind 必须是 acceptance/index"
+    status = binding.get("status")
+    if status not in ("bound", "dirty_declared", "partial", "unknown"):
+        return "source_binding.status 非法"
+    new_dirty = binding.get("new_dirty_paths")
+    runtime_paths = binding.get("runtime_state_paths")
+    if not isinstance(runtime_paths, list):
+        return "source_binding.runtime_state_paths 必须是数组"
+    if isinstance(new_dirty, list) and set(new_dirty) & set(runtime_paths):
+        return "source_binding.new_dirty_paths 与 runtime_state_paths 不得重叠"
+    outcome = str(data.get("outcome") or "").strip().upper()
+    if outcome in _COMPLETE_OUTCOMES:
+        if status not in ("bound", "dirty_declared"):
+            return f"COMPLETE 收据的 source_binding.status 不能是 {status!r}"
+        if binding.get("dirty_scan_end") != "ok":
+            return "COMPLETE 收据要求 dirty_scan_end=ok"
+        if kind == "acceptance" and binding.get("start_capture") not in ("ok", "resumed"):
+            return "COMPLETE 收据要求起点快照可用"
+        if status == "bound" and new_dirty != []:
+            return "bound 收据的 new_dirty_paths 必须为空数组"
+        if status == "dirty_declared":
+            if not isinstance(new_dirty, list) or not new_dirty:
+                return "dirty_declared 收据的 new_dirty_paths 必须非空"
+            if binding.get("worktree_digest_status") not in (
+                "ok", "skipped_bounds", "skipped_missing", "skipped_non_file",
+            ):
+                return "dirty_declared 收据的 worktree_digest_status 非法"
+    return None
+
+
+def verify_acceptance_receipt(
+    receipt_path: Path, expected_head: str | None = None,
+) -> ReceiptVerificationResult:
     """校验标准化验收凭证收据完整性与 SHA-256 哈希 (DOC-154)。"""
     if receipt_path.is_symlink() or not receipt_path.is_file():
         return ReceiptVerificationResult(False, f"收据文件不存在或不是普通文件: {receipt_path}")
@@ -391,8 +496,20 @@ def verify_acceptance_receipt(receipt_path: Path) -> ReceiptVerificationResult:
         data = json.loads(read_acceptance_artifact(receipt_path).decode("utf-8"))
         if not isinstance(data, dict):
             return ReceiptVerificationResult(False, "收据必须是 JSON 对象")
-        if not data.get("git_commit") or data.get("git_commit") == "unknown":
-            return ReceiptVerificationResult(False, "缺少有效的 Git Commit 证据")
+        if str(data.get("receipt_version") or "") != "1.1":
+            return ReceiptVerificationResult(
+                False, "旧收据版本请重建（要求 receipt_version=1.1）",
+            )
+        git_commit = str(data.get("git_commit") or "")
+        if not _GIT_SHA_RE.fullmatch(git_commit):
+            return ReceiptVerificationResult(
+                False, "git_commit 必须是 40/64 位小写十六进制",
+            )
+        if expected_head is not None and git_commit != str(expected_head):
+            return ReceiptVerificationResult(
+                False,
+                f"收据绑定 {git_commit[:8]}，当前树期望 {str(expected_head)[:8]}",
+            )
         engine_version = str(data.get("engine_version") or "")
         if not engine_version or engine_version == "unknown":
             return ReceiptVerificationResult(False, "缺少有效的 Engine Version 声明")
@@ -403,6 +520,9 @@ def verify_acceptance_receipt(receipt_path: Path) -> ReceiptVerificationResult:
                 f"当前为 {engine_version!r}——收据无法自证是哪个引擎版本产出的",
             )
         validate_receipt_outcome(data)
+        binding_error = validate_source_binding(data)
+        if binding_error:
+            return ReceiptVerificationResult(False, binding_error)
         hashes = validate_acceptance_artifact_hashes(data.get("artifact_hashes"))
 
         located: dict[str, Path] = {}

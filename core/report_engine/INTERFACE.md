@@ -36,6 +36,7 @@
 - **Public Methods**:
   - `from_dict(cls, data: Dict[str, Any]) -> ReportDataBundle`
   - `from_eval_dir(cls, eval_dir: Path | str) -> ReportDataBundle`
+  - `from_project(cls, root: Path | str, *, eval_dir: Path | str | None = None) -> ReportDataBundle`
   - `to_dict(self) -> Dict[str, Any]`
 
 #### `class VisualDeliveryReportBuilder` - 高颜值现代化技术交付报告构建器。
@@ -45,12 +46,19 @@
   - `render_markdown(self) -> str`
 
 #### `class VulnerabilityFinding` - 已裁决并经过 PoC 验证的安全漏洞发现项。
+- **Public Methods**:
+  - `cve_display(self) -> str`
+  - `cvss_display(self) -> str`
+  - `cvss_vector_display(self) -> str`
+  - `from_supervisor(cls, finding: Dict[str, Any], *, project_name: str = '') -> 'VulnerabilityFinding'`
+  - `patch_display(self) -> str`
+  - `poc_display(self) -> str`
 
 - **`def export_pdf(bundle: ReportDataBundle, out_path: Path | str, report_type: str = 'formal') -> Path`** - 导出高保真 PDF 安全报告文件。
 - **`module finding_report`** - 校验并导出 BugX 发现，支持 JSON、Markdown、SARIF 和 DefectDojo。
 - **`module report_client`** - 测试结论匿名上报客户端 —— 网络请求的单一封装点。
 - **`module report_share`** - 运行结论分享流程：把一次已完成的测试运行，汇总成一条匿名上报到后端。
-- **`def start_report_server(bundle: ReportDataBundle, host: str = '127.0.0.1', port: int = 8080, run_once: bool = False) -> tuple[socketserver.TCPServer, threading.Thread]`** - 启动轻量后台报告 Web 服务器。
+- **`def start_report_server(bundle: ReportDataBundle, host: str = '127.0.0.1', port: int = 8080, run_once: bool = False, allowed_origins: Optional[Sequence[str]] = None) -> tuple[socketserver.TCPServer, threading.Thread]`** - 启动带逐实例认证与浏览器请求策略的轻量后台报告 Web 服务器。
 - **`module web_conformance`** - BugX Web 标准合规基线。
 
 <!-- generated:end -->

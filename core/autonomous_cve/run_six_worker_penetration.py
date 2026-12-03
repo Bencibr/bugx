@@ -28,6 +28,8 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from core.infra.build_info import resolve_base_version  # noqa: E402
+
 
 @dataclass(frozen=True)
 class WorkerExecutionReceipt:
@@ -302,7 +304,7 @@ def run_six_worker_penetration(
     aggregate_kill_rate = round(total_killed / total_probes, 4) if total_probes > 0 else 0.0
 
     master_receipt = {
-        "version": os.environ.get("BUGX_VERSION", "0.1.1"),
+        "version": resolve_base_version(),
         "schema_version": "bugx-penetration-audit/v1",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "orchestrator": {

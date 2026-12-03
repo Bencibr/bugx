@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping
 from urllib.parse import quote
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 DEFAULT_LEDGER = Path(".bugx/knowledge/lesson-ledger.json")
 
 
@@ -126,7 +126,8 @@ CARD_LIMITS = {
 SCHEMA = """
 CREATE TABLE patterns(pattern_id TEXT PRIMARY KEY,category TEXT,title TEXT,root_cause TEXT,
  reflection TEXT,status TEXT,superseded_by TEXT,created_at TEXT,updated_at TEXT,last_used_at TEXT,
- use_count INTEGER,hit_count INTEGER,miss_count INTEGER,false_positive_count INTEGER,rejected_count INTEGER);
+ use_count INTEGER,hit_count INTEGER,miss_count INTEGER,false_positive_count INTEGER,rejected_count INTEGER,
+ source_fingerprint TEXT);
 CREATE TABLE probes(pattern_id TEXT,kind TEXT,value TEXT,ordinal INTEGER,PRIMARY KEY(pattern_id,kind,value));
 CREATE TABLE aliases(pattern_id TEXT,alias TEXT,PRIMARY KEY(pattern_id,alias));
 CREATE TABLE sources(pattern_id TEXT,source_ref TEXT,PRIMARY KEY(pattern_id,source_ref));
@@ -168,6 +169,11 @@ CREATE TABLE project_profile(project_key TEXT PRIMARY KEY,schema_version INTEGER
  profile_json TEXT NOT NULL,classification_json TEXT NOT NULL,profile_hash TEXT NOT NULL,
  source_fingerprint TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,
  updated_at TEXT NOT NULL,producer_version TEXT NOT NULL);
+CREATE TABLE project_modules(project_key TEXT NOT NULL,module_path TEXT NOT NULL,
+ digest_version INTEGER NOT NULL,l0 TEXT NOT NULL,file_count INTEGER NOT NULL,
+ code_file_count INTEGER NOT NULL,languages TEXT NOT NULL,source_fingerprint TEXT NOT NULL,
+ revision INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(project_key,module_path));
+CREATE INDEX idx_incidents_signature ON incidents(signature);
 """
 
 
@@ -513,10 +519,29 @@ def ensure_schema(c: sqlite3.Connection, *, migrate: bool = False) -> None:
     version = int(row[0])
     if version == SCHEMA_VERSION:
         return
-    if not migrate or version not in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}:
+    if not migrate or version not in {2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}:
         raise LessonLedgerError(f"SQLite schema_version={version}，请显式执行 lesson migrate")
     c.execute("BEGIN IMMEDIATE")
     try:
+        if version == 14:
+            columns = {row[1] for row in c.execute("PRAGMA table_info(patterns)")}
+            if "source_fingerprint" not in columns:
+                c.execute("ALTER TABLE patterns ADD COLUMN source_fingerprint TEXT")
+            execute_script(c, """
+            CREATE TABLE IF NOT EXISTS project_modules(project_key TEXT NOT NULL,module_path TEXT NOT NULL,
+             digest_version INTEGER NOT NULL,l0 TEXT NOT NULL,file_count INTEGER NOT NULL,
+             code_file_count INTEGER NOT NULL,languages TEXT NOT NULL,source_fingerprint TEXT NOT NULL,
+             revision INTEGER NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(project_key,module_path));
+            CREATE INDEX IF NOT EXISTS idx_incidents_signature ON incidents(signature);
+            """)
+            c.execute(
+                "UPDATE meta SET value=? WHERE key='schema_version'",
+                (str(SCHEMA_VERSION),),
+            )
+            record_event(c, "schema-migrated", {"from": version, "to": SCHEMA_VERSION})
+            _sync_table_digests(c)
+            c.execute("COMMIT")
+            return
         if version == 13:
             columns = {row[1] for row in c.execute("PRAGMA table_info(incidents)")}
             if "finding_fingerprint" not in columns:
@@ -660,9 +685,10 @@ def refresh_materialized_views(c: sqlite3.Connection, key: str) -> None:
 
 def insert_pattern(c: sqlite3.Connection, p: Mapping[str, Any]) -> None:
     from .patterns import CARD_FIELDS
-    c.execute("INSERT INTO patterns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", tuple(p[x] for x in (
+    c.execute("INSERT INTO patterns VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", tuple(p[x] for x in (
         "pattern_id","category","title","root_cause","reflection","status","superseded_by",
-        "created_at","updated_at","last_used_at","use_count","hit_count","miss_count","false_positive_count","rejected_count")))
+        "created_at","updated_at","last_used_at","use_count","hit_count","miss_count","false_positive_count","rejected_count",
+        "source_fingerprint")))
     for kind, values in (
         ("probe", p["probes"]),
         ("negative_control", p["negative_controls"]),

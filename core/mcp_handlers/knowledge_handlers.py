@@ -8,6 +8,7 @@ import json
 from typing import Any, Mapping
 
 from core.retrieval import knowledge_sources
+from core.retrieval import savings_ledger
 from core.governance import untrusted_envelope
 
 from .base import (
@@ -48,6 +49,93 @@ def _route_values(context: Mapping[str, object], field: str) -> list[str]:
             if isinstance(item, str) and item.strip() and item.strip() not in values:
                 values.append(item.strip()[:96])
     return values[:8]
+
+
+_PREFLIGHT_TOKEN_CAP = 1050
+_PREFLIGHT_MODULE_LIMIT = 8
+
+
+def _project_ledger_path(service: Any) -> str:
+    return service._scope().knowledge_seed
+
+
+def _project_fingerprint(service: Any) -> str | None:
+    try:
+        from core.project_profiler import storage as profiler_storage
+
+        profile = profiler_storage.load_project_profile(_project_ledger_path(service))
+        fingerprint = profile.get("source_fingerprint") if profile else None
+        return fingerprint if isinstance(fingerprint, str) and fingerprint else None
+    except Exception:
+        return None
+
+
+def _payload_tokens(value: object) -> int:
+    from core.governance.token_budget import estimate_tokens
+
+    payload = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+    return int(estimate_tokens(payload)[0])
+
+
+def _repo_context(service: Any) -> dict[str, object]:
+    """Bounded, deterministic orientation for preflight (DOC-012)."""
+    from core.project_profiler import storage as profiler_storage
+    from core.retrieval import mental_model
+
+    ledger_path = _project_ledger_path(service)
+    try:
+        modules = profiler_storage.load_module_digests(ledger_path)
+    except Exception as exc:
+        modules = {"status": "unavailable", "reason": type(exc).__name__, "modules": []}
+    try:
+        model = mental_model.build_mental_model(ledger_path)
+    except Exception as exc:
+        model = {
+            "status": "insufficient_data", "reason": type(exc).__name__,
+            "basis": {"incidents": 0, "reviews": 0, "patterns": 0, "tool_records": 0},
+            "categories": [], "recurring_signatures": [], "tool_preferences": [],
+            "truncated": False,
+        }
+    module_items = [
+        {"module": str(item.get("module") or ""), "l0": str(item.get("l0") or "")}
+        for item in list(modules.get("modules") or [])[:_PREFLIGHT_MODULE_LIMIT]
+        if item.get("module")
+    ]
+    return {
+        "status": modules.get("status") or "unavailable",
+        "as_of_revision": modules.get("as_of_revision"),
+        "module_map": module_items,
+        "mental_model": model,
+        "truncated": bool(modules.get("truncated"))
+        or len(modules.get("modules") or []) > _PREFLIGHT_MODULE_LIMIT,
+    }
+
+
+def _shrink_preflight(result: dict[str, object]) -> dict[str, object]:
+    """Deterministic budget trimming: model details, lessons, then module map."""
+    context = result.get("repo_context")
+    if not isinstance(context, dict):
+        return result
+    model = context.get("mental_model")
+    model = model if isinstance(model, dict) else {}
+
+    def over() -> bool:
+        return _payload_tokens(result) > _PREFLIGHT_TOKEN_CAP
+
+    for key in ("recurring_signatures", "categories", "tool_preferences"):
+        while over() and isinstance(model.get(key), list) and model[key]:
+            model[key].pop()
+            context["truncated"] = True
+    while over() and isinstance(result.get("lessons"), list) and result["lessons"]:
+        result["lessons"].pop()
+        context["truncated"] = True
+    while over() and isinstance(context.get("module_map"), list) and len(context["module_map"]) > 4:
+        context["module_map"] = context["module_map"][:4]
+        context["truncated"] = True
+    if over():
+        context["mental_model"] = {}
+        context["truncated"] = True
+    return result
 
 
 def handle_knowledge_route(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -102,22 +190,35 @@ def handle_knowledge_route(service: Any, arguments: Mapping[str, object]) -> dic
         "lessons": [],
         "incidents": [],
     }
+    repo_context = _repo_context(service) if trigger == "preflight" else None
+    if repo_context is not None:
+        result["repo_context"] = repo_context
+    data_keys = (
+        ("lessons", "incidents", "repo_context")
+        if repo_context is not None else ("lessons", "incidents")
+    )
     if not should_retrieve:
+        if repo_context is not None:
+            _shrink_preflight(result)
         return untrusted_envelope.wrap_untrusted(
-            result, channel="bugx_knowledge_route",
-            data_keys=("lessons", "incidents"),
+            result, channel="bugx_knowledge_route", data_keys=data_keys,
         )
     result["lessons"] = handle_lesson_retrieve(
         service,
-        {"query": route["query"], "category": route["category"], "limit": 3, "token_budget": 600},
+        {
+            "query": route["query"], "category": route["category"],
+            "limit": 2 if repo_context is not None else 3,
+            "token_budget": 400 if repo_context is not None else 600,
+        },
     )["lessons"]
     if signatures:
         result["incidents"] = handle_incident_hints(
             service, {"signatures": signatures[:10], "limit": 1},
         )["incidents"]
+    if repo_context is not None:
+        _shrink_preflight(result)
     return untrusted_envelope.wrap_untrusted(
-        result, channel="bugx_knowledge_route",
-        data_keys=("lessons", "incidents"),
+        result, channel="bugx_knowledge_route", data_keys=data_keys,
     )
 
 
@@ -131,6 +232,9 @@ def _collision_lesson(item: Mapping[str, object]) -> dict[str, object]:
         "evidence_requirements": list(item.get("evidence_requirements") or [])[:3],
         "match_score": item.get("match_score", 0),
         "match_reasons": list(item.get("match_reasons") or [])[:4],
+        "stale": bool(item.get("stale")),
+        "freshness": item.get("freshness", 1.0),
+        "as_of": item.get("as_of"),
         "knowledge_source": item.get("knowledge_source", "project"),
     }
 
@@ -155,6 +259,7 @@ def handle_lesson_retrieve(service: Any, arguments: Mapping[str, object]) -> dic
         token_budget=token_budget,
         byte_budget=9000,
         runtime_only=True,
+        current_fingerprint=_project_fingerprint(service),
     )
     lifecycle_id, run_id = service._consumption_ids()
     request_hash = hashlib.sha256(
@@ -293,15 +398,20 @@ def handle_incident_hints(service: Any, arguments: Mapping[str, object]) -> dict
 def handle_efficiency_card(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
     history = service._runtime_intelligence()
     scope = service._scope()
+    try:
+        retrieval_savings = savings_ledger.savings_snapshot()
+    except Exception:  # noqa: BLE001 - 账本失败不得影响效率卡
+        retrieval_savings = None
     return untrusted_envelope.wrap_untrusted(
         {
             "status": "ok",
             "rounds_recorded": len(history),
             "recent": history[-5:],
+            "retrieval_savings": retrieval_savings,
         },
         channel="bugx_efficiency_card",
         source_path=str(getattr(scope, "runtime", "")),
-        data_keys=("recent",),
+        data_keys=("recent", "retrieval_savings"),
     )
 
 
@@ -348,8 +458,39 @@ def handle_distill_evidence(service: Any, arguments: Mapping[str, object]) -> di
     raw_output = str(arguments.get("raw_output") or "")
     max_lines = number_argument(arguments, "max_lines", 15)
     fmt = str(arguments.get("format") or "text").strip().lower()
+    artifact_ref = optional_string(arguments, "artifact_ref")
+    artifact_sha256: str | None = None
+    if artifact_ref:
+        from pathlib import Path
+        import hashlib
+        from core.mcp_handlers.retrieval_handlers import _resolve_target_path
+
+        candidate = Path(artifact_ref.strip())
+        root = getattr(service, "root", None)
+        if root is not None and not candidate.is_absolute():
+            candidate = Path(root) / candidate
+        if candidate.is_symlink():
+            raise McpProtocolError("artifact_ref 不得为符号链接")
+        target_path, resolved_ref = _resolve_target_path(service, artifact_ref)
+        try:
+            size = target_path.stat().st_size
+        except OSError as exc:
+            raise McpProtocolError(f"artifact_ref 不可读: {exc}") from exc
+        if size > 64 * 1024 * 1024:
+            raise McpProtocolError("artifact_ref 超过 64MB 上限")
+        digest = hashlib.sha256()
+        with target_path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        artifact_ref = resolved_ref
+        artifact_sha256 = digest.hexdigest()
     from core.planning import prompt_harness
-    distilled = prompt_harness.distill_evidence(raw_output, max_lines=int(max_lines))
+    distilled = prompt_harness.distill_evidence(
+        raw_output,
+        max_lines=int(max_lines),
+        artifact_ref=artifact_ref,
+        artifact_sha256=artifact_sha256,
+    )
     result_payload: dict[str, object] = {
         "status": "ok",
         "distilled_evidence": distilled,

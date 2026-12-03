@@ -902,7 +902,8 @@ class CloudClient:
 
     def put_project_profile(self, project_id: str, profile: dict[str, Any], *,
                             base_revision: int = 0,
-                            operation_id: str | None = None) -> ReportResult:
+                            operation_id: str | None = None,
+                            force: bool = False) -> ReportResult:
         """幂等写入项目画像；服务端以 revision 做轻量乐观并发控制。"""
         if not isinstance(profile, dict):
             raise ValueError("project_profile 必须是对象")
@@ -919,6 +920,10 @@ class CloudClient:
             "operation_id": operation_id or f"profile-{uuid.uuid4().hex}",
             "profile": sanitized_profile,
         }
+        if force:
+            # 服务端默认拒绝用“无 forms/languages”的退化扫描覆盖完整画像；
+            # 只有用户显式确认项目缩容/清空时才带此字段。
+            body["force"] = True
         raw_size = len(json.dumps(body, ensure_ascii=False, sort_keys=True).encode("utf-8"))
         if raw_size > PROJECT_PROFILE_MAX_BYTES:
             raise ValueError("project_profile 超过 256 KiB 限制")

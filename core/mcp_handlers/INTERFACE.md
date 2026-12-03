@@ -12,6 +12,7 @@
 
 > **Notice**: Do NOT edit this section manually. Any drift will be rejected by `test_spec_consistency`.
 
+- **`module CONTRACT_HANDLERS`** - core/mcp_handlers/contract_handlers.py - 同仓 API 契约候选扫描处理器 (DOC-011 C)。
 - **`module GRAPH_HANDLERS`** - Host and Worker MCP handlers for deterministic native-agent graphs.
 - **`HANDLER_REGISTRY`** (symbol)
 - **`module KNOWLEDGE_HANDLERS`** - core/mcp_handlers/knowledge_handlers.py - 知识账本、经验卡与 Harness 证据工具处理器 (DOC-070)。
@@ -29,7 +30,7 @@
 - **`module MINING_HANDLERS`** - core/mcp_handlers/mining_handlers.py - 漏洞挖掘、模糊测试与用例变异验证工具处理器 (DOC-070)。
 #### `class McpProtocolError(RuntimeError)` - Invalid MCP request or unsupported operation.
 - **Public Methods**:
-  - `__init__(self, message: str, code: int = -32602) -> None`
+  - `__init__(self, message: str, code: int = -32602, *, data: Mapping[str, object] | None = None) -> None`
 
 - **`RECOVERY_ACTION_ORDER`** (symbol)
 - **`RECOVERY_BUDGET_EXHAUSTED_ACTION`** (symbol)
@@ -59,7 +60,7 @@
 - **`def number_argument(arguments: Mapping[str, object], name: str, default: int | float, *, integer: bool = False, minimum: int | float | None = None, maximum: int | float | None = None) -> int | float`**
 - **`def optional_string(arguments: Mapping[str, object], name: str) -> str | None`**
 - **`def optional_string_array_argument(arguments: Mapping[str, object], name: str) -> list[str] | None`**
-- **`def project_state(value: object, *, coverage_delta: Mapping[str, str] | None = None, compact: bool = False) -> dict[str, object]`** - Return a bounded MCP state view; the full coverage map stays on disk.
+- **`def project_state(value: object, *, coverage_delta: Mapping[str, str] | None = None, compact: bool = False, redact_worker_secrets: bool = False) -> dict[str, object]`** - Return a bounded MCP state view; the full coverage map stays on disk.
 - **`def recovery_chain(state: Mapping[str, object], gate: Mapping[str, object], caller_role: str = 'host', host_channel: Mapping[str, object] | None = None) -> list[dict[str, object]]`** - 返回当前状态下有序的恢复链（可为空）。
 - **`def recovery_step(step_id: str, caller_role: str, host_channel: Mapping[str, object] | None = None) -> dict[str, object]`** - 构造单个恢复步骤；角色归属只来自 `RECOVERY_STEP_SPECS`。
 - **`def recovery_unblock_hint(step_id: str, required_role: str, host_channel: Mapping[str, object] | None) -> str`** - DOC-230 3.4：被拒时必须给出**可执行**的解除方式（禁止死指引）。

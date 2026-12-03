@@ -194,7 +194,7 @@ MCP_ROLES = {"host", "worker"}
 #
 # 原先工具元数据分散在三处维护，任一处笔误都会静默产生「被宣告但无法分发」
 # 或「能分发但未被宣告」的工具：
-#   1. HOST_TOOLS / WORKER_TOOLS / READ_ONLY_TOOLS 三个角色集合（原在本处）；
+#   1. HOST_TOOLS / WORKER_TOOLS / SHARED_ROLE_TOOLS 三个角色集合（原在本处）；
 #   2. ``_tool_definitions()`` 内的 41 条 schema 字面量；
 #   3. ``mcp_handlers.HANDLER_REGISTRY``（工具名 -> 实现的分发表）。
 # 现在：角色归属与 schema 在 ``_build_tool_table()`` 里**同处声明**，三个集合由它派生，
@@ -1289,7 +1289,8 @@ _TOOL_ROLES = _tt._TOOL_ROLES
 _WORKER_CORE_TOOL_NAMES = _tt._WORKER_CORE_TOOL_NAMES
 HOST_TOOLS = _tt.HOST_TOOLS
 WORKER_TOOLS = _tt.WORKER_TOOLS
-READ_ONLY_TOOLS = _tt.READ_ONLY_TOOLS
+SHARED_ROLE_TOOLS = _tt.SHARED_ROLE_TOOLS
+READ_ONLY_QUERY_TOOLS = _tt.READ_ONLY_QUERY_TOOLS
 
 _response = _rpc._response
 _rpc_error = _rpc._rpc_error

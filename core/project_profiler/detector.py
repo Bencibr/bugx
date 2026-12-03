@@ -19,10 +19,14 @@ except ImportError:
 
 from .arbitrator import HeuristicProfileClassifier, LLMProfileArbitrator
 from .constants import (
+    CODE_ANALYSIS_MAX_BYTES,
+    CODE_ANALYSIS_MAX_FILES,
+    CODE_ANALYSIS_MAX_FILE_BYTES,
     CONTENT_SCAN_BYTES,
     CONTENT_SCAN_FILES,
     CONTENT_SUFFIXES,
     DEFAULT_BYTE_LIMIT,
+    DEFAULT_CONTENT_BUDGET_BYTES,
     DEFAULT_FILE_LIMIT,
     FORMS,
     LANGUAGES_BY_EXT,
@@ -46,8 +50,8 @@ from .extractors import (
     find_ipa_marker,
     hash_projection,
     is_manifest_name,
+    scan_project_files,
     sca_module,
-    stable_files,
 )
 from .fingerprint import (
     canon,
@@ -96,10 +100,23 @@ def code_analyzer_module():
             return code_analyzer
 
 
-def detect_project_profile(root: str | os.PathLike[str], *, file_limit: int = DEFAULT_FILE_LIMIT, byte_limit: int = DEFAULT_BYTE_LIMIT, persist: bool = True, allow_llm: bool = True) -> dict[str, Any]:
-    """Detect a normalized ProjectProfile without executing project code."""
+def detect_project_profile(root: str | os.PathLike[str], *, file_limit: int = DEFAULT_FILE_LIMIT, byte_limit: int | None = None, content_budget: int = DEFAULT_CONTENT_BUDGET_BYTES, persist: bool = True, allow_llm: bool = True) -> dict[str, Any]:
+    """Detect a normalized ProjectProfile without executing project code.
+
+    The whole tree is inventoried for classification signals; content reads
+    (fingerprints, manifests, bounded source samples) are budgeted separately.
+    ``byte_limit`` is kept as a compatibility alias for callers that used the
+    old single budget; new callers should pass ``content_budget``.
+    """
     project_root = Path(root).resolve()
-    files, truncated, scanned_bytes = stable_files(project_root, file_limit=file_limit, byte_limit=byte_limit)
+    budget = byte_limit if byte_limit is not None else content_budget
+    scan = scan_project_files(
+        project_root, file_limit=file_limit, content_budget=budget,
+    )
+    files = scan.files
+    truncated = scan.truncated
+    scanned_bytes = scan.scanned_bytes
+    content_truncated = scan.content_truncated
     classifier = HeuristicProfileClassifier(project_root, files=files, persist=persist)
     isolated_fixtures, high_confidence = classifier.classify_isolated_fixtures()
     arbitrated_forms: list[str] | None = None
@@ -253,7 +270,10 @@ def detect_project_profile(root: str | os.PathLike[str], *, file_limit: int = DE
             arbitration_data = arbitrator.get_cached_arbitration()
             if arbitrated_forms and (arbitration_data or {}).get("source") != "heuristic_baseline":
                 forms = sorted(set(forms) | {f for f in arbitrated_forms if f in FORMS})
-    status = "partial" if truncated else ("complete" if forms or languages else "unknown")
+    # A truncated scan with no forms/languages is unusable for routing; report
+    # it as unknown rather than letting "partial" imply actionable evidence.
+    has_classification = bool(forms or languages)
+    status = "unknown" if not has_classification else ("partial" if truncated else "complete")
     if evidence_list:
         evidence_list = evidence_list[:MAX_EVIDENCE]
     observed_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -263,7 +283,10 @@ def detect_project_profile(root: str | os.PathLike[str], *, file_limit: int = DE
         item["source_fingerprint"] = source_fingerprint
 
     active_detector_version = _get_detector_version()
-    cache_key = f"{source_fingerprint}:{active_detector_version}:llm={int(bool(allow_llm))}"
+    cache_key = (
+        f"{source_fingerprint}:{active_detector_version}:"
+        f"llm={int(bool(allow_llm))}:budget={budget}"
+    )
     cache_token = hashlib.sha256(cache_key.encode("utf-8")).hexdigest()[:24]
     cache_file = profile_cache_path(cache_token)
     if cache_key in PROFILE_MEM_CACHE:
@@ -329,7 +352,36 @@ def detect_project_profile(root: str | os.PathLike[str], *, file_limit: int = DE
     )
 
     ca = code_analyzer_module()
-    analysis = ca.analyze_codebase(project_root, files=files)
+    # Code metrics read and parse whole files, so a single generated giant file
+    # (or a very large monorepo) can dominate profile detection.  Keep the
+    # analysis budget explicit; classification has already used every path.
+    code_metrics_truncated = False
+    eligible = []
+    for item in files:
+        if item[2] > CODE_ANALYSIS_MAX_FILE_BYTES:
+            code_metrics_truncated = True
+            continue
+        eligible.append(item)
+    if len(eligible) > CODE_ANALYSIS_MAX_FILES:
+        code_metrics_truncated = True
+        # Sample evenly across the inventory instead of taking the first N
+        # files, which would bias a monorepo toward its first module.
+        stride = max(1, len(eligible) // CODE_ANALYSIS_MAX_FILES)
+        eligible = eligible[::stride]
+    analysis_files = []
+    analysis_bytes = 0
+    for item in eligible:
+        if len(analysis_files) >= CODE_ANALYSIS_MAX_FILES:
+            code_metrics_truncated = True
+            break
+        if analysis_bytes + item[2] > CODE_ANALYSIS_MAX_BYTES:
+            code_metrics_truncated = True
+            continue
+        analysis_files.append(item)
+        analysis_bytes += item[2]
+    analysis = ca.analyze_codebase(
+        project_root, files=analysis_files, max_files=CODE_ANALYSIS_MAX_FILES,
+    )
 
     primary_language = str((analysis.get("scale_estimation") or {}).get("primary_language") or "unknown")
     if primary_language == "unknown" and languages:
@@ -352,6 +404,8 @@ def detect_project_profile(root: str | os.PathLike[str], *, file_limit: int = DE
         "files_scanned": len(files),
         "scanned_bytes": scanned_bytes,
         "scan_truncated": truncated,
+        "content_truncated": content_truncated,
+        "code_metrics_truncated": code_metrics_truncated,
         "source_fingerprint": source_fingerprint,
         "code_metrics": analysis.get("summary", {}),
         "code_languages": analysis.get("languages", []),

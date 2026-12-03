@@ -2,9 +2,9 @@
 title: BugX AI Host and Worker Reference
 audience: AI hosts and native agents
 status: DOCUMENTATION_UNVERIFIED
-version: 0.1.9
+version: 0.1.20
 protocol: MCP 2024-11-05
-server: bugx-supervisor 0.1.9
+server: bugx-supervisor 0.1.20
 last-verified: 2026-11-17
 ---
 
@@ -361,11 +361,13 @@ report source 语义：
 
     protocolVersion: 2024-11-05
     serverName: bugx-supervisor
-    serverVersion: 0.1.9
+    serverVersion: 0.1.20
     hostHeartbeatIntervalSeconds: 5.0
     transport: local stdio
 
 Server 是有限请求处理器，不替 Host 长轮询，不自行启动 Worker，不进行隐式项目初始化。tools/list 的真实握手后写入 session proof；proof 必须绑定 scope、lifecycle、run 和实际会话身份。
+
+`initialize.instructions` 提供遍历顺序：先侦察（`bugx_knowledge_route`、`bugx_harness_status`、`bugx_supervisor_status/gate/coverage`），再按 `next_action` 定向取证，不要重复全量读取同一范围。`tools/list` 每个工具带 `annotations`：`readOnlyHint=true` 仅用于经 handler 副作用审计证明**不写持久状态、不产生消费/计费事件**的 14 个查询工具；`status`/`gate`/`coverage`/`file_leases` 因会回收过期租约，`knowledge_route`/`lesson_retrieve`/`tool_matrix`/`incident_hints`/`retrieve_slice`/`inspect_source` 因会记录消费或节省账本、`scheduling_telemetry` 因经 `status()` 标记过期 lease，均标 `readOnlyHint=false`；`extract_ego_subgraph` 因会记录消费事件同样为 false；`destructiveHint` 统一为 false。误标只读会让宿主跳过审批或并发调用，故新增只读工具必须附 handler 副作用证据。
 
 #### 3.1.1 Proof selection and host-channel freshness
 
@@ -537,9 +539,22 @@ Shared tools：
     bugx_test_mutate
     bugx_retrieve_slice
     bugx_extract_ego_subgraph
+    bugx_contract_scan
     bugx_memory_query
 
-总工具数为 66。工具名存在不代表当前 role、Host、scope 或生命周期允许调用；role gate 和 claim epoch 始终优先。
+总工具数为 75（含 `graph_*` 8 个）。工具名存在不代表当前 role、Host、scope 或生命周期允许调用；role gate 和 claim epoch 始终优先。**Worker 通道另受 DOC-241 A5 暴露白名单约束**（仅 10 个核心原子工具：supervisor 协议 8 项 + `bugx_inspect_source` + `bugx_test_verify`）；"Shared tools" 是 role gate 分类，不等于 Worker 可见面，`bugx_contract_scan`/`bugx_extract_ego_subgraph`/`bugx_retrieve_slice` 等规划期工具由 Host 调用。
+
+**验收收据与证据投影（DOC-013）**：`acceptance-evidence-receipt.json` 的 `receipt_version` 必须为 `1.1`，并携带 `source_binding`（`schema/kind/repo_root/head_start/start_capture/dirty_start/dirty_end/new_dirty_paths/runtime_state_paths/dirty_scan_end/head_drift/commit_policy/commit_status/worktree_digest/worktree_digest_status/status`）。`status` 为 `bound|dirty_declared|partial|unknown`；COMPLETE 只接受 `bound`/`dirty_declared`，`partial|unknown` 必须按未验证处理。`verify_acceptance_receipt(path, expected_head=...)` 仅在声明「当前工作树已验证」时传 `expected_head`，历史归档核验不传。`bugx_distill_evidence` 改为 Head–Middle–Tail 确定性投影，并新增可选 `artifact_ref`（项目内相对路径）：提供时页脚含路径与 SHA-256，缺省时明示未归档。
+
+**图证据分母（DOC-011）**：`bugx_extract_ego_subgraph` 返回 `resolution`——`graph_unresolved_local` 是本地解析缺口（歧义/动态/缺符号），`graph_external_or_unknown` 是外部或内建调用；`by_node_truncated=true` 表示节点级计数被 5000 条上限截断。`include_impact=true` 追加 1-3 层 entry/sink 可达注解，是**结构性下界**，不是缺陷概率。"该函数没有调用方/没有影响面"一类结论必须同时引用这两个分母，不能只看返回的边。
+
+**契约候选**：`bugx_contract_scan` 只扫描同仓静态字面量调用与服务端路由，返回 `dangling_consumers` 候选（`confidence=0.55`、`external_api_possible=true`）；候选不是 Finding，必须经过人工或差分验证才能进入 `submit_finding`。
+
+**记忆分层与新鲜度（DOC-012）**：`bugx_knowledge_route` 仅 `trigger=preflight` 额外返回 `repo_context`——`module_map` 是最多 8 条模块 L0 摘要（`status=ok|stale|unavailable`、`as_of_revision`、`truncated`），`mental_model` 是仅基于**本地** incident/review/tool_usage 的确定性聚合（类别、签名频次、工具偏好；样本不足返回 `insufficient_data`），不参与调度、覆盖或 Finding 判定。经验卡新增 `stale`/`freshness`/`as_of`：带 `source_fingerprint` 的 pattern 在指纹不匹配时降为 0.5 倍分，匹配时按 30–180 天衰减至下限 0.5；无指纹的通用经验不衰减；`include_pattern_ids` 强制返回不受影响。账本 schema 为 15，旧库必须显式 `bugx lesson migrate`（先备份、失败回滚）；`project_modules` 与 profile 同事务写入，revision/fingerprint 不配对时返回 `stale` 而非旧摘要。preflight 总预算 1050 token，超限按固定顺序裁剪并置 `truncated=true`。
+
+**节省账本**：`bugx_efficiency_card` 的 `retrieval_savings` 是**进程会话**账本，只记检索/切片替代整文件读取的节省，遵循"每会话每文件一次、单次最多 8 个文件、无新文件不记账"；进程重启归零，不是持久化 KPI。
+
+**双口径耗时**：`bugx_efficiency_card` 的 `timing` 同时给出 `wall_clock_seconds`（有效墙钟）、`life_active_seconds`（本轮 `life_runs[].elapsed_seconds` 求和）与 `parallelism_ratio`（life 求和 / 墙钟）；`life_runs` 缺失、损坏或没有本轮记录时 `life_active_seconds=null`、`coverage="unmeasured"`，不得把 0 当真实值。跨轮 life 通过 `round_id`/`round_at_finish` 过滤；`parallelism_ratio>1` 表示本轮存在并行/重叠工作。
 
 遥测事件由引擎自动产生：`code_review`（CLI post 与 MCP finish，`event_id=cr:<session>:<round>`）、`session_summary`（`ss:<session>`）、`round_summary`（`rs:<session>:<cycle>`）、`attack_graph` 与每日 `installation`/`heartbeat`。宿主只有在需要补报工具侧特有指标时才调用 `bugx_record_telemetry`，不得重复提交引擎已自动产生的同一 `event_id`；`summary`/`metrics` 中禁止源码、路径或凭据明文。
 
@@ -954,7 +969,7 @@ cloud dead-letter list --scope all --json
 - 编程入口：`core.supervisor.cross_round.aggregate(root)`；
 - 人类输出新增「跨轮聚合」信息行；进度结论以 merged 口径为准，rounds 仅作分轮展示。
 
-## 14. 宿主编排与运行时环境边界（0.1.9 待发）
+## 14. 宿主编排与运行时环境边界（0.1.20）
 
 - **Kimi/MiniMax 的 MCP 只在项目级注册**：两者插件级 stdio MCP 的 cwd 由宿主锁定在
   插件根/数据根（Kimi `cwd: config.cwd ?? pluginRoot`，cwd 仅允许插件内相对路径；MiniMax

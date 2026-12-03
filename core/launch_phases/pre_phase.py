@@ -18,6 +18,7 @@ from typing import Any, Mapping
 
 import core.secure_atomic as secure_atomic
 from core.runtime.startup_policies import POLICY_FIELDS, normalize_policy
+from core.launch_phases.git_state import capture_git_state
 
 from core.launch_phases.common import (
     pollings_root,
@@ -139,37 +140,6 @@ autonomous_defaults = {
 _LEGACY_SHARE_POLICY_MESSAGE = (
     "share_policy 已移除；请删除旧字段并使用 report_policy=none|local|submit 重建"
 )
-
-
-def _snapshot_startup_git_dirty_paths(root: Path) -> list[str] | None:
-    """Capture paths already dirty before this session, or fail closed."""
-    try:
-        result = subprocess.run(
-            ["git", "status", "--porcelain=v1", "--untracked-files=all", "-z"],
-            cwd=root, capture_output=True, timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    records = result.stdout.split(b"\0")
-    paths: set[str] = set()
-    index = 0
-    while index < len(records):
-        record = records[index]
-        index += 1
-        if not record:
-            continue
-        if len(record) < 4:
-            return None
-        status = record[:2]
-        paths.add(os.fsdecode(record[3:]))
-        if b"R" in status or b"C" in status:
-            if index >= len(records) or not records[index]:
-                return None
-            paths.add(os.fsdecode(records[index]))
-            index += 1
-    return sorted(paths)
 
 
 def startup_policy_config(
@@ -567,9 +537,11 @@ def _prepare_runtime_and_supervisor(st: "_PreState", memo: "_RuntimeMemo") -> in
                 st.report_policy
             ) or REPORT_POLICY_DEFAULT
             if new_session_started:
-                runtime["startup_git_dirty_paths"] = _snapshot_startup_git_dirty_paths(
+                runtime["startup_git_state"] = capture_git_state(
                     resolve_project_root()
                 )
+            elif isinstance(runtime.get("startup_git_state"), dict):
+                runtime["startup_git_state"]["resumed"] = True
             if not runtime.get("startup_observation"):
                 runtime["startup_observation"] = "clean"
             if not runtime.get("startup_intent"):

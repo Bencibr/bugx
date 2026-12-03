@@ -41,6 +41,7 @@ flowchart TD
 | `extractors.py` | 各语言包管理器和构建工具解析器，提取依赖库与版本信息 | `DependencyExtractor` |
 | `fingerprint.py` | 项目指纹生成器，结合 Git 提交哈希与依赖指纹判断项目是否发生结构变化 | `calculate_project_fingerprint` |
 | `INTERFACE.md` | 画像系统对外提供的类型接口与探测产物契约说明 | `ProjectProfile` 数据结构 |
+| `modules.py` | 模块级 L0 摘要生成器，复用 `code_modules` 聚合产出有界定位信息（DOC-012） | `build_module_digests`, `DIGEST_VERSION` |
 | `SPEC.md` | 技术画像设计规格书，定义探测算法优先级与启发式打分规则 | 规则与判定矩阵 |
 | `storage.py` | 画像数据本地快照与缓存持久化，加速后续多轮审计启动速度 | `ProfileStorage` |
 | `strategy.py` | 攻防调度策略建议生成器，根据画像自动选择最适配的 Worker 技能包 | `recommend_audit_strategy` |

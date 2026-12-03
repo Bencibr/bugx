@@ -45,6 +45,7 @@ _PATTERN_FIELDS = frozenset({
     "finding_fingerprints", "status", "superseded_by", "created_at",
     "updated_at", "last_used_at", "use_count", "hit_count", "miss_count",
     "false_positive_count", "rejected_count", "routing_tags",
+    "source_fingerprint",
     *CARD_FIELDS, *CARD_OPTIONAL_FIELDS,
 })
 _INCIDENT_FIELDS = frozenset({

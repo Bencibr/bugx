@@ -41,6 +41,7 @@ flowchart TD
 | `__init__.py` | Python 包初始化与核心模块符号导出 | `__all__` |
 | `base.py` | MCP 处理器抽象基类，提供统一的入参格式化、上下文解包与异常捕获 | `BaseMCPHandler` |
 | `channel_lifecycle.py` | 客户端通信连接通道管理，支持 stdio、TCP 与 HTTP-SSE 协议状态监控 | `ChannelLifecycleManager` |
+| `contract_handlers.py` | 同仓 API 契约候选扫描 MCP 工具处理器（`bugx_contract_scan`，DOC-011） | `CONTRACT_HANDLERS`, `handle_contract_scan` |
 | `graph_handlers.py` | 图谱相关 MCP 工具处理程序（如 `search_graph`, `trace_path`, `query_graph`） | `GraphMCPHandler` |
 | `INTERFACE.md` | MCP 服务端接口与全量 Tool 契约规格说明文档 | JSON Schema 清单 |
 | `knowledge_handlers.py` | 历史错题库、防御模式与规则包相关的 MCP 读写工具处理器 | `KnowledgeMCPHandler` |

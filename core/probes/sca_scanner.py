@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from core.infra import safe_xml
 from dataclasses import dataclass
@@ -155,6 +156,30 @@ class SCAScanner:
             key = (adv.ecosystem.lower(), adv.package.lower())
             self._index.setdefault(key, []).append(adv)
 
+    def _walk_manifest_files(self, root: Path) -> list[Path]:
+        """Walk the tree once with the shared skip list.
+
+        The previous implementation called ``root.rglob`` once per manifest
+        name, which still traversed ``target/``, ``node_modules`` and other
+        generated trees before filtering them out.  On large repositories that
+        made profile detection unusable.
+        """
+        found: list[Path] = []
+        for dirpath, dirnames, filenames in os.walk(
+            root, topdown=True, followlinks=False, onerror=lambda _error: None,
+        ):
+            base = Path(dirpath)
+            dirnames[:] = sorted(
+                name for name in dirnames
+                if name not in SKIP_DIRS and not (base / name).is_symlink()
+            )
+            for name in sorted(filenames):
+                path = base / name
+                if path.is_symlink() or not path.is_file():
+                    continue
+                found.append(path)
+        return found
+
     def collect_dependencies(self, root: Path) -> list[dict[str, Any]]:
         """Return normalized dependency facts shared by profile and SCA scans.
 
@@ -163,6 +188,10 @@ class SCAScanner:
         into one project-wide claim.
         """
         root = root.resolve()
+        manifest_files = self._walk_manifest_files(root)
+        by_name: dict[str, list[Path]] = {}
+        for path in manifest_files:
+            by_name.setdefault(path.name, []).append(path)
         manifest_parsers = [
             ("package-lock.json", self._parse_package_lock),
             ("Cargo.lock", self._parse_cargo_lock),
@@ -186,9 +215,11 @@ class SCAScanner:
         candidates: list[dict[str, Any]] = []
         for filename, parser in manifest_parsers:
             is_lockfile = filename in LOCK_FILES
-            for path in sorted(root.rglob(filename), key=lambda item: item.as_posix()):
-                if path.is_symlink() or not path.is_file():
-                    continue
+            if filename == "*.csproj":
+                paths = [path for path in manifest_files if path.name.endswith(".csproj")]
+            else:
+                paths = by_name.get(filename, [])
+            for path in sorted(paths, key=lambda item: item.as_posix()):
                 try:
                     rel = path.relative_to(root).as_posix()
                 except ValueError:

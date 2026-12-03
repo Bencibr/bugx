@@ -470,6 +470,30 @@ def response_version_field(data: Any, keys: tuple[str, ...] = ("snapshot_version
     return None
 
 
+def _profile_has_classification(profile: Any) -> bool:
+    """Return True when a profile carries actionable forms/languages signals."""
+    if not isinstance(profile, dict):
+        return False
+    if profile.get("forms") or profile.get("languages"):
+        return True
+    classification = profile.get("classification")
+    if isinstance(classification, dict):
+        return bool(classification.get("forms") or classification.get("languages"))
+    return False
+
+
+def _profile_is_degenerate(profile: Any) -> bool:
+    """A profile without forms/languages is not actionable for routing.
+
+    ``files_scanned <= 0`` only occurs together with an empty classification, so
+    the absence of classification is the authoritative signal.  A truncated scan
+    that still found forms/languages remains usable and is not degenerate.
+    """
+    if not isinstance(profile, dict):
+        return True
+    return not _profile_has_classification(profile)
+
+
 def _sync_project_profile(client, ns, root: Path, project_id: str) -> dict[str, Any]:
     """Synchronize one project profile through its metadata endpoint.
 
@@ -479,6 +503,7 @@ def _sync_project_profile(client, ns, root: Path, project_id: str) -> dict[str, 
     if not hasattr(client, "get_project_profile") or not hasattr(client, "put_project_profile"):
         return {"ok": True, "detail": "当前云端客户端不支持项目画像接口，已跳过"}
     ledger_path = ns["project_knowledge_root"](root) / "lesson-ledger.json"
+    database = ledger_path.with_suffix(".sqlite3")
     local = ns["load_project_profile"](ledger_path)
     if not local:
         # Direct ``bugx cloud sync`` is also a supported entry point.  A
@@ -486,15 +511,24 @@ def _sync_project_profile(client, ns, root: Path, project_id: str) -> dict[str, 
         # ledger at all; knowledge sync remains usable and the next startup
         # will create the profile.  When the ledger exists, create the profile
         # here so the metadata path is still self-healing.
-        database = ledger_path.with_suffix(".sqlite3")
         if database.is_file() and not database.is_symlink():
             local, _ = ns["ensure_project_profile"](
                 ledger_path, root, producer_version="cloud-sync",
             )
         else:
             return {"ok": True, "detail": "本地项目画像尚未生成，已跳过画像同步"}
+    elif _profile_is_degenerate(local) and database.is_file() and not database.is_symlink():
+        # Profiles cached by older scanners can be near-empty when a transient
+        # file error aborted the walk.  Force a re-detect so the fixed scanner
+        # gets a chance before we compare/upload; normal profiles stay cached.
+        refreshed, _ = ns["ensure_project_profile"](
+            ledger_path, root, producer_version="cloud-sync", force=True,
+        )
+        if isinstance(refreshed, dict) and refreshed:
+            local = refreshed
     vulnerability_cache = _warm_vulnerability_cache(client, local)
     remote = client.get_project_profile(project_id)
+    pushed_over_degenerate_remote = False
     if remote.ok:
         data = client._data(remote)
         remote_profile = data.get("profile") if isinstance(data.get("profile"), dict) else data
@@ -503,19 +537,45 @@ def _sync_project_profile(client, ns, root: Path, project_id: str) -> dict[str, 
         if remote_hash and remote_hash == local.get("profile_hash"):
             return {"ok": True, "detail": "项目画像已同步", "revision": remote_revision, "vulnerability_cache": vulnerability_cache}
         if remote_revision > int(local.get("revision") or 0) and isinstance(remote_profile, dict) and remote_profile.get("schema_version") == 2:
-            ns["save_project_profile"](
-                ledger_path, remote_profile,
-                producer_version=str(remote_profile.get("producer_version") or "cloud"),
-                revision=remote_revision,
-            )
-            return {"ok": True, "detail": "已接收较新项目画像", "revision": remote_revision, "vulnerability_cache": vulnerability_cache}
-        base_revision = remote_revision
+            if _profile_is_degenerate(remote_profile) and _profile_has_classification(local):
+                # A single bad device must not replace a classified local
+                # profile with a near-empty remote scan; rebase on the remote
+                # revision and push the better local profile instead.
+                base_revision = remote_revision
+                pushed_over_degenerate_remote = True
+            else:
+                ns["save_project_profile"](
+                    ledger_path, remote_profile,
+                    producer_version=str(remote_profile.get("producer_version") or "cloud"),
+                    revision=remote_revision,
+                )
+                return {"ok": True, "detail": "已接收较新项目画像", "revision": remote_revision, "vulnerability_cache": vulnerability_cache}
+        else:
+            base_revision = remote_revision
+            if _profile_has_classification(remote_profile) and _profile_is_degenerate(local):
+                # Never upload a degenerate local scan over a richer cloud
+                # profile (e.g. Windows/OneDrive transient file errors); adopt
+                # the richer remote locally so the next sync starts healthy.
+                if isinstance(remote_profile, dict) and remote_profile.get("schema_version") == 2:
+                    ns["save_project_profile"](
+                        ledger_path, remote_profile,
+                        producer_version=str(remote_profile.get("producer_version") or "cloud"),
+                        # The stale local revision can be higher than the remote
+                        # one; let storage compute the next monotonic revision
+                        # instead of passing a lower value (which is rejected).
+                        revision=None,
+                    )
+                    detail = "本地画像扫描不完整，已采用云端较完整画像"
+                else:
+                    detail = "本地画像扫描不完整，已保留云端画像"
+                return {"ok": True, "detail": detail, "revision": remote_revision, "vulnerability_cache": vulnerability_cache}
     elif remote.status not in {404, 405}:
         return {"ok": False, "error": f"画像拉取失败 code={remote.status} {remote.error}"}
     else:
         base_revision = 0
     # DOC-057 设计项 4：上传紧凑投影而非完整 profile，确保满足
     # PROJECT_PROFILE_MAX_BYTES 上限；profile_hash 保留完整语义。
+    pushed_detail = "已忽略不完整远端画像并回推本地画像" if pushed_over_degenerate_remote else "项目画像已推送"
     payload = ns["wire_project_profile"](local)
     result = client.put_project_profile(
         project_id, payload, base_revision=base_revision,
@@ -523,7 +583,7 @@ def _sync_project_profile(client, ns, root: Path, project_id: str) -> dict[str, 
     )
     if result.ok:
         data = client._data(result)
-        return {"ok": True, "detail": "项目画像已推送", "revision": data.get("profile_revision", base_revision + 1), "vulnerability_cache": vulnerability_cache}
+        return {"ok": True, "detail": pushed_detail, "revision": data.get("profile_revision", base_revision + 1), "vulnerability_cache": vulnerability_cache}
     if result.status != 409:
         return {"ok": False, "error": f"画像推送失败 code={result.status} {result.error}"}
     latest = client.get_project_profile(project_id)

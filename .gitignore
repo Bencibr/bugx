@@ -41,6 +41,8 @@ __pycache__/
 .venv/
 build/
 dist/
+release.env
+release.env.*
 *.egg-info/
 
 # Playwright MCP 运行时产物

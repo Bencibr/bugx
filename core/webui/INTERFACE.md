@@ -39,6 +39,7 @@
   - `handle_api_get(self, path: str, req_handler: Any) -> bool`
   - `handle_api_patch(self, path: str, req_handler: Any, body_bytes: bytes) -> bool`
   - `handle_static(self, path: str, req_handler: Any) -> bool`
+  - `is_public_static_request(self, path: str) -> bool`
 
 - **`def get_mcp_detail(workspace_path: Path | str, server_name: str) -> dict[str, Any]`** - Provide comprehensive metadata, tool specifications, and rendered documentation for an MCP server (REQ-09 / DOC-255).
 - **`def get_online_mcp_catalog(workspace_path: Path | str) -> dict[str, Any]`** - Return curated open-source MCP catalog enriched with project mount & credential readiness states.

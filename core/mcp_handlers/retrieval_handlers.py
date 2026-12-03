@@ -4,20 +4,23 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from pathlib import Path
 from typing import Any, Mapping
 
 try:
-    from core.runtime.project_graph import build_graph
+    from core.runtime.project_graph import build_graph, impact_for_node
     from core.retrieval.graph_ego import extract_ego_subgraph
     from core.retrieval.memory_store import MemoryStore
+    from core.retrieval.savings_ledger import record_retrieval_savings
     from core.retrieval.slice_extractor import SliceExtractor, SliceExtractionError
     from core.retrieval.slice_normalizer import SliceNormalizer
 except ImportError:
-    from core.runtime.project_graph import build_graph
+    from core.runtime.project_graph import build_graph, impact_for_node
     from core.retrieval.graph_ego import extract_ego_subgraph
     from core.retrieval.memory_store import MemoryStore
+    from core.retrieval.savings_ledger import record_retrieval_savings
     from core.retrieval.slice_extractor import SliceExtractor, SliceExtractionError
     from core.retrieval.slice_normalizer import SliceNormalizer
 
@@ -53,6 +56,13 @@ def _resolve_target_path(service: Any, target: str) -> tuple[Path, str]:
     if target_path.is_dir():
         raise McpProtocolError(f"target 必须是文件而不是目录: {target_clean}")
     return target_path, str(rel)
+
+
+def _session_key(service: Any) -> str:
+    """Use the MCP server's project+role as the ledger session boundary."""
+    role = str(getattr(service, "role", "") or "host")
+    root = str(getattr(service, "root", "") or "")
+    return f"{role}:{root}"
 
 
 def _get_memory_store_path(service: Any, db_path_arg: str | None) -> str:
@@ -142,14 +152,27 @@ def handle_retrieve_slice(service: Any, arguments: Mapping[str, object]) -> dict
             item["tiered_context"] = SliceNormalizer.assemble_context(spec, imports=imports)
         slices_output.append(item)
 
+    payload = {
+        "status": "ok",
+        "target": rel_file,
+        "total_extracted": len(specs),
+        "total_matched": len(matched),
+        "slices": slices_output,
+    }
+    root = getattr(service, "root", None)
+    if matched:
+        try:
+            record_retrieval_savings(
+                _session_key(service),
+                "slice",
+                json.dumps(payload, ensure_ascii=False),
+                [rel_file],
+                root=Path(root) if root is not None else None,
+            )
+        except Exception:  # noqa: BLE001 - 记账失败不得影响检索主路径
+            pass
     return untrusted_envelope.wrap_untrusted(
-        {
-            "status": "ok",
-            "target": rel_file,
-            "total_extracted": len(specs),
-            "total_matched": len(matched),
-            "slices": slices_output,
-        },
+        payload,
         channel="bugx_retrieve_slice",
         source_path=rel_file,
         source_sha256=file_digest,
@@ -203,10 +226,54 @@ def handle_extract_ego_subgraph(service: Any, arguments: Mapping[str, object]) -
     except Exception as exc:
         raise McpProtocolError(f"拓扑子图提取失败: {exc}") from exc
 
-    return {
+    payload: dict[str, object] = {
         "status": "ok",
         **response.to_dict(),
     }
+    resolution = graph_data.get("resolution") if isinstance(graph_data, Mapping) else None
+    if isinstance(resolution, Mapping):
+        calls = resolution.get("calls") or {}
+        by_node = calls.get("unresolved_by_node") or {}
+        included_unresolved = 0
+        if isinstance(by_node, Mapping):
+            for node in response.nodes:
+                node_id = node.get("id")
+                if isinstance(node_id, str):
+                    try:
+                        included_unresolved += int(by_node.get(node_id, 0) or 0)
+                    except (TypeError, ValueError):
+                        continue
+        payload["resolution"] = {
+            "subgraph_unresolved_local": included_unresolved,
+            "graph_unresolved_local": calls.get("unresolved_local", 0),
+            "graph_external_or_unknown": calls.get("external_or_unknown", 0),
+            "by_node_truncated": calls.get("by_node_truncated", False),
+            "call_graph_complete": resolution.get("call_graph_complete", False),
+            "backends": resolution.get("backends", {}),
+        }
+    if bool_argument(arguments, "include_impact", default=False):
+        payload["center_impact"] = impact_for_node(graph_data, center_node)
+    root = getattr(service, "root", None)
+    cited: list[str] = []
+    for node in response.nodes:
+        path = node.get("path")
+        if not isinstance(path, str):
+            node_id = node.get("id")
+            if isinstance(node_id, str):
+                path = node_id.split(":", 1)[-1].split("::", 1)[0]
+        if isinstance(path, str) and path:
+            cited.append(path)
+    try:
+        record_retrieval_savings(
+            _session_key(service),
+            "ego",
+            json.dumps(payload, ensure_ascii=False),
+            cited,
+            root=Path(root) if root is not None else None,
+        )
+    except Exception:  # noqa: BLE001 - 记账失败不得影响检索主路径
+        pass
+    return payload
 
 
 def handle_memory_query(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:

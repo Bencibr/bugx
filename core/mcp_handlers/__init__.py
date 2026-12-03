@@ -56,6 +56,7 @@ from .knowledge_handlers import (
     TOKEN_RENEWAL_MAX_GRANT,
     TOKEN_RENEWAL_STATE_VERSION,
 )
+from .contract_handlers import CONTRACT_HANDLERS
 from .graph_handlers import GRAPH_HANDLERS
 from .mining_handlers import MINING_HANDLERS
 from .retrieval_handlers import RETRIEVAL_HANDLERS
@@ -69,10 +70,12 @@ HANDLER_REGISTRY: dict[str, Callable[[Any, Any], dict[str, object]]] = {
     **TELEMETRY_HANDLERS,
     **MINING_HANDLERS,
     **RETRIEVAL_HANDLERS,
+    **CONTRACT_HANDLERS,
 }
 
 __all__ = [
     "HANDLER_REGISTRY",
+    "CONTRACT_HANDLERS",
     "GRAPH_HANDLERS",
     "KNOWLEDGE_HANDLERS",
     "RETRIEVAL_HANDLERS",

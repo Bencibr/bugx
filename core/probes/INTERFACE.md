@@ -12,16 +12,7 @@
 
 > **Notice**: Do NOT edit this section manually. Any drift will be rejected by `test_spec_consistency`.
 
-#### `class AndroidProbe(BaseProbe)` - Android 专属黑盒与静态结构降级探针。
-- **Public Methods**:
-  - `adb_send_intent(self, device_id: str | None = None, action: str | None = None, component: str | None = None, data_uri: str | None = None, extras: Mapping[str, Any] | None = None, timeout: float = 10.0) -> dict[str, Any]`
-  - `get_device_lock(cls, device_id: str | None) -> threading.Lock`
-  - `is_available(self) -> bool`
-  - `parse_manifest(self, manifest_input: str | Path | bytes) -> dict[str, Any]`
-  - `probe_name(self) -> str`
-  - `run_dynamic(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]`
-  - `run_static_degraded(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]`
-
+- **`AndroidProbe`** (symbol)
 #### `class BaseProbe(abc.ABC)` - 领域形态专属黑盒探针抽象基类。
 - **Public Methods**:
   - `execute_probe(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, force_mode: str | None = None, **kwargs: Any) -> dict[str, Any]`
@@ -30,28 +21,8 @@
   - `run_dynamic(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]`
   - `run_static_degraded(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]`
 
-#### `class MiniProgramProbe(BaseProbe)` - 微信/支付宝小程序专属黑盒与静态降级探针。
-- **Public Methods**:
-  - `is_available(self) -> bool`
-  - `parse_app_json(self, app_json_input: str | Path | dict[str, Any]) -> dict[str, Any]`
-  - `probe_cloud_functions(self, cloud_functions_dir: str | Path) -> dict[str, Any]`
-  - `probe_name(self) -> str`
-  - `run_dynamic(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]`
-  - `run_static_degraded(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]`
-
-#### `class WebDynamicProbe(BaseProbe)` - Web 专属黑盒动态探针，支持 HTTP 原始发包与 Playwright 无头浏览器探针。
-- **Public Methods**:
-  - `browser_slot(cls, timeout: float = 2.0)`
-  - `capture_browser_page(page: Any, url: str, *, browser_version: str, actions: Sequence[dict[str, Any]] | None = None, timeout: float = 10.0, screenshot_path: str | Path | None = None, screenshot_full_page: bool = True, screenshot_masks: Sequence[str] = (), wait_until: str = 'load', after_navigation: Callable[[Any], None] | None = None, inspect_page: Callable[[Any], Mapping[str, Any] | None] | None = None) -> dict[str, Any]`
-  - `classify_http_response(cls, response_data: Mapping[str, Any], baseline_data: Mapping[str, Any] | None = None) -> dict[str, Any]`
-  - `get_active_instances(cls) -> int`
-  - `headless_browser_action(self, url: str, actions: Sequence[dict[str, Any]] | None = None, timeout: float = 10.0, *, screenshot_path: str | Path | None = None, viewport: Mapping[str, int] | None = None) -> dict[str, Any]`
-  - `http_raw_request(self, url: str, method: str = 'GET', headers: Mapping[str, str] | None = None, data: bytes | str | None = None, timeout: float = 10.0) -> dict[str, Any]`
-  - `is_available(self) -> bool`
-  - `probe_name(self) -> str`
-  - `run_dynamic(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]`
-  - `run_static_degraded(self, target: str | Path, *, payload: dict[str, Any] | None = None, context: dict[str, Any] | None = None, **kwargs: Any) -> dict[str, Any]`
-
+- **`MiniProgramProbe`** (symbol)
+- **`WebDynamicProbe`** (symbol)
 - **`module codebase_memory_probe`** - 探测 codebase-memory-mcp 安装、版本和当前仓库索引状态。
 - **`module desktop_probe`** - 桌面应用项目预检（项目级、只读；不安装、不运行、不修改工程）。
 - **`module differential_probe`** - differential_probe.py — 同一语料差分对照目标实现与参考实现。

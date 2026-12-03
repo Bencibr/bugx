@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
-  "contract_version": "0.1.9",
+  "contract_version": "0.1.20",
   "file_count": 22,
-  "total_bytes": 489196,
+  "total_bytes": 493929,
   "files": [
     {
       "path": "OVERVIEW.md",
@@ -25,14 +25,14 @@
     {
       "path": "reference/04_REPOSITORY_TOPOLOGY.md",
       "source": "docs/02_architecture/04_REPOSITORY_TOPOLOGY.md",
-      "bytes": 13055,
-      "sha256": "f9248a07403ad6357de4753e96286f0df07478c0e84c4699267e666b05605e54"
+      "bytes": 13056,
+      "sha256": "9c7131d173cfee714264e92fd0485091f9ae78e7e7327c0488b28c10f303ce75"
     },
     {
       "path": "hosts/platform_bugx_SKILL.md",
       "source": "skills/platform/bugx/SKILL.md",
-      "bytes": 3941,
-      "sha256": "ff372482b7bd8234eba62703c7ce707a90fe88fb4a88a9798af67a4b4101f3a0"
+      "bytes": 3943,
+      "sha256": "606ede87554ab9d09c3aea297a57e85275fede40e7423370aa5d4d066c556cd3"
     },
     {
       "path": "hosts/cline_bugx_SKILL.md",
@@ -91,20 +91,20 @@
     {
       "path": "ai/01_AI_REFERENCE.md",
       "source": "docs/03_ai/01_AI_REFERENCE.md",
-      "bytes": 73638,
-      "sha256": "f4fb6a64c2c677d45b8589cee70c3cb715b261da6434651677de0dfd31b81731"
+      "bytes": 78366,
+      "sha256": "246d4a17f01344d792f4b8ab4080c3f6b9e0247f803ab6640680135d3223fab5"
     },
     {
       "path": "ai/02_AI_USAGE.md",
       "source": "docs/03_ai/02_AI_USAGE.md",
-      "bytes": 15900,
-      "sha256": "ca9d5a85d3d9cf0e3fa4cc24396937c6db020ca825fbf98b0be9065802a031fa"
+      "bytes": 15901,
+      "sha256": "625e7d4ad7ae93492a67bd4325bdfa9ea75f6f59034d557ee3fa04f7af765440"
     },
     {
       "path": "ai/03_AI_COMMANDS.md",
       "source": "docs/03_ai/03_AI_COMMANDS.md",
-      "bytes": 46197,
-      "sha256": "ea2d4884d668c6d7ec97e14eef77d476445a7904b144ad62645fdbbe5b542ce5"
+      "bytes": 46198,
+      "sha256": "8a5327783cfb88a32b1effa8f0d7ab6b4973587bccdebcae006b2094f5efb241"
     },
     {
       "path": "hosts/bugx_SKILL.md",

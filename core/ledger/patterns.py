@@ -21,6 +21,7 @@ from .schema import (
     DEFAULT_LIMIT,
     DEFAULT_TOKEN_BUDGET,
     FTS_COLUMNS,
+    FP_REGEX,
     PATTERN_STATUSES,
     ROUTING_TAG_KEYS,
     SCHEMA_VERSION,
@@ -99,23 +100,32 @@ def with_project_profile_defaults(
     path: str | os.PathLike[str], payload: Mapping[str, Any],
 ) -> Mapping[str, Any]:
     defaults = project_profile_defaults(path)
-    if not defaults:
-        return payload
-
-    card = payload.get("card") if isinstance(payload.get("card"), Mapping) else {}
-    explicit_tags = extract_routing_tags(payload)
-    merged = {
-        key: sorted(set(defaults.get(key, [])) | set(explicit_tags.get(key, [])))
-        for key in ROUTING_TAG_KEYS
-        if defaults.get(key) or explicit_tags.get(key)
-    }
     enriched = dict(payload)
-    enriched["routing_tags"] = merged
+    if defaults:
+        card = payload.get("card") if isinstance(payload.get("card"), Mapping) else {}
+        explicit_tags = extract_routing_tags(payload)
+        merged = {
+            key: sorted(set(defaults.get(key, [])) | set(explicit_tags.get(key, [])))
+            for key in ROUTING_TAG_KEYS
+            if defaults.get(key) or explicit_tags.get(key)
+        }
+        if merged:
+            enriched["routing_tags"] = merged
 
-    raw_language = payload.get("language") if "language" in payload else card.get("language")
-    if (raw_language is None or (isinstance(raw_language, str) and not raw_language.strip())) \
-            and len(defaults.get("languages", [])) == 1:
-        enriched["language"] = defaults["languages"][0]
+        raw_language = payload.get("language") if "language" in payload else card.get("language")
+        if (raw_language is None or (isinstance(raw_language, str) and not raw_language.strip())) \
+                and len(defaults.get("languages", [])) == 1:
+            enriched["language"] = defaults["languages"][0]
+    if not enriched.get("source_fingerprint"):
+        try:
+            from core.runtime import project_profile
+
+            profile = project_profile.load_project_profile(path)
+            fingerprint = profile.get("source_fingerprint") if profile else None
+            if isinstance(fingerprint, str) and fingerprint:
+                enriched["source_fingerprint"] = fingerprint
+        except (ImportError, LessonLedgerError, OSError, ValueError, TypeError, sqlite3.Error):
+            pass
     return enriched
 
 
@@ -148,6 +158,12 @@ def normalize_pattern(payload: Mapping[str, Any], now: str | None = None) -> dic
     status = payload.get("status", "candidate")
     if status not in PATTERN_STATUSES:
         raise LessonLedgerError("status 无效")
+    raw_fingerprint = payload.get("source_fingerprint")
+    if raw_fingerprint is not None and (
+        not isinstance(raw_fingerprint, str)
+        or not FP_REGEX.fullmatch(raw_fingerprint.strip())
+    ):
+        raise LessonLedgerError("source_fingerprint 格式无效")
     timestamp = now or now_iso()
     result = {
         "pattern_id": key, "lesson_id": key, "category": category, "title": title,
@@ -171,6 +187,7 @@ def normalize_pattern(payload: Mapping[str, Any], now: str | None = None) -> dic
         "source_refs": parse_json_list(payload.get("source_refs"), "source_refs"),
         "finding_fingerprints": parse_json_list(payload.get("finding_fingerprints", []), "finding_fingerprints", False),
         "status": status, "superseded_by": payload.get("superseded_by"),
+        "source_fingerprint": raw_fingerprint.strip() if isinstance(raw_fingerprint, str) else None,
         "created_at": str(payload.get("created_at") or timestamp),
         "updated_at": str(payload.get("updated_at") or timestamp),
         "last_used_at": payload.get("last_used_at"),
@@ -191,6 +208,9 @@ def normalize_pattern(payload: Mapping[str, Any], now: str | None = None) -> dic
 
 
 def patterns_are_equal(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    # source_fingerprint 是来源指纹（provenance），不是经验语义身份：本地与云端
+    # 可能持有同一条经验的两种副本。把它纳入身份锁会让同一经验在 sync/add
+    # 时被判为冲突；新鲜度只读取该字段，不参与去重。
     return all(a.get(k) == b.get(k) for k in (
         "category", "title", "root_cause", "reflection", "probes",
         "source_refs", "applicability", "false_positive_patterns",
@@ -205,7 +225,7 @@ def patterns_are_equal(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
 def pattern_value(c: sqlite3.Connection, key: str) -> dict[str, Any]:
     cursor = c.cursor()
     try:
-        r = cursor.execute("SELECT pattern_id,category,title,root_cause,reflection,status,superseded_by,created_at,updated_at,last_used_at,use_count,hit_count,miss_count,false_positive_count,rejected_count FROM patterns WHERE pattern_id=?", (key,)).fetchone()
+        r = cursor.execute("SELECT pattern_id,category,title,root_cause,reflection,status,superseded_by,created_at,updated_at,last_used_at,use_count,hit_count,miss_count,false_positive_count,rejected_count,source_fingerprint FROM patterns WHERE pattern_id=?", (key,)).fetchone()
         if not r:
             raise LessonLedgerError(f"pattern_id 不存在: {key}")
         pid, cat, title, cause, refl, stat_v, sup, c_at, u_at, lu_at, u_cnt, h_cnt, m_cnt, fp_cnt, r_cnt = (
@@ -213,6 +233,7 @@ def pattern_value(c: sqlite3.Connection, key: str) -> dict[str, Any]:
             str(r[5]), str(r[6]) if r[6] else None, str(r[7]), str(r[8]),
             str(r[9]) if r[9] else None, int(r[10]), int(r[11]), int(r[12]), int(r[13]), int(r[14])
         )
+        source_fingerprint = str(r[15]) if r[15] else None
         groups = {
             "probe": [], "negative_control": [], "evidence": [],
             "applicability": [], "false_positive": [], "oracle": [], "tag": [],
@@ -249,6 +270,7 @@ def pattern_value(c: sqlite3.Connection, key: str) -> dict[str, Any]:
             "updated_at": u_at, "last_used_at": lu_at, "use_count": u_cnt,
             "hit_count": h_cnt, "miss_count": m_cnt,
             "false_positive_count": fp_cnt, "rejected_count": r_cnt,
+            "source_fingerprint": source_fingerprint,
             **{field: str(card.get(field) or "") for field in CARD_FIELDS},
             "routing_tags": card.get("routing_tags") if isinstance(card.get("routing_tags"), dict) else {},
         }
@@ -543,6 +565,47 @@ def routing_match(card: Mapping[str, Any], requested: Mapping[str, list[str]]) -
     return score, reasons
 
 
+def _parse_iso_timestamp(value: Any) -> dt.datetime | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed
+
+
+def freshness_factor(
+    pattern: Mapping[str, Any], current_fingerprint: str | None,
+    as_of: str, scoring: str,
+) -> tuple[float, bool]:
+    """Return ``(factor, stale)``; patterns without provenance never decay."""
+    if scoring == "base":
+        return 1.0, False
+    fingerprint = pattern.get("source_fingerprint")
+    if not isinstance(fingerprint, str) or not fingerprint:
+        return 1.0, False
+    if current_fingerprint and fingerprint != current_fingerprint:
+        return 0.5, True
+    updated = _parse_iso_timestamp(pattern.get("updated_at"))
+    moment = _parse_iso_timestamp(as_of)
+    if updated is None or moment is None:
+        return 1.0, False
+    age_days = max(0.0, (moment - updated).total_seconds() / 86400.0)
+    if age_days <= 30.0:
+        factor = 1.0
+    elif age_days >= 180.0:
+        factor = 0.5
+    else:
+        factor = 1.0 - 0.5 * (age_days - 30.0) / 150.0
+    return round(factor, 4), False
+
+
 def retrieve(path: str | os.PathLike[str], query: str = "", category: str | None = None,
              limit: int = DEFAULT_LIMIT, *, token_budget: int | None = DEFAULT_TOKEN_BUDGET,
              byte_budget: int | None = DEFAULT_BYTE_BUDGET,
@@ -550,10 +613,20 @@ def retrieve(path: str | os.PathLike[str], query: str = "", category: str | None
              exclude_pattern_ids: Iterable[str] | None = None,
              include_pattern_ids: Iterable[str] | None = None,
              created_before: str | None = None, runtime_only: bool = False,
-             routing_tags: Mapping[str, Iterable[str]] | None = None) -> list[dict[str, Any]]:
+             routing_tags: Mapping[str, Iterable[str]] | None = None,
+             current_fingerprint: str | None = None, now: str | None = None,
+             scoring: str = "freshness") -> list[dict[str, Any]]:
     from .sync_ops import validate_pattern
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
         raise LessonLedgerError("limit 必须在 1..100")
+    if scoring not in {"freshness", "base"}:
+        raise LessonLedgerError("scoring 必须是 freshness/base")
+    if current_fingerprint is not None and (
+        not isinstance(current_fingerprint, str)
+        or not FP_REGEX.fullmatch(current_fingerprint)
+    ):
+        raise LessonLedgerError("current_fingerprint 格式无效")
+    as_of = str(now or now_iso())
     tokens = [normalize_id(x) for x in re.findall(r"[\w-]+", query, re.UNICODE)]
     _cjk = re.findall(r"[\u4e00-\u9fff]", query)
     if len(_cjk) >= 2:
@@ -634,6 +707,8 @@ def retrieve(path: str | os.PathLike[str], query: str = "", category: str | None
             relevance = fts_rank.get(key)
             if relevance is not None:
                 score += min(20.0, max(0.0, -relevance))
+            freshness, stale = freshness_factor(p, current_fingerprint, as_of, scoring)
+            score *= freshness
             if pushed:
                 score += 1000
                 forced.add(key)
@@ -650,6 +725,7 @@ def retrieve(path: str | os.PathLike[str], query: str = "", category: str | None
                 "attempts_tried": p["attempts_tried"][:4],
                 "successful_solution": p["successful_solution"][:4],
                 "status": status, "match_score": score,
+                "stale": stale, "freshness": freshness, "as_of": as_of,
                 "routing_tags": p.get("routing_tags", {}),
                 "match_reasons": match_reasons,
                 "updated_at": p["updated_at"], "last_used_at": p["last_used_at"],

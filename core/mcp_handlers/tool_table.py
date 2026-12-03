@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 import sys
-from typing import Any
+from typing import Any, Mapping
 from core.planning import unit_kind
 from core.mcp_handlers import (
     HANDLER_REGISTRY,
@@ -50,8 +50,8 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
     """构建 MCP 工具元数据表 —— 角色归属与 JSON schema 的唯一声明处。
 
     DES-08：每个工具的角色与其 ``inputSchema`` 在此同处声明，使「新增一个工具」
-    只需改这一处；``HOST_TOOLS`` / ``WORKER_TOOLS`` / ``READ_ONLY_TOOLS``
-    由本表派生，``HANDLER_REGISTRY`` 由 ``_assert_tool_registry_consistent()``
+    只需改这一处；``HOST_TOOLS`` / ``WORKER_TOOLS`` / ``SHARED_ROLE_TOOLS``
+    由本表派生，``READ_ONLY_QUERY_TOOLS`` 单独维护为协议安全注解的唯一真源，``HANDLER_REGISTRY`` 由 ``_assert_tool_registry_consistent()``
     在导入期强制校验。
     """
     string_array = {"type": "array", "items": {"type": "string"}}
@@ -533,7 +533,7 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
                 }},
             }},
         }),
-        (_SHARED_ROLES, {"name": "bugx_knowledge_route", "description": "按项目分类、阶段和错误签名自动判断是否需要检索；高风险时复用有界错题/incident 检索，低风险不检索，不注入历史正文。", "inputSchema": {"type": "object", "properties": {"trigger": {"type": "string", "enum": ["preflight", "strategy", "finding", "failure"], "default": "preflight"}, "query": {"type": "string", "maxLength": 512}, "category": {"type": "string", "maxLength": 96}, "signatures": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 512}}, "context": {"type": "object", "maxProperties": 12}}}},),
+        (_SHARED_ROLES, {"name": "bugx_knowledge_route", "description": "按项目分类、阶段和错误签名自动判断是否需要检索；高风险时复用有界错题/incident 检索，低风险不检索，不注入历史正文。preflight 额外返回有界 repo_context（模块 L0 摘要 + 本地仓库心智模型），经验卡带 stale/freshness/as_of。", "inputSchema": {"type": "object", "properties": {"trigger": {"type": "string", "enum": ["preflight", "strategy", "finding", "failure"], "default": "preflight"}, "query": {"type": "string", "maxLength": 512}, "category": {"type": "string", "maxLength": 96}, "signatures": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 512}}, "context": {"type": "object", "maxProperties": 12}}}},),
         (_SHARED_ROLES, {"name": "bugx_harness_status", "description": "读取当前项目会话的共享验证 harness 注册表；只读，不安装依赖、不执行命令。", "inputSchema": {"type": "object", "properties": {}}},),
         (_SHARED_ROLES, {"name": "bugx_oracle_suggest", "description": "按单元/分类读取或提取有界 repository-contract Oracle 候选；结果仅供参考，不能直接确认 Finding。", "inputSchema": {"type": "object", "properties": {"unit": {"type": "string", "maxLength": 512}, "query": {"type": "string", "maxLength": 512}, "limit": {"type": "integer", "minimum": 1, "maximum": 5, "default": 5}}}},),
         (_SHARED_ROLES, {"name": "bugx_lesson_retrieve", "description": "按当前分类/查询按需检索最多 3 张错题经验卡（只读，600 token 上限）；只用于快速碰撞，不是提示词注入。", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "category": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 3}, "token_budget": {"type": "integer", "minimum": 100, "maximum": 600}}}},),
@@ -575,7 +575,7 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
         }),
         (_SHARED_ROLES, {
             "name": "bugx_distill_evidence",
-            "description": "结构化长堆栈与 Fuzz 输出证据蒸馏器；抽取关键异常、行号定位与断言差异至 ≤15 行，支持文本或 JSON 格式（只读）。",
+            "description": "结构化长堆栈与 Fuzz 输出证据蒸馏器；Head–Middle–Tail 保留关键异常、方向变更、行号定位与断言差异，支持文本或 JSON 格式（只读）。",
             "inputSchema": {
                 "type": "object",
                 "required": ["raw_output"],
@@ -596,6 +596,10 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
                         "enum": ["text", "json"],
                         "default": "text",
                         "description": "输出格式：text（纯文本提要）或 json（结构化字典）",
+                    },
+                    "artifact_ref": {
+                        "type": "string",
+                        "description": "可选：项目内相对路径，作为完整输出的归档引用；提供后页脚给出路径与 SHA-256，缺省则明确标注未归档",
                     },
                 },
             },
@@ -958,6 +962,18 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
                     "depth": {"type": "integer", "minimum": 1, "maximum": 2, "default": 1, "description": "跳数深度（1 或 2）"},
                     "direction": {"type": "string", "enum": ["both", "inbound", "outbound"], "default": "both", "description": "遍历方向"},
                     "graph": {"type": "object", "description": "可选自定义子图映射"},
+                    "include_impact": {"type": "boolean", "default": False, "description": "是否附带中心节点的 1-3 层入边可达注解（entry/sink 计数，结构性下界）"},
+                },
+            },
+        }),
+        (_SHARED_ROLES, {
+            "name": "bugx_contract_scan",
+            "description": "扫描同仓 API 契约：归一化服务端路由与客户端静态调用，返回悬空调用/孤儿端点候选（候选不是 Finding，需人工或差分复核）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subpath": {"type": "string", "description": "可选相对子路径过滤"},
+                    "max_candidates": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "最大返回候选数"},
                 },
             },
         }),
@@ -1018,10 +1034,43 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
 _TOOL_TABLE = _build_tool_table()
 _TOOL_ROLES = {definition["name"]: roles for roles, definition in _TOOL_TABLE}
 
-# 三个角色集合由单一真源派生（原先为三份手工维护的字面量）。
+# 角色集合由单一真源派生（原先为多份手工维护的字面量）。
 HOST_TOOLS = frozenset(d["name"] for roles, d in _TOOL_TABLE if roles == _HOST_ONLY)
 WORKER_TOOLS = frozenset(d["name"] for roles, d in _TOOL_TABLE if roles == _WORKER_ONLY)
-READ_ONLY_TOOLS = frozenset(d["name"] for roles, d in _TOOL_TABLE if roles == _SHARED_ROLES)
+SHARED_ROLE_TOOLS = frozenset(d["name"] for roles, d in _TOOL_TABLE if roles == _SHARED_ROLES)
+
+# MCP ``readOnlyHint`` 的唯一真源：仅收录经 handler 副作用审计证明**不写任何
+# 持久状态、不产生计费/消费事件**的查询工具。其余工具（包括 status/gate/
+# coverage 这类会回收过期租约、lesson/tool_matrix 会记录消费事件、retrieve_slice/
+# inspect_source 会记录节省账本、scheduling_telemetry 会经 status 标记过期 lease
+# 的"读起来像只读"的工具）一律 readOnlyHint=False。
+# 保守原则：误标只读比不标更危险——宿主可能据此跳过审批或并发调用。
+READ_ONLY_QUERY_TOOLS = frozenset({
+    "bugx_supervisor_merge_status",
+    "bugx_harness_status",
+    "bugx_oracle_suggest",
+    "bugx_efficiency_card",
+    "bugx_get_stage_harness",
+    "bugx_distill_evidence",
+    "bugx_global_telemetry",
+    "bugx_mining_explore",
+    "bugx_mining_audit",
+    "bugx_test_mutate",
+    "bugx_contract_scan",
+    "bugx_memory_query",
+    "bugx_query_behavior_graph",
+    "bugx_audit_web_conformance",
+})
+
+
+def _with_mcp_annotations(definition: Mapping[str, object]) -> dict[str, object]:
+    """Return a copy carrying protocol-level safety hints (never mutates the table)."""
+    annotated = dict(definition)
+    annotated["annotations"] = {
+        "readOnlyHint": annotated.get("name") in READ_ONLY_QUERY_TOOLS,
+        "destructiveHint": False,
+    }
+    return annotated
 
 
 def _get_active_tool_table() -> Any:
@@ -1047,6 +1096,12 @@ def _assert_tool_registry_consistent() -> None:
         raise RuntimeError(
             "MCP 工具元数据与 handler 注册表不一致："
             f"缺少 handler 的定义={missing}；缺少定义的 handler={orphan}"
+        )
+    unknown_read_only = sorted(READ_ONLY_QUERY_TOOLS - defined)
+    if unknown_read_only:
+        raise RuntimeError(
+            "readOnlyHint 单一真源引用了不存在的工具："
+            f"{unknown_read_only}"
         )
 
 
@@ -1076,9 +1131,17 @@ def _tool_definitions(role: str | None = None) -> list[dict[str, object]]:
     """
     table = _get_active_tool_table()
     if role is None:
-        return [definition for _roles, definition in table]
+        return [_with_mcp_annotations(definition) for _roles, definition in table]
     if role == "worker":
-        return [definition for roles, definition in table if definition["name"] in _WORKER_CORE_TOOL_NAMES]
-    return [definition for roles, definition in table if role in roles]
+        return [
+            _with_mcp_annotations(definition)
+            for roles, definition in table
+            if definition["name"] in _WORKER_CORE_TOOL_NAMES
+        ]
+    return [
+        _with_mcp_annotations(definition)
+        for roles, definition in table
+        if role in roles
+    ]
 
 

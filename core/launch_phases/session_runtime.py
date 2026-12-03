@@ -309,6 +309,7 @@ def _default_runtime() -> dict:
         "startup_observation": None,
         "startup_intent": None,
         "startup_result": None,
+        "startup_git_state": None,
         # DOC-138: explicit host-agent autonomous mode.  The policy/hash are
         # captured at Session start and must not be inferred from model output.
         "host": None,

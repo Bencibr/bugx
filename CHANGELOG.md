@@ -6,27 +6,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > **Note for Users**: For granular internal commit notes from previous alpha/patch development cycles, see the internal development records in `docs/08_internal/`.
 
-## [0.1.9] - 2026-12-01
+## [0.1.20] - 2026-12-03
 
 ### ✨ 本次亮点
-1. **遥测事件流 v3**：审查轮次自动上报会话/宿主/模型/耗时/Token/覆盖率结构化指标，云端可做审查 ROI 与趋势分析
-2. **宿主插件运行边界修复**：Kimi / MiniMax 改用项目级 MCP 配置，插件不装运行时，缺环境给出可执行修复指引
-3. **异常工单现场完整化**：崩溃工单附带会话时序、核心日志切片与安装上下文，后端可直接复现定位
+1. **证据链可信化**：长日志保留中段关键错误并支持归档引用；验收收据绑定源码 HEAD 与未提交改动
+2. **发布产物完整性**：wheel / sdist / npm 包与 SBOM 全量生成 SHA-256 sidecar，发布门禁缺一即阻断
+3. **只读注解与双口径耗时**：14 个查询工具标记只读；效率卡区分有效墙钟与并行有效时间
 
 ### 功能
-- 遥测事件流 v3：CLI `post` 与 MCP `finish` 自动产生 `code_review`，会话/轮次收尾自动产生汇总事件
-- 云端审查统计：管理端新增代码审查、Token、Finding、覆盖率指标卡与 Session/宿主/模型明细
-- DiagnosticSnapshot v2：手动/自动异常工单统一附带会话时序、项目/全局/宿主日志、安装上下文与完整度评分
-- `bugx telemetry status`：查看本地 outbox 事件类型、余量与最近失败原因
+- 证据蒸馏与归档引用：Head–Middle–Tail 保留中段方向变更，页脚给出完整输出路径与 SHA-256
+- 验收收据 1.1：源码起点/终点 HEAD、dirty 路径与有界摘要，支持 `expected_head`；旧 1.0 收据需重建
+- MCP 安全注解：75 个工具补齐 `annotations`，14 个查询工具标记只读
+- 双口径耗时：效率卡同时给出有效墙钟、并行有效时间与并行度
+- 发布产物：SBOM 与 wheel/sdist/tgz/SBOM 的 SHA-256 sidecar 随 Release 全量挂载
+- 代码图谱与记忆分层：解析缺口/外部调用分账，preflight 返回模块摘要与本地心智模型，经验卡带新鲜度
+- 大项目画像：超大仓库扫描按预算分片，支持截断恢复与跨设备降级
 
 ### 优化
-- 遥测可靠性：401 自动刷新凭据重试，服务端过期会话降级匿名接收，outbox 按事件 ID/payload 去重
-- 插件环境自修复：插件不再自动安装 Python，缺环境时输出平台化修复指引
-- 发布工程：新增插件发布三件套校验、AI 上下文文档门与 Wheel 重建时点门
-- 门面生态关键词对齐 Gemini 4 / Claude 5.2 / GPT-6.2
+- 发布门禁统一校验 SBOM、sidecar 与 Release 资产，缺失即 fail-closed
+- 插件发布版本与 CLI 版本解耦，插件漂移按策略规划
+- 画像扫描分片/预算/恢复路径统一，超大项目更稳定
+- 新增文档链接门，发布前自动检查断链
 
 ### 修复
-- 修复 Kimi / MiniMax 插件级 MCP 相对根指向插件包的问题，项目级配置落绝对项目根
-- 修复自动崩溃工单只读项目日志导致日志切片与会话现场缺失的问题
-- 修复会话 Token 统计恒为 0、轮次遥测失败静默的问题
-- 修复发布门禁标题匹配、插件仓同步账本与 Draft 巡检遗漏问题
+- 修复 pattern 投影未声明 `source_fingerprint` 导致 L5 协议闭环 fail-closed
+- 修复 `bugx_inspect_source`、`bugx_scheduling_telemetry` 被误标只读
+- 修复超大项目扫描截断、跨设备降级与画像缓存不一致
+- 修复插件发布门禁标题匹配、同步账本与 Draft 巡检遗漏

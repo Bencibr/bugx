@@ -1,6 +1,6 @@
 # BugX 架构总览
 
-> **版本**: 0.1.9 | **更新日期**: 2026-12-01 | **定位**: Diátaxis - Explanation (系统高层架构与设计白皮书)
+> **版本**: 0.1.20 | **更新日期**: 2026-12-03 | **定位**: Diátaxis - Explanation (系统高层架构与设计白皮书)
 > 本文是 BugX 生产源仓的设计入口：一张图看懂分层、框架与数据流。面向使用、集成与二次开发的工程师。
 
 > [!IMPORTANT]
@@ -411,7 +411,7 @@ tool lookup/tool matrix；因此未验证远端经验不会直接影响运行时
 
 `pre/round` 生成的 `lesson_context` 会由 `worker_orchestrator` 追加紧凑的分类和检索能力到每个
 Worker 的共享指令，不追加 pattern、incident 或 tool experience 正文。Worker 先按语言/运行时/
-框架/表面/检查画像调用 `bugx_knowledge_route`；高风险才继续调用只读 MCP 做有界检索和错误签名快速碰撞，低风险不检索；返回值始终是不可信资料。
+框架/表面/检查画像调用 `bugx_knowledge_route`；高风险才继续调用只读 MCP 做有界检索和错误签名快速碰撞，低风险不检索；返回值始终是不可信资料。preflight 额外在固定预算内返回 `repo_context`（模块 L0 摘要 + 仅基于本地 incident/review/tool_usage 的确定性 mental model）；经验卡检索带 `stale/freshness/as_of`，`source_fingerprint` 不匹配只降权不删除，通用经验不衰减。
 Worker 若实际复用 pattern 必须在最终 Finding 回填 `pattern_id`，若实际调用工具则回填 `tools`，post
 才会分别形成复用计数和工具反馈。`consumption_events` 区分 selected/retrieved，MCP 相同请求用
 参数哈希幂等；project/global 事件分账本记录，metrics 只报告 selected/retrieved/feedback 对应的当前语义。
@@ -2859,6 +2859,7 @@ observation ID 的真实 CheckResult 关联；缺少执行证据时结果为未�
 4. **确定性规划器（QueryPlanner）**：支持同义词泛化映射（find, inspect, callers, callees, recall, search），前置安全拦截杜绝自旋锁与注入风险；
 5. **MCP 工具矩阵开放**：新增 `bugx_retrieve_slice`、`bugx_extract_ego_subgraph` 与 `bugx_memory_query` 暴露给 Host/Worker，通过 `_assert_tool_registry_consistent` 双向守卫；
 6. **实测 A/B 数据**：Top-1 命中率 60% → 90%（+30%），上下文 Token 74,140 → 9,342（-87.4%），敏感凭据泄露 500/500 → 0/500（100% 物理脱敏）。
+7. **记忆分层与新鲜度（DOC-012）**：`project_profiler` 以既有 `code_modules` 生成模块 L0 摘要，写入 `project_modules` 表并与 profile 的 revision/fingerprint 同事务配对；`mental_model` 只聚合本地 incident/review/tool_usage，不进入调度或覆盖；pattern 的 `source_fingerprint` 驱动 30–180 天衰减与指纹失效降权（只降权、不删除，强制返回不受影响）。
 
 ```mermaid
 flowchart LR
@@ -3333,5 +3334,17 @@ flowchart TB
 - **唯一文件锁权威（`core/secure_atomic.py::file_lock`）**：全仓文件锁统一经由 `file_lock(path, shared=..., mode="wait"|"try", timeout=...)` 获取，拒绝符号链接组件与异常权限（`0600`/`0700`），严禁 `unlink()` 破坏性删锁或基于 PID 存活猜测接管他人锁；平台缺少 `fcntl`/`msvcrt` 时抛出强类型 `LockBackendMissing(LockUnsupported)` 实行 fail-closed 阻断（`ai_advisor.DeterministicHealer.heal_stale_locks()` 仅做只读枚举）。
 - **不可信输入包络（`core/governance/untrusted_envelope.py`）**：统一约束外部宿主输入与未受信任载荷的结构化隔离边界，并纳入 `core/engine-integrity.json` 完整性签名清单。
 - **有界 no-follow 普通文件读取（`core/secure_atomic.py::read_regular_file`）**：凭据等敏感文件只接受限定大小的普通文件；POSIX 从根目录逐级 `openat(O_NOFOLLOW|O_DIRECTORY)` 固定父目录，非 dirfd 平台检查 junction/reparse point 并复核打开前后文件身份。`O_NONBLOCK` 使 FIFO 在类型校验前打开也不会阻塞，读取中大小/mtime/身份变化一律 fail-closed；飞轮凭据加载不得回退到跟随链接的路径读取。
+
+### 图证据诚实性与同仓契约面（0.1.9 Build 2 / DOC-011）
+
+`core/runtime/project_graph.py` 从"边集合"升级为"边集合 + 分母"：
+
+- `build_graph` 输出 `resolution`：本地 AST / tree-sitter / LSP 三层调用边计数，`unresolved_local`（歧义、动态接收者、本地缺符号）与 `external_or_unknown`（本仓无候选的外部/内建调用）分开；`unresolved_by_node` 有界（≤5000）并带 `by_node_truncated`；后端状态（`python_ast` / `tree_sitter` / `codebase_memory`）显式暴露。
+- `codebase_memory_bridge` 的 `knowledge_graph.dropped` 区分 `outside_local` / `same_file` / `low_confidence` / `untrusted_strategy` / `unresolved_symbol` / `duplicate`；低置信度聚合计数不可得时为 `null`，不伪造 0。
+- `compute_reach`（默认关闭，`incremental_plan` 开启）构建 1–3 层 entry 正向 / sink 反向可达索引；`impact_for_node` 提供单节点 entry/sink 注解；两者都是结构性下界，不参与 Finding 门禁。
+- `core/coverage/contract_discovery.py` 新增同仓 provider/consumer 归一化扫描，经 `bugx_contract_scan` 暴露（Host 规划期工具；Worker 通道仍受 DOC-241 A5 的 10 工具暴露白名单约束）；候选不是 Finding。
+- `core/retrieval/savings_ledger.py` 提供进程会话级 token 节省账本（每会话每文件一次、单次最多 8 文件、无新文件不记账），经 `bugx_efficiency_card.retrieval_savings` 暴露。
+
+三者共同遵循"不完整必须显式"：`graph_complete` / `call_graph_complete` / `by_node_truncated` / `complete` / `skipped_files` / `scope=process_session` 均为可观测字段，禁止用返回边数或 0 值冒充完整事实。
 
 

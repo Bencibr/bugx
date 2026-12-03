@@ -305,14 +305,21 @@ def list_projects_json(
     environment: dict[str, str] | None = None,
     timeout_seconds: float | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Read the machine-readable project payload used by every BugX path."""
+    """Read the machine-readable project payload used by every BugX path.
+
+    ``--limit 1000`` is required: CBM's default project window is 50, so on a
+    machine with hundreds of indexed repositories a freshly indexed probe is
+    invisible to the default listing and the critical codebase-memory gate
+    blocks ``pre`` even though ``index_repository`` succeeded.  1000 covers
+    the observed 395-project machine with headroom while staying bounded.
+    """
     timeout = _cli_timeout_seconds() if timeout_seconds is None else min(
         CLI_TIMEOUT_MAX_SECONDS, max(0.5, float(timeout_seconds)),
     )
     return _run(
         [
             executable, "cli", "--quiet", "list_projects",
-            "--format", "json", "--detail", "stats",
+            "--format", "json", "--detail", "stats", "--limit", "1000",
         ],
         timeout=timeout, env=environment or _probe_environment(),
     )

@@ -183,6 +183,11 @@ def build_pattern_payload(
         "source_refs": [_SOURCE_REF],
         "finding_fingerprints": sorted(set(fingerprints)),
         "status": "candidate",
+        "source_fingerprint": (
+            _text(profile.get("source_fingerprint"), 128)
+            if isinstance(profile, Mapping) and profile.get("source_fingerprint")
+            else None
+        ),
         "routing_tags": _profile_tags(profile),
         "severity": _text(finding.get("severity"), 20).upper(),
         "language": _text(finding.get("language") or finding.get("language_version"), 50),
@@ -649,14 +654,3 @@ def materialize_confirmed_knowledge(
         "review_status": result.get("review_status") or result.get("status"),
     })
     return result
-
-
-def _self_check() -> None:
-    finding = {"id": "x", "title": "SQL injection", "root_cause": "untrusted query input"}
-    assert classify_finding(finding) == "injection"
-    assert classify_finding({**finding, "category": "custom"}) == "custom"
-    assert _SOURCE_REF == "auto://confirmed-finding"
-
-
-if __name__ == "__main__":
-    _self_check()

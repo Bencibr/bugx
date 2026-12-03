@@ -1,8 +1,8 @@
 # BugX 审计流程
 
-> **版本**: 0.1.9 | **更新日期**: 2026-12-01 | **定位**: Diátaxis - Explanation (核心生命周期与状态机时序)
+> **版本**: 0.1.20 | **更新日期**: 2026-12-03 | **定位**: Diátaxis - Explanation (核心生命周期与状态机时序)
 > 本文是 BugX 全生命周期审计时序、状态流转与门禁判定依据。面向人类工程师与系统架构师。
-> **当前基线**：0.1.9 / Build 1　|　**更新日期**: 2026-11-28　|　**读者**：使用 BugX 的项目维护者
+> **当前基线**：0.1.20 / Build 1　|　**更新日期**: 2026-12-03　|　**读者**：使用 BugX 的项目维护者
 
 本文按首次接入、启动预飞、审查执行和结果处理，说明一轮 BugX 审计如何走完。安装细节见 [01_USER_GUIDE.md](../../docs/01_guides/01_USER_GUIDE.md)，系统分层见 [01_ARCHITECTURE.md](01_ARCHITECTURE.md)，宿主命令契约见 [01_AI_REFERENCE.md](../../docs/03_ai/01_AI_REFERENCE.md)。
 
@@ -1077,6 +1077,7 @@ sequenceDiagram
 
 内部设计账本 与 内部设计账本 记录检索设计审计与当前源码落点；这不是协议闭环、真实宿主或全案验收结论。
 普通项目源码包含倒数排名融合（`RRFEngine`）、代码切片（`SliceExtractor`）、语法自愈（`SliceNormalizer`）与命名空间隔离记忆（`MemoryStore`）路径；大项目 Xerj Sidecar 的受管安装、发行资产、协议和真实宿主验收仍 `UNVERIFIED`。
+DOC-012 在有界检索前增加两层确定性信息：`bugx_knowledge_route` 的 preflight 返回 `repo_context`（模块 L0 摘要 + 本地 mental model），pattern 卡带 `stale/freshness/as_of`；两者都不改变调度、覆盖或 Finding 判定。
 MCP 工具面包含 `bugx_retrieve_slice`、`bugx_extract_ego_subgraph` 与 `bugx_memory_query` 的实现/注册路径；局部 A/B 或模块证据不等于 Host 与 Worker 已完成真实 ACP 闭环，也不自动改变 coverage/finish。
 
 ```mermaid

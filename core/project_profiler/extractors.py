@@ -8,7 +8,8 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +19,11 @@ from .constants import (
     CONTENT_SCAN_BYTES,
     CONTENT_SCAN_FILES,
     CONTENT_SUFFIXES,
+    DEFAULT_CONTENT_BUDGET_BYTES,
+    DEFAULT_FILE_LIMIT,
     DETECTOR_VERSION_BASE,
     ENTRYPOINT_NAMES,
+    FINGERPRINT_SAMPLE_BYTES,
     FORMS,
     HTTP_MARKERS,
     LANGUAGES_BY_EXT,
@@ -473,6 +477,22 @@ def add_path_signals(rel: str, name: str, signals: dict[str, set[str]], ev_list:
         add_signal(signals, "surfaces", "native")
 
 
+def _is_version_manifest(path: Path) -> bool:
+    """Files whose content feeds runtime/framework/build facts.
+
+    ``extract_version_facts`` previously read every source file (up to
+    ``MAX_MANIFEST_BYTES`` each) before deciding it was irrelevant.  On large
+    repositories that turned a metadata walk into a full-tree read.  Keep the
+    scanner limited to manifests, version files and project/build descriptors.
+    """
+    name = path.name.casefold()
+    if name in VERSION_FILES or is_manifest_name(name):
+        return True
+    if name.endswith((".csproj", ".fsproj", ".vbproj")):
+        return True
+    return path.suffix.casefold() in {".pro", ".sln", ".xcodeproj"}
+
+
 def extract_version_facts(
     files: list[tuple[str, Path, int, str]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -504,6 +524,8 @@ def extract_version_facts(
         ))
 
     for rel, path, _size, _digest in files:
+        if not _is_version_manifest(path):
+            continue
         name = path.name.casefold()
         text = read_bounded(path)
         low = text.casefold()
@@ -703,18 +725,46 @@ def extract_version_facts(
     return runtime_facts, framework_facts, build_targets, toolchains, unknowns
 
 
-def stable_files(root: Path, *, file_limit: int, byte_limit: int) -> tuple[list[tuple[str, Path, int, str]], bool, int]:
-    result: list[tuple[str, Path, int, str]] = []
-    total_bytes = 0
-    truncated = False
+@dataclass
+class _WalkState:
+    """Mutable status carried through a metadata-only tree walk."""
+
+    truncated: bool = False
+    limit_reached: bool = False
+    skipped_files: int = 0
+
+
+@dataclass
+class ProfileFileScan:
+    """Result of the two-budget project scan used by the profile detector."""
+
+    files: list[tuple[str, Path, int, str]] = field(default_factory=list)
+    truncated: bool = False
+    content_truncated: bool = False
+    scanned_bytes: int = 0
+    skipped_files: int = 0
+
+
+def _walk_project_files(
+    root: Path, *, file_limit: int, state: _WalkState,
+) -> Iterator[tuple[str, Path, int, os.stat_result]]:
+    """Yield every eligible regular file without reading its content.
+
+    The walk is metadata-only, so even a very large repository can be
+    inventoried in shards without the old 16 MiB sample-read ceiling aborting
+    classification.  Content reads are budgeted separately by the callers.
+    """
     if not root.is_dir():
-        return result, True, 0
+        state.truncated = True
+        return
 
     def mark_walk_error(_error: OSError) -> None:
-        nonlocal truncated
-        truncated = True
+        # An unreadable directory (permissions, OneDrive placeholder hydration)
+        # makes the scan incomplete, but os.walk keeps visiting sibling dirs.
+        state.truncated = True
 
     gitignore_rules: list[str] | None = None
+    emitted = 0
 
     def _scope_excluded(relative: Path, *, is_dir: bool) -> bool:
         if _symbol_index is None:
@@ -751,66 +801,186 @@ def stable_files(root: Path, *, file_limit: int, byte_limit: int) -> tuple[list[
             and not _scope_excluded(relative_dir / d, is_dir=True)
         )
         for name in sorted(filenames):
-            if len(result) >= file_limit:
-                truncated = True
-                break
+            if emitted >= file_limit:
+                state.limit_reached = True
+                return
             path = Path(dirpath) / name
             if path.is_symlink() or not path.is_file():
                 continue
             rel = safe_relative(root, path)
             if rel is None:
                 continue
-            if total_bytes >= byte_limit:
-                truncated = True
-                break
             if _scope_excluded(rel, is_dir=False):
                 continue
             try:
                 before = path.lstat()
-                if not stat.S_ISREG(before.st_mode):
-                    continue
-                size = int(before.st_size)
-                sample_size = min(size, 1024 * 1024)
-                if total_bytes + sample_size > byte_limit:
-                    truncated = True
-                    break
-                with path.open("rb") as stream:
-                    opened = os.fstat(stream.fileno())
-                    before_signature = (
-                        before.st_dev, before.st_ino, before.st_size,
-                        before.st_mtime_ns, before.st_ctime_ns,
-                    )
-                    opened_signature = (
-                        opened.st_dev, opened.st_ino, opened.st_size,
-                        opened.st_mtime_ns, opened.st_ctime_ns,
-                    )
-                    if before_signature != opened_signature:
-                        truncated = True
-                        continue
-                    sample = stream.read(sample_size)
-                    after = os.fstat(stream.fileno())
-                after_signature = (
-                    after.st_dev, after.st_ino, after.st_size,
-                    after.st_mtime_ns, after.st_ctime_ns,
-                )
-                if len(sample) != sample_size or before_signature != after_signature:
-                    truncated = True
-                    continue
             except OSError:
-                truncated = True
+                state.skipped_files += 1
                 continue
-            file_digest = hashlib.sha256()
-            file_digest.update(sample)
-            file_digest.update(b"\0")
-            file_digest.update(
-                f"{size}\0{before.st_mtime_ns}\0{before.st_ctime_ns}".encode("ascii")
+            if not stat.S_ISREG(before.st_mode):
+                continue
+            emitted += 1
+            yield rel, path, int(before.st_size), before
+
+
+def _digest_sample(
+    path: Path, before: os.stat_result, size: int, sample_size: int,
+    state: _WalkState,
+) -> tuple[str, int] | None:
+    """Read one bounded sample and return ``(digest, read_bytes)``.
+
+    A transient file change or unreadable file only skips that sample; the
+    caller keeps the file in the inventory with a metadata digest.
+    """
+    try:
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            before_signature = (
+                before.st_dev, before.st_ino, before.st_size,
+                before.st_mtime_ns, before.st_ctime_ns,
             )
-            digest = file_digest.hexdigest()
-            result.append((rel, path, size, digest))
-            total_bytes += sample_size
-        if truncated:
+            opened_signature = (
+                opened.st_dev, opened.st_ino, opened.st_size,
+                opened.st_mtime_ns, opened.st_ctime_ns,
+            )
+            if before_signature != opened_signature:
+                state.skipped_files += 1
+                return None
+            sample = stream.read(sample_size)
+            after = os.fstat(stream.fileno())
+        after_signature = (
+            after.st_dev, after.st_ino, after.st_size,
+            after.st_mtime_ns, after.st_ctime_ns,
+        )
+        if len(sample) != sample_size or before_signature != after_signature:
+            state.skipped_files += 1
+            return None
+    except OSError:
+        # Windows/OneDrive/AV can transiently lock a single file.  Skip it and
+        # keep walking: aborting here used to stop the entire scan before
+        # nested source dirs (crates/, src/, pkg/) were seen.
+        state.skipped_files += 1
+        return None
+    file_digest = hashlib.sha256()
+    file_digest.update(sample)
+    file_digest.update(b"\0")
+    file_digest.update(
+        f"{size}\0{before.st_mtime_ns}\0{before.st_ctime_ns}".encode("ascii")
+    )
+    return file_digest.hexdigest(), sample_size
+
+
+def _metadata_digest(rel: str, size: int, before: os.stat_result) -> str:
+    """Stable digest for files whose content was outside the sample budget."""
+    digest = hashlib.sha256()
+    digest.update(b"meta\0")
+    digest.update(rel.encode("utf-8", errors="replace"))
+    digest.update(b"\0")
+    digest.update(
+        f"{size}\0{before.st_mtime_ns}\0{before.st_ctime_ns}".encode("ascii")
+    )
+    return digest.hexdigest()
+
+
+def stable_files(root: Path, *, file_limit: int, byte_limit: int) -> tuple[list[tuple[str, Path, int, str]], bool, int]:
+    """Legacy bounded scan retained for arbitration and compatibility.
+
+    New profile detection uses :func:`scan_project_files`, which inventories the
+    whole tree and budgets content reads separately.
+    """
+    result: list[tuple[str, Path, int, str]] = []
+    total_bytes = 0
+    state = _WalkState()
+    for rel, path, size, before in _walk_project_files(root, file_limit=file_limit, state=state):
+        if total_bytes >= byte_limit:
+            state.limit_reached = True
             break
+        sample_size = min(size, 1024 * 1024)
+        if total_bytes + sample_size > byte_limit:
+            state.limit_reached = True
+            break
+        got = _digest_sample(path, before, size, sample_size, state)
+        if got is None:
+            continue
+        digest, read_bytes = got
+        result.append((rel, path, size, digest))
+        total_bytes += read_bytes
+    truncated = state.truncated or state.limit_reached or state.skipped_files > 0
+    if not root.is_dir():
+        truncated = True
     return result, truncated, total_bytes
+
+
+def scan_project_files(
+    root: str | os.PathLike[str],
+    *,
+    file_limit: int = DEFAULT_FILE_LIMIT,
+    content_budget: int = DEFAULT_CONTENT_BUDGET_BYTES,
+    sample_bytes: int = FINGERPRINT_SAMPLE_BYTES,
+) -> ProfileFileScan:
+    """Inventory every file and spend content reads inside a bounded budget.
+
+    Large projects stay usable: all paths contribute language/form/surface
+    signals, manifests are always read, and only fingerprint/content sampling
+    is capped.  When the budget is exhausted, remaining files keep a metadata
+    digest and are reported through ``content_truncated`` rather than silently
+    dropping out of the profile.
+    """
+    root = Path(root)
+    state = _WalkState()
+    inventory = list(_walk_project_files(root, file_limit=file_limit, state=state))
+    digests: dict[str, str] = {}
+    scanned_bytes = 0
+    content_truncated = False
+
+    # Manifests drive frameworks/runtimes and are small: read them first even
+    # when the ordinary content budget is tight.
+    for rel, path, size, before in inventory:
+        if not _is_version_manifest(path):
+            continue
+        sample_size = min(size, MAX_MANIFEST_BYTES)
+        got = _digest_sample(path, before, size, sample_size, state)
+        if got is None:
+            content_truncated = True
+            digests[rel] = _metadata_digest(rel, size, before)
+            continue
+        digest, read_bytes = got
+        digests[rel] = digest
+        scanned_bytes += read_bytes
+
+    # Shard the remaining content reads by the budget; unread files still keep
+    # a metadata fingerprint and their path signals.
+    for rel, path, size, before in inventory:
+        if rel in digests:
+            continue
+        sample_size = min(size, sample_bytes)
+        if scanned_bytes + sample_size > content_budget:
+            content_truncated = True
+            digests[rel] = _metadata_digest(rel, size, before)
+            continue
+        got = _digest_sample(path, before, size, sample_size, state)
+        if got is None:
+            content_truncated = True
+            digests[rel] = _metadata_digest(rel, size, before)
+            continue
+        digest, read_bytes = got
+        digests[rel] = digest
+        scanned_bytes += read_bytes
+
+    files = [
+        (rel, path, size, digests[rel])
+        for rel, path, size, _before in inventory
+    ]
+    truncated = state.truncated or state.limit_reached or state.skipped_files > 0
+    if not root.is_dir():
+        truncated = True
+    return ProfileFileScan(
+        files=files,
+        truncated=truncated,
+        content_truncated=content_truncated,
+        scanned_bytes=scanned_bytes,
+        skipped_files=state.skipped_files,
+    )
 
 
 # Compatibility aliases

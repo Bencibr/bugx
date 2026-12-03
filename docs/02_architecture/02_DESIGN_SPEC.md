@@ -1,6 +1,6 @@
-# BugX 0.1.9 System Architecture & Design Specification
+# BugX 0.1.20 System Architecture & Design Specification
 
-> **版本**: 0.1.9 | **更新日期**: 2026-12-01 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
+> **版本**: 0.1.20 | **更新日期**: 2026-12-03 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
 > 🔒 **内部管理资产**：本文档为 BugX 系统内部底层实现契约、历史缺陷审定修复记录与自动化验证门禁总卷，仅供核心研发团队与系统维护者查阅。  
 > 最终用户请参阅面向用户的公开文档：[用户指南 (01_USER_GUIDE.md)](../../docs/01_guides/01_USER_GUIDE.md)、[命令手册 (02_COMMANDS.md)](../../docs/01_guides/02_COMMANDS.md)、[架构总览 (01_ARCHITECTURE.md)](01_ARCHITECTURE.md) 与 [核心流程 (03_BUGX_AUDIT_FLOW.md)](03_BUGX_AUDIT_FLOW.md)。  
 > 历史提案与测试执行记录只作审计留痕，不代表当前仓库仍保留对应文件；当前资产边界以本节和 `AGENTS.md` 为准。
@@ -1501,6 +1501,15 @@ completion is emitted by `bugx completion bash|zsh|fish` using only native shell
 - `guide_budget.py --modal-density` 是规范密度报告的唯一命令入口，默认运行不增加额外输出。
 - `.bugx/knowledge/cloud-synced.json` 只保留云端 Pull 的诊断快照；V2 `sync_pull` 是唯一账本导入路径，避免隔离文件再派生第二套信任提升流程。
 
+### 2.0.1 Memory layering and freshness (DOC-012)
+
+- **Storage**：账本 schema 升至 15。`patterns` 新增可空 `source_fingerprint`；新增 `project_modules(project_key, module_path, digest_version, l0, file_count, code_file_count, languages, source_fingerprint, revision, updated_at)`，与 `project_profile` 在同一事务内全量替换。迁移必须显式执行 `bugx lesson migrate`，先备份 `.pre-migrate.bak`，失败自动回滚。
+- **Module L0**：`core/project_profiler/modules.py` 只消费 `detect_project_profile` 已算出的 `code_modules`，不额外读文件；输出按代码文件数确定性排序，最多 24 条。读取时 `project_modules.revision`/`source_fingerprint` 必须与当前 profile 一致，否则返回 `stale`，禁止混用两代摘要。
+- **Mental model**：`core/retrieval/mental_model.py` 只聚合本地 `incidents`、`reviews`、`tool_usage`；输出类别计数、签名频次、工具命中偏好；样本不足返回 `insufficient_data`。硬不变量：不进入 `TaskScheduler.score_unit`、不改变 coverage、不参与 Finding 判定。
+- **Freshness**：`patterns.retrieve` 接受 `current_fingerprint`、`now`、`scoring`（`freshness|base`，仅供 A/B）。带指纹且不匹配 → 0.5；匹配 → 30 天内 1.0、180 天线性降至 0.5；无指纹 → 1.0；强制返回不受因子影响。响应带 `stale`/`freshness`/`as_of`。
+- **Evaluation**：`lesson_replay.evaluate_gain` 增加 token/byte 成本与 `tokens_per_hit`；新增 `evaluate_freshness` 输出 `hit_rate_delta`/`mrr_delta`/`tokens_delta` 与门禁 `informative/passed`。0 命中的 A/B 不得判为通过。
+- **Contract**：`bugx_knowledge_route` 仅 preflight 返回 `repo_context`（`module_map` ≤8 条、`mental_model`、`truncated`），preflight 总预算 1050 token，超限按固定顺序裁剪；其他 trigger 不返回该字段。
+
 ### 2.1 Engine-State Separation (DOC-004)
 - **Global Engine Core (`~/.bugx/core/`)**: All shared prompt contracts, runtime validators, probes, and algorithms are stored globally in `~/.bugx/core/`. `bugx init/install` performs safe integrity reconciliation and atomically refreshes it when needed; `--force` is reserved for explicit legacy/static-entity replacement.
 - **Global-only runtime resolution**: Projects contain no executable `.bugx/core` entity, symlink, junction, or static snapshot. Runtime scripts resolve the single global engine through the CLI (`bugx engine path --name <file>`).
@@ -2849,6 +2858,7 @@ sequenceDiagram
    - 如实界定安全能力边界：收据提供**已提交状态绑定（Committed-State Binding）+ 账本可复算交叉检验 + 漂移检测（Drift Detection）**，防范未提交状态单字节篡改、空门禁证据通过与状态矛盾；显式披露结构性限度（具备提交权限的本地协同伪造需后续依赖外部 PKI 签名设施）；
    - 提供 `verify_acceptance_receipt()` 校验器，实现零人工的证据链一键核验。
    - 严格 CLI 核验必须对标准工件哈希键缺失或值为 `null` fail-closed；非严格诊断保留兼容读取能力。
+   - **来源绑定（DOC-013）**：`receipt_version` 升至 `1.1`，新增 `source_binding`，记录起点/终点 HEAD、start/end dirty 路径、`new_dirty_paths`、`.bugx` 运行态过滤、`head_drift`、`commit_policy/status`、有界 `worktree_digest` 与 `bound|dirty_declared|partial|unknown`。COMPLETE 只接受 `bound`（零新增 dirty）或 `dirty_declared`（`manual`/`not_applicable`/提交 pending 的显式未提交改动，附路径与 digest）；`partial|unknown` fail-closed。校验器新增可选 `expected_head`，用于声明「当前工作树已验证」；历史收据不传。
 
 5. **宪法级 8 类故障注入矩阵与确定终态闭环**：
    - 涵盖超时故障、MCP 协议故障、Checkpoint 校验拒绝、Heartbeat 丢失与租约超时回收、Provider 429 限流故障、墙钟/轮次预算耗尽、Open Finding 留痕收敛、宿主输出截断；
@@ -6583,3 +6593,137 @@ sequenceDiagram
 | 验收工件/收据读到分片快照 | post_receipt 读取时自动合并 sidecar，coverage_debt_units 口径不变 |
 | 锁 | coverage 写仅发生在主锁内 persist，不引入第二把锁 |
 | from_dict 顺序校验引用 coverage（business_admissions 成员校验） | sharded 形态下结构校验照做、成员校验延迟到 sidecar merge 后（新增 `validate_business_admissions`，L4 复跑 10/10） |
+
+## DOC-011 Gortex 借鉴改造：解析诚实性 / 反向可达 / 契约扫描 / 节省账本（0.1.9；验收窗口 Build 2）
+
+### 背景与边界
+
+评估 `zzet/gortex`（Apache-2.0，Go + tree-sitter + SQLite 代码知识图谱）后确认：其整体能力与 BugX 必装核心图谱引擎 `codebase-memory-mcp` 高度重叠，**不整体引入**；只借鉴四个契约级设计。所有改动均为增量注解/新模块/新工具，不改变既有覆盖单元集合与 Finding 门禁。
+
+```mermaid
+flowchart LR
+    G[project_graph.build_graph] --> R[resolution 解析诚实性]
+    G --> H[reach 反向可达 1-3 层]
+    R --> E[bugx_extract_ego_subgraph resolution]
+    H --> E
+    H --> I[incremental_plan reach / impact_score]
+    C[contract_discovery] --> T[bugx_contract_scan]
+    S[savings_ledger] --> K[bugx_efficiency_card retrieval_savings]
+```
+
+### A. 解析诚实性（`core/runtime/project_graph.py`、`core/retrieval/codebase_memory_bridge.py`）
+
+`build_graph` 新增 `resolution`：
+
+- `calls.total_edges / local_ast_edges / tree_sitter_edges / lsp_edges`；
+- `calls.unresolved_local`：本地解析缺口（`ambiguous` / `missing_local_symbol` / `dynamic`）；
+- `calls.external_or_unknown`：本仓无候选的外部/内建调用；
+- `calls.self_reference`：自递归，不计入未解析；
+- `calls.unresolved_by_reason`、`calls.unresolved_samples`（≤50）、`calls.unresolved_by_node`（≤5000，`by_node_truncated`）；
+- `backends.python_ast / tree_sitter / codebase_memory` 与 `graph_complete / call_graph_complete`。
+
+`codebase_memory_bridge.augment_graph` 的 `knowledge_graph` 新增 `dropped`：`outside_local / same_file / low_confidence / untrusted_strategy / unresolved_symbol / duplicate`，以及低置信度聚合查询的 `counting_error`。`low_confidence=null` 表示计数不可得，不伪造 0。
+
+`bugx_extract_ego_subgraph` 返回 `resolution`（`subgraph_unresolved_local` / `graph_unresolved_local` / `graph_external_or_unknown` / `by_node_truncated`）；`include_impact=true` 追加中心节点的 entry/sink 1-3 层注解。
+
+### B. 反向可达（`core/runtime/project_graph.py`）
+
+`compute_reach` 为显式开关（默认关闭），`incremental_plan` 开启：
+
+- entry 种子沿**正向** calls 边 BFS（入口能到达的下游）；
+- sink 种子沿**反向** calls 边 BFS（能到达汇点的上游）；
+- 输出 `reach = {depth, seeds, truncated, nodes: {node: [e1,e2,e3,s1,s2,s3]}}`；
+- `MAX_REACH_ENTRY_SEEDS=64`、`MAX_REACH_SINK_SEEDS=64`、`MAX_REACH_VISITS_PER_SEED=3000`；
+- `incremental_plan` 为每个单元附 `reach`/`impact_score`，`priority += min(impact_score, 30)`；仍只改变优先顺序，不替代最终全量覆盖门禁；
+- `impact_for_node(graph, node)`：`entry` = 能到达该节点的入口（反向 BFS），`sink` = 该节点能到达的汇点（正向 BFS）。
+
+### C. 同仓契约扫描（`core/coverage/contract_discovery.py`、`bugx_contract_scan`）
+
+- provider：复用 `extract_feature_surface(announce=False)`，并补充 handler-style `if p == "/x"` / `if p in (...)` / `case "/x":`；只接受源码后缀；
+- consumer：`fetch` / `axios.*` / `$.get|post` / `requests.*` / `httpx.*` / `urlopen` / `http.Get|Post|Head` 的静态字面量；模板字符串、拼接、变量、外链跳过；
+- 归一化：method 大写，query/fragment 丢弃，路径参数 `:id`/`{id}`/`<int:id>`/`*` → `{}`，路径段必须 URL 安全；
+- 输出 `matched / dangling_consumers / orphan_providers / candidates / complete / skipped_files`；候选 `confidence=0.55`、`external_api_possible=true`，**不是 Finding**；
+- 暴露面：`bugx_contract_scan` 为 Host 规划期工具；Worker 通道受 DOC-241 A5 的 10 工具暴露白名单约束，不暴露该工具。
+
+### D. 节省账本（`core/retrieval/savings_ledger.py`）
+
+进程内、线程安全、按 `(root, role)` 划分会话；诚实规则：
+
+1. 每会话每文件最多计一次基线；
+2. 单次最多计 8 个引用文件；
+3. 没有新文件就不记账；
+4. 节省为负时记 0。
+
+`bugx_retrieve_slice`（仅 `matched` 非空）与 `bugx_extract_ego_subgraph` 接线；`bugx_efficiency_card` 返回 `retrieval_savings`，带 `scope=process_session`。
+
+### 对抗审计结论
+
+| 条目 | 5 问结论 | 关键反例处置 |
+|---|---|---|
+| A | `AUDITED_OK` | 外部调用单独计数；接收者为调用/下标/闭包时保留 0.5 置信度推测边以保 flow 召回，同时记 `dynamic` 本地缺口；本地模块缺符号同样 0.5；自引用不计入；后端缺失显式 `missing`；低置信度计数失败为 `null` |
+| B | `AUDITED_OK` | `compute_reach=False` 无新键；固定种子/访问上限；环图 visited 防死循环；单元映射不上返回 `null` |
+| C | `AUDITED_OK` | 动态/拼接/外链/变量跳过；JSON 夹具 provider 丢弃；handler-style 以 `ALL` 降噪；候选不等于缺陷 |
+| D | `AUDITED_OK` | 重复文件第二次为 0；单次最多 8 文件；无新文件不记账；负数夹 0；RLock 并发安全 |
+
+### 验证矩阵
+
+| 条目 | 正向 | 负向 |
+|---|---|---|
+| A | 未解析计数/样本/原因正确；ego 返回 `resolution` | 歧义不瞎猜；自引用不计入；后端缺失显式为 `missing`；桥接失败不伪造 0 |
+| B | 链式/环图 reach 计数正确；`truncated` 正确 | `compute_reach=False` 无 `reach` 键；超上限不失控；映射不上返回 null |
+| C | 归一化/段匹配/同仓匹配正确 | 动态/拼接/外链/变量跳过；候选截断；`complete=false` 显式 |
+| D | 第二次同文件节省 0；单次最多 8 文件 | 无新文件不记账；负数夹 0；并发无竞态 |
+
+临时回归（仓库外，15 项）全部通过并在验证后物理清理；真实仓库 `project_graph scan` 与 `bugx_contract_scan` 冒烟通过（688 源文件 / 11,923 符号；契约扫描 82 providers / 55 consumers / 0 dangling）。**A/B 验收**（baseline `96f19f8e` vs 候选）：静态交替 3 次 calls/flows delta=0，构建耗时两轮分别 +7.66% / -9.73%（均低于 25% 阈值，反向波动为机器噪声），11/11 判据 `PASS`；动态真实 MCP stdio（initialize → tools/list → tools/call）A/B 7/7 `PASS`（host 可见工具 53→54，新工具/Resolution/center_impact/契约候选/retrieval_savings 均只在候选出现）；L3 8/8 + L4 9/9 + L5 9/9 + 2-worker 并发 PASS；codex 宿主完整回合 PASS（两 Round 收口，4 个原生 Task 子代理、5/5 covered、COMPLETE）。详见 `docs/08_internal/audits/DOC-011_AB_ACCEPTANCE_2026-12-02.md` 与 `docs/08_internal/audits/DOC-011_FULL_LIFECYCLE_ACCEPTANCE_2026-12-02.md`。
+
+## DOC-014/015/016 验证与发布完整性工具（2026-12-03，AUDITED_OK）
+
+### DOC-014 生命周期模型化验证
+
+`scripts/smoke/lifecycle_model_smoke.py` 以只从公开契约推导的独立参考模型
+（不 import 生产 `RunState`/`WorkerClaim` 或校验函数）预测抽象投影
+`{status, round_no, scheduler_epoch, claims}`；用生成事件序列逐步比较真实状态并检查
+不变量。注入时钟以真实单调时钟为起点，过期 fixture 推进到 `total_lease_deadline_mono`
+之外，因为 `refresh()` 会对「running 且心跳新鲜」的过期 claim 自动续租。
+
+v2 覆盖 claim / lease / worker-start / heartbeat / checkpoint / recover / finish、
+next_round 拒绝路径、coverage 失效/单调性、finding 摄入/驳回/重开/无 receipt 确认
+拒绝/open finding 收口门禁；固定 fixture 16 个（core 7 + coverage 4 + findings 5）。
+明确排除 rebind/manifest 迁移/target drift/多宿主 settlement/成功进入下一轮（后者
+需要真实 probe 证据满足并发门禁）。验证：fixtures 16/16；v2 后 seeds 1–3 × 20 = 60
+步；检查器 3 类坏状态自证。
+
+### DOC-015 干净房间式 Agent 指令行为验证
+
+`scripts/smoke/smoke_instruction_behavior.py` 在 `$TMPDIR` 建一次性项目（git init →
+`bugx init --cloud-sync local` → 项目级 `.agents/skills/bugx/SKILL.md`），支持 Codex
+与 OpenCode 两条通道：Codex 使用隔离 `CODEX_HOME`（只复制 `auth.json`）；OpenCode
+使用隔离 HOME/XDG + 从用户配置复制的 0600 provider 文件（剥离 mcp/plugin），不运行
+`bugx install`。prompt 只给用户意图与产物契约，不告诉 agent 具体命令或 skill 路径。
+判据绑定五重证据：probe JSON、指令文件路径、逐字 quote、`pre` 独立命令 token、
+`instruction-pre.out` 的 BugX 预检标记，并用 harness 自写的 session JSONL 交叉验证
+命令执行（OpenCode 解析 `tool_use.part.state.input.command`）。
+
+实施中发现并修复一个判据假阳性：首轮用 `\bpre\b` 正则匹配命令，被输出路径
+`instruction-pre.out` 误命中，把 `status --json` 判成 PASS；现改为「`pre` 必须是独立
+token」并把该命令加入离线反例自证。首轮真机证据因此作废。修复后两个宿主均 PASS：
+Codex 引用 `.agents/skills/bugx/SKILL.md` 分支 B 原文，执行
+`bugx engine --root <root> pre`；OpenCode v2.2.6 执行 `bugx engine --root . pre`；
+两者 exit_code=2（resume ticket，输出含 gate 证据），session rc=0、无超时。
+收据 `state/instruction-behavior/codex.json` 与 `opencode.json`。v2 只证明两宿主
+单次任务可发现/执行，不宣称统计通过率或指令质量已验收。
+
+### DOC-016 发布产物完整性
+
+`scripts/release_artifacts.py` 是发布产物完整性的单一真源：
+`sha256_file` / `write_sha256_sidecar` / `verify_sha256_sidecar` /
+`build_cyclonedx_sbom` / `assert_sbom_matches_wheel`。`package_dist.py` 构建后为
+wheel/sdist/tgz/SBOM 生成 sidecar 与 CycloneDX 1.5 SBOM；`sync_external_releases.py`
+把 wheel、tgz、SBOM 及三份 sidecar 写入 manifest 并挂载 Release；
+`release_gate.py` 在 `dist/` 存在当前版本产物时强制校验 sidecar 与 SBOM 根组件
+（版本/哈希）；Jenkins 归档 SBOM 与 sidecar。SBOM 只声明直接运行时依赖与产物哈希，
+不是 SLSA/attestation 证明。
+
+验证：真实 alpha 打包产出 wheel/sdist/tgz/SBOM + 4 份 sidecar；合成 wheel 覆盖
+无依赖、普通依赖、extra 依赖、篡改、缺 sidecar 五类；release gate 覆盖通过、缺 SBOM、
+sidecar 篡改、wheel 版本不匹配四类；manifest 扩展为 6 资产且缺 sidecar fail-closed。

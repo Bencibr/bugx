@@ -16,7 +16,7 @@
 - **`module cloud_client`** - bugx 云端同步客户端 —— 对接后端 /api/v1/agent/*（DOC-008 V2-only）。
 - **`module cloud_onboard`** - bugx 云端同步 onboarding + V2-only 同步编排（DOC-008）。
 - **`module cloud_schema`** - BugX Cloud Sync V2-only wire schema（DOC-008 §5）。
-- **`module consent`** - cloud_sync/consent.py - 云端数据共享同意的唯一真源（L2 F1 修复）。
+- **`module consent`** - cloud_sync/consent.py - 云端数据共享与遥测开关的唯一真源。
 - **`module device_identity`** - Device identity, local installation token, and wire record mapping for cloud sync.
 - **`module endpoint_router`** - Endpoint latency probing, route caching, and cloud configuration routing.
 - **`module flywheel_client`** - One-way, privacy-gated attack-data flywheel client (DOC-126).

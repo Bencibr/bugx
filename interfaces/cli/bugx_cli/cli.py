@@ -1460,6 +1460,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--root", type=Path, default=argparse.SUPPRESS, action=_UniqueRootAction,
                        help="项目根目录（默认当前目录）")
     p_sync.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help="以结构化 JSON 输出")
+    p_sync.add_argument("--force", action="store_true", default=argparse.SUPPRESS,
+                        help="允许用缺少 forms/languages 的扫描结果覆盖云端完整画像（项目缩容/清空时显式使用）")
     p_sync.set_defaults(handler=command_project)
 
     p_list = project_sub.add_parser("list", help="查看全局所有受管工程列表 (~/.bugx/projects.json)")

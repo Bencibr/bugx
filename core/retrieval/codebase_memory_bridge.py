@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -211,6 +212,49 @@ def _parse_call_rows(text: str) -> list[tuple[str, str, str, str, float, str]]:
     return rows
 
 
+def _parse_count(text: str) -> int | None:
+    """Parse a single aggregate row from codebase-memory's text table.
+
+    The table output is::
+
+        rows: 1  (cols: "COUNT(*)")
+          "42"
+
+    A table with no aggregate row is reported as ``None`` (unknown), never as
+    a fabricated zero: the engine returns no row both for "matched nothing"
+    and for an unsupported aggregate, and the two cannot be distinguished.
+    """
+    for line in text.splitlines():
+        value = line.strip()
+        if not value or value.startswith(("rows:", "returned:", "total:",
+                                          "total_relation:", "has_more:",
+                                          "truncated:", "hint:")):
+            continue
+        match = re.fullmatch(r'"?(\d+)"?', value)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def _count_low_confidence(executable: str, project: str) -> tuple[int | None, str | None]:
+    """Count CALLS rows below the trusted threshold, best-effort.
+
+    The main query filters at the source; this second aggregate is what makes
+    the filter honest.  Failure is reported as ``(None, reason)`` and never
+    fails the graph build.
+    """
+    query = (
+        "MATCH (a)-[r:CALLS]->(b) "
+        f"WHERE r.confidence < {MIN_CALL_CONFIDENCE} "
+        "RETURN count(*)"
+    )
+    try:
+        text = _run_query(executable, project, query)
+    except KnowledgeGraphError as exc:
+        return None, str(exc)[:300]
+    return _parse_count(text), None
+
+
 def _local_symbol_lookup(graph: dict[str, Any]) -> dict[tuple[str, str], str]:
     lookup: dict[tuple[str, str], str] = {}
     for node in graph.get("nodes", []):
@@ -292,20 +336,34 @@ def augment_graph(root: Path, graph: dict[str, Any], mode: str = "auto") -> dict
     }
     added = []
     skipped = 0
+    dropped = {
+        "outside_local": 0,
+        "same_file": 0,
+        "low_confidence": 0,
+        "untrusted_strategy": 0,
+        "unresolved_symbol": 0,
+        "duplicate": 0,
+    }
     prefix = project + "."
     for source_path, source_name, target_path, target_name, confidence, strategy in rows:
         if source_path not in local_paths or target_path not in local_paths:
             skipped += 1
+            dropped["outside_local"] += 1
             continue
         # Same-file helper calls are already represented by the local parser;
         # the bridge is for cross-file/framework edges where the local parser
         # has the largest blind spot.
-        if (
-            source_path == target_path
-            or confidence < MIN_CALL_CONFIDENCE
-            or strategy not in TRUSTED_CALL_STRATEGIES
-        ):
+        if source_path == target_path:
             skipped += 1
+            dropped["same_file"] += 1
+            continue
+        if confidence < MIN_CALL_CONFIDENCE:
+            skipped += 1
+            dropped["low_confidence"] += 1
+            continue
+        if strategy not in TRUSTED_CALL_STRATEGIES:
+            skipped += 1
+            dropped["untrusted_strategy"] += 1
             continue
         source = _resolve_qualified(
             source_path, source_name[len(prefix):] if source_name.startswith(prefix) else source_name,
@@ -317,9 +375,11 @@ def augment_graph(root: Path, graph: dict[str, Any], mode: str = "auto") -> dict
         )
         if not source or not target or source == target:
             skipped += 1
+            dropped["unresolved_symbol"] += 1
             continue
         key = ("calls", source, target)
         if key in existing:
+            dropped["duplicate"] += 1
             continue
         existing.add(key)
         added.append({
@@ -327,11 +387,16 @@ def augment_graph(root: Path, graph: dict[str, Any], mode: str = "auto") -> dict
             "confidence": confidence,
             "evidence": f"codebase-memory:{project}:{strategy}",
         })
+    excluded_low_confidence, counting_error = _count_low_confidence(
+        str(context["executable"]), project,
+    )
     graph["edges"] = [*graph.get("edges", []), *added]
     graph["knowledge_graph"] = {
         **context, "status": "READY", "usable": True,
         "query_rows": len(rows), "skipped_rows": skipped,
         "added_edges": len(added),
+        "dropped": {**dropped, "low_confidence": excluded_low_confidence},
+        "counting_error": counting_error,
         "reason": "已与本地符号索引交叉校验后合并 CALLS 关系",
     }
     return graph

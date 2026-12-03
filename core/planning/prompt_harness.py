@@ -210,6 +210,103 @@ _RE_EXC_LINE = re.compile(
 )
 _RE_ASSERT_FAIL = re.compile(r'AssertionError:\s*(.*)', re.DOTALL)
 
+# Head–Middle–Tail 证据投影（DOC-013）：确定性、无 LLM、硬预算。
+_HMT_LINE_CHAR_CAP = 400
+_HMT_TOTAL_CHAR_CAP = 8000
+_HMT_MIDDLE_MAX = 20
+_ANSI_ESCAPE_RE = re.compile(
+    r"\x1b\[[0-?]*[ -/]*[@-~]"
+    r"|\x1b\][^\x07]*(?:\x07|\x1b\\)"
+)
+_HMT_MIDDLE_RE = re.compile(
+    r"(?i)(?:\berror\b|\bexception\b|\btraceback\b|\bpanic(?:ked)?\b|\bfatal\b|"
+    r"\bassert(?:ion)?\b|\bfail(?:ed|ure)?\b|\bdenied\b|\brefused\b|\btimeout\b|"
+    r"\bsegfault\b|\bsigsegv\b|\bexit code\b|\bcommand\b|\bargv\b|"
+    r"\b(?:ENOENT|EACCES|EPERM|ECONNREFUSED|ETIMEDOUT)\b|"
+    r"\b(?:TypeError|ValueError|KeyError|RuntimeError|OSError|IndexError)\b)"
+)
+
+
+def _normalize_evidence_lines(text: str) -> list[str]:
+    """Strip ANSI/CR noise, drop blank lines, and collapse consecutive duplicates."""
+    cleaned = _ANSI_ESCAPE_RE.sub("", text)
+    lines: list[str] = []
+    for raw in cleaned.splitlines():
+        line = raw.split("\r")[-1].rstrip() if "\r" in raw else raw.rstrip()
+        if not line.strip():
+            continue
+        if lines and line == lines[-1]:
+            continue
+        lines.append(line)
+    return lines
+
+
+def _truncate_evidence_line(line: str) -> str:
+    if len(line) <= _HMT_LINE_CHAR_CAP:
+        return line
+    return line[:_HMT_LINE_CHAR_CAP] + "…"
+
+
+def _evenly_spaced_indices(indices: list[int], count: int) -> list[int]:
+    if count <= 0 or not indices:
+        return []
+    if count >= len(indices):
+        return list(indices)
+    if count == 1:
+        return [indices[len(indices) // 2]]
+    step = (len(indices) - 1) / (count - 1)
+    return [indices[round(i * step)] for i in range(count)]
+
+
+def _pick_middle_indices(region: list[str], budget: int) -> list[int]:
+    if budget <= 0 or not region:
+        return []
+    matches = [i for i, line in enumerate(region) if _HMT_MIDDLE_RE.search(line)]
+    if len(matches) >= budget:
+        first = (budget + 1) // 2
+        last = budget // 2
+        picked = matches[:first] + (matches[-last:] if last else [])
+    elif matches:
+        picked = list(matches)
+        remaining = budget - len(picked)
+        match_set = set(matches)
+        non_matches = [i for i in range(len(region)) if i not in match_set]
+        picked.extend(_evenly_spaced_indices(non_matches, remaining))
+    else:
+        picked = _evenly_spaced_indices(list(range(len(region))), budget)
+    return sorted(set(picked))
+
+
+def _evidence_footer(
+    artifact_ref: str | None,
+    artifact_sha256: str | None,
+    input_lines: int,
+    locale: str,
+) -> str:
+    if artifact_ref:
+        if artifact_sha256:
+            fallback = f"_（完整输出: `{artifact_ref}` sha256:`{artifact_sha256}`）_"
+            if i18n is not None:
+                return i18n.prompt_text(
+                    "evidence.footer_artifact", locale=locale, fallback=fallback,
+                    path=artifact_ref, sha=artifact_sha256,
+                )
+            return fallback
+        fallback = f"_（完整输出: `{artifact_ref}`）_"
+        if i18n is not None:
+            return i18n.prompt_text(
+                "evidence.footer_artifact_no_sha", locale=locale, fallback=fallback,
+                path=artifact_ref,
+            )
+        return fallback
+    fallback = f"_（完整输出未归档；投影自 {input_lines} 行原始输入）_"
+    if i18n is not None:
+        return i18n.prompt_text(
+            "evidence.footer_not_archived", locale=locale, fallback=fallback,
+            input=input_lines,
+        )
+    return fallback
+
 
 def _estimate_section_tokens(text: str) -> tuple[int, str]:
     """复用 ``token_budget.estimate_tokens``；缺失时退化为保守 UTF-8 估算。
@@ -1210,8 +1307,19 @@ def route_source_inspection(
 
 
 
-def distill_evidence(raw_output: str, max_lines: int = 15, locale: str | None = None) -> str:
-    """将冗长复杂的终端异常堆栈或 Fuzz 运行日志蒸馏为 ≤15 行结构化 Markdown 证据提要 (DOC-043, DOC-067)。"""
+def distill_evidence(
+    raw_output: str,
+    max_lines: int = 15,
+    locale: str | None = None,
+    artifact_ref: str | None = None,
+    artifact_sha256: str | None = None,
+) -> str:
+    """将冗长终端输出蒸馏为 ≤max_lines 行的结构化证据提要（DOC-043/DOC-067/DOC-013）。
+
+    异常路径保留结构化字段；通用路径使用确定性 Head–Middle–Tail 投影：
+    头部保留开场、中段只保留方向变更/错误行、尾部保留收束，并受行数与字符双预算约束。
+    ``artifact_ref``/``artifact_sha256`` 只用于 footer 诚实声明完整输出位置；不读取文件。
+    """
     # DOC-20261130-J：负值/0 会产生“切掉尾部/全丢”的怪切片，统一钳制。
     try:
         max_lines = max(1, min(int(max_lines), 200))
@@ -1294,25 +1402,86 @@ def distill_evidence(raw_output: str, max_lines: int = 15, locale: str | None = 
                 )
             distilled_lines.append(diff_line)
 
-        footer = "_（完整日志已归档至 `.bugx/logs/bugx.jsonl`，可通过 `bugx log` 查看）_"
-        if i18n is not None:
-            footer = i18n.prompt_text("evidence.footer", locale=eff_locale, fallback=footer)
-        distilled_lines.append(footer)
+        distilled_lines.append(
+            _evidence_footer(
+                artifact_ref,
+                artifact_sha256,
+                len(text.splitlines()),
+                eff_locale,
+            )
+        )
         return "\n".join(distilled_lines[:max_lines])
 
-    # 2. 兜底通用压缩：保留头部 4 行与尾部 8 行
-    lines = text.splitlines()
-    if len(lines) <= max_lines:
-        return text
+    # 2. 通用 Head–Middle–Tail 投影（DOC-013）
+    lines = _normalize_evidence_lines(text)
+    if not lines:
+        return no_output
+    input_lines = len(lines)
+    if max_lines < 6:
+        return "\n".join(_truncate_evidence_line(line) for line in lines[:max_lines])
+    if input_lines <= max_lines and sum(len(line) + 1 for line in lines) <= _HMT_TOTAL_CHAR_CAP:
+        return "\n".join(lines)
 
-    head = lines[:4]
-    tail = lines[-8:]
-    omitted = len(lines) - 12
-    omitted_msg = f"... [省略 {omitted} 行冗余输出，完整记录查阅 .bugx/logs/bugx.jsonl] ..."
+    content = max_lines - 2
+    head_n = max(1, min(4, content // 4))
+    tail_n = max(1, min(6, content // 3))
+    mid_n = max(0, min(_HMT_MIDDLE_MAX, content - head_n - tail_n))
+    head = lines[:head_n]
+    tail = lines[-tail_n:] if tail_n else []
+    mid_region = lines[head_n:input_lines - tail_n] if tail_n else lines[head_n:]
+    mid = [mid_region[i] for i in _pick_middle_indices(mid_region, mid_n)]
+
+    # 用最大位数估算 banner 上界，避免最终 banner 比预留长度更长。
+    banner_fallback = (
+        f"[evidence-projection:hmt input_lines={input_lines} "
+        f"shown={input_lines} omitted={input_lines}]"
+    )
+    banner_upper = banner_fallback
     if i18n is not None:
-        omitted_msg = i18n.prompt_text("evidence.omitted", locale=eff_locale, fallback=omitted_msg, omitted=omitted)
-    compressed = head + [omitted_msg] + tail
-    return "\n".join(compressed[:max_lines])
+        banner_upper = i18n.prompt_text(
+            "evidence.projection_banner", locale=eff_locale,
+            fallback=banner_fallback,
+            input=input_lines, shown=input_lines, omitted=input_lines,
+        )
+    footer = _evidence_footer(artifact_ref, artifact_sha256, input_lines, eff_locale)
+    budget = _HMT_TOTAL_CHAR_CAP - len(banner_upper) - len(footer) - 2
+
+    out_head: list[str] = []
+    for line in head:
+        rendered = _truncate_evidence_line(line)
+        if len(rendered) + 1 > budget:
+            break
+        out_head.append(rendered)
+        budget -= len(rendered) + 1
+    out_tail: list[str] = []
+    for line in tail:
+        rendered = _truncate_evidence_line(line)
+        if len(rendered) + 1 > budget:
+            continue
+        out_tail.append(rendered)
+        budget -= len(rendered) + 1
+    out_mid: list[str] = []
+    for line in mid:
+        rendered = _truncate_evidence_line(line)
+        if len(rendered) + 1 > budget:
+            continue
+        out_mid.append(rendered)
+        budget -= len(rendered) + 1
+
+    shown = len(out_head) + len(out_mid) + len(out_tail)
+    omitted = max(0, input_lines - shown)
+    final_fallback = (
+        f"[evidence-projection:hmt input_lines={input_lines} "
+        f"shown={shown} omitted={omitted}]"
+    )
+    banner = final_fallback
+    if i18n is not None:
+        banner = i18n.prompt_text(
+            "evidence.projection_banner", locale=eff_locale,
+            fallback=final_fallback,
+            input=input_lines, shown=shown, omitted=omitted,
+        )
+    return "\n".join([banner, *out_head, *out_mid, *out_tail, footer])
 
 
 
