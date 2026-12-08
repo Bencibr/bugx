@@ -27,6 +27,167 @@ KEYBOARD_KEYS = frozenset({
     "Tab", "Shift+Tab", "Enter", "Escape", "Space", "ArrowUp", "ArrowDown",
     "ArrowLeft", "ArrowRight", "Home", "End",
 })
+CENSUS_TEXT_PROPERTIES = frozenset({"font-family", "font-size", "font-weight", "line-height"})
+CENSUS_COLOR_PROPERTIES = frozenset({
+    "color", "background-color", "border-top-color", "outline-color",
+})
+CENSUS_SPACING_PROPERTIES = frozenset({
+    "row-gap", "column-gap",
+    "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "margin-top", "margin-right", "margin-bottom", "margin-left",
+})
+CSS_LENGTH = re.compile(r"-?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem)")
+CHECK_BOOLS = (
+    "target_size", "text_spacing", "text_resize", "forced_colors", "motion", "pseudo_locale",
+)
+CHECK_DEFAULTS: dict[str, Any] = {
+    "target_size": True,
+    "text_spacing": True,
+    "text_resize": True,
+    "forced_colors": True,
+    "motion": True,
+    "pseudo_locale": False,
+    "static": {"max_colors": 128, "max_font_sizes": 24, "max_important": 200,
+               "rtl": False, "enforce": False},
+    "fuzz": {"steps": 0, "seed": 1},
+    "signals": {"cls_max": 0.1, "lcp_max_ms": 2500},
+    "census": None,
+}
+
+
+def _bounded_int(value: Any, low: int, high: int, where: str) -> int:
+    if type(value) is not int or not low <= value <= high:
+        raise UIContractError(f"{where}: expected an integer within {low}–{high}")
+    return value
+
+
+def _census_values(value: Any, limit: int, where: str, *, length: bool = False,
+                   allow_normal: bool = False) -> list[str]:
+    entries = _items(value, limit, where)
+    if not entries:
+        raise UIContractError(f"{where}: expected at least one value")
+    seen: set[str] = set()
+    for entry in entries:
+        text = _string(entry, where, 160)
+        if text in seen:
+            raise UIContractError(f"{where}: duplicate value")
+        seen.add(text)
+        if text.startswith("--"):
+            if not TOKEN.fullmatch(text):
+                raise UIContractError(f"{where}: invalid token reference")
+        elif length and not (allow_normal and text == "normal"):
+            if not CSS_LENGTH.fullmatch(text):
+                raise UIContractError(f"{where}: expected px, rem or a --token value")
+    return entries
+
+
+def _census_selectors(value: Any, limit: int, where: str) -> list[str]:
+    entries = _items(value, limit, where)
+    for entry in entries:
+        _string(entry, where, 512)
+    return entries
+
+
+def _census(value: Any) -> dict[str, Any] | None:
+    """Validate the opt-in rendered style census; absence keeps it disabled."""
+    if value is None:
+        return None
+    item = _object(value, {"scope", "exclude", "text", "color", "spacing"}, "checks.census")
+    if not any(key in item for key in ("text", "color", "spacing")):
+        raise UIContractError("checks.census: declare text, color or spacing")
+    result: dict[str, Any] = {
+        "scope": _string(item.get("scope", "body"), "checks.census.scope", 512),
+        "exclude": _census_selectors(item.get("exclude", []), 16, "checks.census.exclude"),
+    }
+    if "text" in item:
+        text = _object(item["text"], set(CENSUS_TEXT_PROPERTIES), "checks.census.text")
+        if not text:
+            raise UIContractError("checks.census.text: expected at least one property")
+        result["text"] = {
+            name: _census_values(
+                values, 32, f"checks.census.text.{name}",
+                length=name in {"font-size", "line-height"},
+                allow_normal=name == "line-height",
+            )
+            for name, values in text.items()
+        }
+    if "color" in item:
+        color = _object(item["color"], {"properties", "allow"}, "checks.census.color")
+        properties = _census_values(
+            color.get("properties"), 4, "checks.census.color.properties")
+        if any(name not in CENSUS_COLOR_PROPERTIES for name in properties):
+            raise UIContractError("checks.census.color.properties: unsupported property")
+        result["color"] = {
+            "properties": properties,
+            "allow": _census_values(color.get("allow"), 64, "checks.census.color.allow"),
+        }
+    if "spacing" in item:
+        spacing = _object(
+            item["spacing"], {"properties", "scale", "tolerance_px", "allow_zero"},
+            "checks.census.spacing")
+        properties = _census_values(
+            spacing.get("properties"), 16, "checks.census.spacing.properties")
+        if any(name not in CENSUS_SPACING_PROPERTIES for name in properties):
+            raise UIContractError("checks.census.spacing.properties: unsupported property")
+        tolerance = spacing.get("tolerance_px", 0.5)
+        if type(tolerance) not in (int, float) or not 0 <= tolerance <= 20:
+            raise UIContractError("checks.census.spacing.tolerance_px: expected 0–20")
+        allow_zero = spacing.get("allow_zero", True)
+        if type(allow_zero) is not bool:
+            raise UIContractError("checks.census.spacing.allow_zero: expected boolean")
+        result["spacing"] = {
+            "properties": properties,
+            "scale": _census_values(
+                spacing.get("scale"), 32, "checks.census.spacing.scale", length=True),
+            "tolerance_px": float(tolerance),
+            "allow_zero": allow_zero,
+        }
+    return result
+
+
+def _checks(value: Any) -> dict[str, Any]:
+    """Validate the optional `checks` object and merge it over the defaults."""
+    result = {key: (dict(item) if isinstance(item, dict) else item)
+              for key, item in CHECK_DEFAULTS.items()}
+    if value is None:
+        return result
+    spec = _object(value, set(CHECK_DEFAULTS), "checks")
+    for key in CHECK_BOOLS:
+        if key in spec:
+            if type(spec[key]) is not bool:
+                raise UIContractError(f"checks.{key}: expected boolean")
+            result[key] = spec[key]
+    if "static" in spec:
+        static = _object(spec["static"], {"max_colors", "max_font_sizes", "max_important",
+                                         "rtl", "enforce"}, "checks.static")
+        for key, low, high in (("max_colors", 1, 512), ("max_font_sizes", 1, 128),
+                               ("max_important", 0, 5000)):
+            if key in static:
+                result["static"][key] = _bounded_int(static[key], low, high, f"checks.static.{key}")
+        for key in ("rtl", "enforce"):
+            if key in static:
+                if type(static[key]) is not bool:
+                    raise UIContractError(f"checks.static.{key}: expected boolean")
+                result["static"][key] = static[key]
+    if "fuzz" in spec:
+        fuzz = _object(spec["fuzz"], {"steps", "seed"}, "checks.fuzz")
+        if "steps" in fuzz:
+            result["fuzz"]["steps"] = _bounded_int(fuzz["steps"], 0, 60, "checks.fuzz.steps")
+        if "seed" in fuzz:
+            result["fuzz"]["seed"] = _bounded_int(fuzz["seed"], 0, 2**32 - 1, "checks.fuzz.seed")
+    if "signals" in spec:
+        signals = _object(spec["signals"], {"cls_max", "lcp_max_ms"}, "checks.signals")
+        if "cls_max" in signals:
+            cls = signals["cls_max"]
+            if type(cls) not in (int, float) or not 0 <= cls <= 1:
+                raise UIContractError("checks.signals.cls_max: expected a number within 0–1")
+            result["signals"]["cls_max"] = float(cls)
+        if "lcp_max_ms" in signals:
+            result["signals"]["lcp_max_ms"] = _bounded_int(
+                signals["lcp_max_ms"], 0, 60000, "checks.signals.lcp_max_ms")
+    if "census" in spec:
+        result["census"] = _census(spec["census"])
+    return result
 
 
 class UIContractError(ValueError):
@@ -45,6 +206,10 @@ class UIContract:
     reflow: tuple[dict[str, Any], ...] = ()
     keyboard: tuple[dict[str, Any], ...] = ()
     token_source: dict[str, Any] | None = None
+    checks: dict[str, Any] | None = None
+
+    def check(self, name: str) -> Any:
+        return (self.checks or CHECK_DEFAULTS)[name]
 
 
 def _object(value: Any, fields: set[str], where: str) -> dict:
@@ -138,9 +303,11 @@ def _journey_target(row: dict, where: str) -> None:
 
 def _validate(data: Any) -> dict[str, Any]:
     spec = _object(
-        data, {"version", "tokens", "token_source", "components", "contrast", "journeys", "reflow", "keyboard"},
+        data, {"version", "tokens", "token_source", "components", "contrast", "journeys",
+               "reflow", "keyboard", "checks"},
         "bugx-ui",
     )
+    checks = _checks(spec.get("checks"))
     if type(spec.get("version")) is not int or spec["version"] != 1:
         raise UIContractError("bugx-ui.version: expected 1")
     tokens = spec.get("tokens", {})
@@ -232,7 +399,7 @@ def _validate(data: Any) -> dict[str, Any]:
             if "indicator" in step:
                 _string(step["indicator"], "keyboard.steps.indicator")
     return dict(tokens=tokens, components=components, contrast=contrast, journeys=journeys,
-                reflow=reflow, keyboard=keyboard, token_source=source)
+                reflow=reflow, keyboard=keyboard, token_source=source, checks=checks)
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:

@@ -800,6 +800,7 @@ def recovery_closeout_coverage_census(
 def evidence_manifest_errors(
     rows: list[ModuleRow], root: Path, manifest: Path | None, *, final: bool,
     require: bool = False,
+    allocated_units: set[str] | None = None,
 ) -> list[str]:
     """Validate worker evidence when an evidence manifest is supplied."""
     if manifest is None:
@@ -809,7 +810,8 @@ def evidence_manifest_errors(
     expected = {
         coverage_unit_id(row)
         for row in rows
-        if row.status == "已覆盖" or final
+        if (allocated_units is None or coverage_unit_id(row) in allocated_units)
+        and (row.status == "已覆盖" or final)
     }
     if not manifest.is_file():
         # F3'：全新 Session 的首个 lifecycle 可能尚无本地证据文件。若全部期望

@@ -29,6 +29,7 @@ for _p in (str(_REPO_ROOT), str(_CURRENT_DIR)):
 from core.agent import agent_eval
 from core.ledger import finding_confirmation
 from core.infra.build_info import BASE_VERSION
+from core.infra import sarif_common
 
 # DES-02：以下原语已下沉到 finding_io（finding_lifecycle 也依赖它们，
 # 原先构成 finding_report <-> finding_lifecycle 双向依赖）。这里再导出，
@@ -40,7 +41,7 @@ from core.ledger.finding_io import (  # noqa: F401  (re-export)
 )
 
 VERSION = BASE_VERSION
-SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json"
+SARIF_SCHEMA = sarif_common.SARIF_SCHEMA
 LEVELS = {"critical": "error", "high": "error", "medium": "warning", "low": "note"}
 
 
@@ -85,9 +86,10 @@ def normalized_payload(payload: dict) -> dict:
 
 def _rule_id(finding: dict) -> str:
     # ruleId 必须是稳定标识符：root_cause 是自由文本（常为整句中文），把它当
-    # 规则号会让 SARIF 规则集按句子爆炸。
+    # 规则号会让 SARIF 规则集按句子爆炸。优先使用规范 CWE 编号。
+    norm_cwe = sarif_common.normalize_cwe(finding.get("cwe"))
     return str(
-        finding.get("cwe")
+        norm_cwe
         or finding.get("rule_id")
         or finding.get("case_id")
         or finding.get("id")
@@ -118,55 +120,67 @@ def to_sarif(payload: dict) -> dict:
     results: list[dict] = []
     for finding in sorted(payload["findings"], key=lambda item: item["id"]):
         rule_id = _rule_id(finding)
-        rules.setdefault(rule_id, {
-            "id": rule_id,
-            "name": str(finding.get("title") or rule_id),
-            "shortDescription": {"text": str(finding.get("title") or rule_id)},
-            "properties": {"security-severity": str({
-                "critical": 9.5, "high": 8.0, "medium": 5.0, "low": 2.0,
-            }[str(finding["severity"]).lower()])},
-        })
-        locations = []
-        for evidence in finding.get("evidence", []):
-            location: dict = {
-                "physicalLocation": {
-                    "artifactLocation": {"uri": evidence["path"].replace("\\", "/")},
-                }
+        norm_cwe = sarif_common.normalize_cwe(finding.get("cwe"))
+        rules.setdefault(
+            rule_id,
+            sarif_common.build_rule_entry(
+                rule_id,
+                name=str(finding.get("title") or rule_id),
+                short_description=str(finding.get("title") or rule_id),
+                cwe=norm_cwe,
+                severity=finding["severity"],
+            ),
+        )
+        locations = [
+            {
+                "physicalLocation": sarif_common.build_physical_location(
+                    evidence["path"],
+                    line=evidence.get("line"),
+                    col=evidence.get("col"),
+                    snippet=evidence.get("snippet"),
+                )
             }
-            if isinstance(evidence.get("line"), int):
-                location["physicalLocation"]["region"] = {
-                    "startLine": evidence["line"],
-                }
-            locations.append(location)
-        results.append({
+            for evidence in finding.get("evidence", [])
+            if isinstance(evidence, dict) and evidence.get("path")
+        ]
+        result_props: dict[str, Any] = {
+            "findingId": finding["id"],
+            "severity": str(finding["severity"]).lower(),
+            "confidence": finding["confidence"],
+            "reproducible": finding.get("reproducible") is True,
+            "runId": payload.get("run_id"),
+            **({"tools": list(finding["tools"])} if finding.get("tools") else {}),
+        }
+        if norm_cwe:
+            result_props["cwe"] = norm_cwe
+
+        result_entry: dict[str, Any] = {
             "ruleId": rule_id,
-            "level": LEVELS[str(finding["severity"]).lower()],
+            "level": sarif_common.sarif_level(finding["severity"]),
             "message": {"text": _message(finding)},
             "locations": locations,
             "partialFingerprints": {"bugx/v1": _fingerprint(finding)},
-            "properties": {
-                "findingId": finding["id"],
-                "severity": str(finding["severity"]).lower(),
-                "confidence": finding["confidence"],
-                "reproducible": finding.get("reproducible") is True,
-                "runId": payload.get("run_id"),
-                **({"tools": list(finding["tools"])} if finding.get("tools") else {}),
-            },
-        })
-    return {
-        "$schema": SARIF_SCHEMA,
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {"driver": {
-                "name": "BugX",
-                "semanticVersion": VERSION,
-                "informationUri": "https://github.com/Bencibr/bugx",
-                "rules": list(rules.values()),
-            }},
-            "invocations": [{"executionSuccessful": True}],
-            "results": results,
-        }],
-    }
+            "properties": result_props,
+        }
+        explicit_flows = finding.get("flow_steps") or finding.get("code_flows")
+        if isinstance(explicit_flows, list) and explicit_flows:
+            code_flows = sarif_common.build_code_flows(explicit_flows, min_steps=1)
+        else:
+            code_flows = sarif_common.build_code_flows(
+                finding.get("evidence", []), min_steps=2,
+            )
+        if code_flows:
+            result_entry["codeFlows"] = code_flows
+        results.append(result_entry)
+
+    return sarif_common.build_sarif_document(
+        tool_name="BugX",
+        tool_version=VERSION,
+        information_uri="https://github.com/Bencibr/bugx",
+        rules=list(rules.values()),
+        results=results,
+        invocations=[{"executionSuccessful": True}],
+    )
 
 
 def _markdown_cell(value: object) -> str:

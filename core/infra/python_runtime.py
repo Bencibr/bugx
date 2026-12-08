@@ -67,6 +67,9 @@ def get_default_standalone_dir():
     override = os.environ.get("BUGX_PYTHON_RUNTIME_DIR")
     if override:
         return os.path.abspath(os.path.expanduser(override))
+    bugx_home = os.environ.get("BUGX_HOME")
+    if bugx_home:
+        return os.path.join(os.path.abspath(os.path.expanduser(bugx_home)), "python")
     home = os.path.expanduser("~")
     return os.path.join(home, ".bugx", "python")
 

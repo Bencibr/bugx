@@ -1,6 +1,6 @@
 # BugX AI 使用指南
 
-> **版本**：0.1.20 ｜ **更新日期**：2026-12-03
+> **版本**：0.1.22 ｜ **更新日期**：2026-12-08
 > **定位**：给宿主 AI 的任务型操作指南
 > **相关文档**：[AI Reference](01_AI_REFERENCE.md) ｜ [AI 命令手册](03_AI_COMMANDS.md) ｜ [用户故障排查](../guides/03_TROUBLESHOOTING.md)
 
@@ -8,7 +8,7 @@
 
 ## 0. AI 启动与排障路线
 
-![BugX AI 生命周期与证据闭环](../06_diagrams/03_bugx-lifecycle-evidence.svg)
+`BugX AI 生命周期与证据闭环` (`docs/06_diagrams/03_bugx-lifecycle-evidence.svg`)
 
 AI 只在每个阶段都拿到相应证据后进入下一阶段。遇到没有新状态变化的失败，不继续换参数重试，转到[故障排查与恢复手册](../guides/03_TROUBLESHOOTING.md)，并把最终状态标为 UNVERIFIED、BLOCKED 或 RECOVERY_REQUIRED。
 

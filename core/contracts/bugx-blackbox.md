@@ -225,9 +225,12 @@ objdump/strings 看内部 → 根因链。自研工具是主武器，系统工�
 - **UI/Web 目标**：本地 `npm run dev` / `python -m http.server` 起服务
   拿到 `http://127.0.0.1:<port>`，或用 Playwright 打开线上 URL。确认
   渲染引擎（Chromium/WebKit）与视口尺寸，固定为复现环境。
-- **已上线 Web 目标**：公开核心只执行明确授权的页面可用性和业务旅程回归，固定
-  部署版本、观察窗口、账号角色和只读路径；超出授权的生产防护与主动验证不能由公开
-  核心代执行。
+- **已上线 Web 目标**：公开核心默认只执行明确授权的页面可用性和业务旅程回归，固定
+  部署版本、观察窗口、账号角色和只读路径。需要主动验证时，只能走 `bugx blackbox
+  redteam` 的显式授权通道：授权文件必须声明 `local|staging|test` 环境、目标 origin、
+  方法白名单、身份 env 引用与检查类别；凭据只从环境变量读取。破坏性载荷、PUT/PATCH/
+  DELETE 与生产环境标签在契约层不可表达。没有授权文件、未显式 `--execute`/`--acknowledged`
+  或超出作用域时一律 `BLOCKED`，不得由公开核心代执行。
 - **桌面/移动目标**：固定安装包/应用版本、SHA-256、平台、设备/模拟器、OS、
   签名/构建类型、账号、服务和初始状态；开工前读取
   全局引擎 `platform-testing.md`，并运行对应只读预检：
@@ -539,3 +542,29 @@ Web 标准轨道的详细命令、证据格式和结果语义见全局引擎 `we
 > 运行前置：BugX 核心要求 Python `>=3.11`。本文中的 `python3` 命令只表示已通过版本
 > 校验的解释器；系统 Python 3.9 不满足契约，请先按 `core/contracts/AGENT_GUIDE.md` 设置
 > `BUGX_PYTHON`，或优先使用 `bugx` CLI。
+
+## 黑盒能力 v2 CLI 与 Worker 入口（DOC-018）
+
+白盒/黑盒判定不变，新增执行链：
+
+- 宿主/脚本：`bugx blackbox explore|generate|case-run|assert-prepare|assert-ingest|traffic-capture|traffic-replay|surfaces|validate|redteam|report`。
+  写操作必须显式 `--out`；退出码 0 通过 / 1 发现失败 / 2 契约错误 / 3 阻塞。
+- Worker：唯一入口 `bugx_blackbox_run`，capability 覆盖上述能力与
+  `fuzz/fuzz_concurrency/fuzz_stateful/differential_verify/minimize`；执行委托
+  `run_sandboxed_probe`，产物只能写入本次 claim 的 `artifact_root/blackbox/`。
+- 红队（DOC-019）：`bugx blackbox redteam --plan <bugx.redteam-plan.v1> --authorization
+  <bugx.redteam-authorization.v1> [--execute --acknowledged]`；默认 dry-run，只有
+  显式 `--execute` 才发包。Worker 侧必须同时传 `acknowledge_authorized=true`，且授权
+  文件不得位于 claim `artifact_root` 内、mtime 不得晚于 `claim.claimed_at + 5s`。
+  载荷类别只有 `sqli_error/sqli_time/ssti/path_traversal/cmdi_echo`（`cmdi_echo` 默认
+  关闭，需授权显式列出）与 `oast_ssrf/authz_diff`；破坏性载荷、PUT/PATCH/DELETE、
+  production 环境标签不可表达。报告只产生 `CANDIDATE/NEGATIVE/BLOCKED/UNVERIFIED`，
+  确认仍必须走 `bugx_supervisor_verify_finding` + confirm 门。
+- 探索：同源、≤10 页、深度≤2、≤45s，导航-only；401/403 或零页面即 `BLOCKED`。
+- 语义裁决：核心不调模型；宿主 verdict 必须绑定 request/screenshot/DOM 三哈希；
+  缺失、伪造、`undetermined` → `UNVERIFIED`；provenance 恒为 `agent-generated`，
+  只能产生候选 Finding，不能单独通过确认门。
+- 流量回放：落盘前脱敏；默认只回放 GET/HEAD，写方法需显式允许；401/403 回放
+  按 `BLOCKED`；oracle tier=`invariant`、provenance=`runtime-invariant`。
+- 禁止把静态结果、模拟器结果或自愈后的定位变化写成动态 PASS；自愈只允许用例
+  显式声明的 `fallbacks`，断言失败不可被治愈。

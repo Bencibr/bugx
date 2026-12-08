@@ -3,7 +3,7 @@ title: BugX 故障排查与恢复
 audience: Public users
 status: DOCUMENTATION_UNVERIFIED
 source-of-truth: Current CLI, lifecycle, supervisor, host, and cloud implementations
-last-verified: 2026-11-10
+last-verified: 2026-12-08
 ---
 
 # BugX 故障排查与恢复
@@ -12,9 +12,9 @@ last-verified: 2026-11-10
 
 ## 0. 排障总流程
 
-![BugX 故障排查路由图](../06_diagrams/04_bugx-troubleshooting-router.svg)
+`BugX 故障排查路由图` (`docs/06_diagrams/04_bugx-troubleshooting-router.svg`)
 
-[BugX 故障排查路由图（Mermaid 源文件）](../06_diagrams/04_bugx-troubleshooting-router.mmd)
+`BugX 故障排查路由图（Mermaid 源文件）` (`docs/06_diagrams/04_bugx-troubleshooting-router.mmd`)
 
 先判断问题属于 CLI/安装、项目布局、Host/MCP/ACP、生命周期、Provider/凭据、Cloud、报告还是破坏性恢复；然后只执行对应分支的最小动作。
 
@@ -67,7 +67,7 @@ last-verified: 2026-11-10
 
 ### 最小动作
 
-确认 Python 至少 3.11；使用 npm wrapper 时确认 Node 至少 18。按当前声明的包入口安装：
+使用 npm wrapper 或官方插件时仅需 Node 至少 18：若系统缺失 Python 3.11+，`scripts/python-bootstrap.mjs` 会自动从 `runtime.lock.json` 下载、校验 SHA-256 并解压独立便携 CPython 至 `~/.bugx/python`。仅在纯内网离线且无可用 Python 时，再通过 `BUGX_PYTHON`、`BUGX_PYTHON_URL`、`BUGX_PYTHON_MIRROR` 或本地包管理器提供环境：
 
     python -m pip install bugx-cli
     npm install -g bugx-cli
@@ -689,6 +689,13 @@ BugX 项目通过仓库 Git 历史及 Commit 特征计算出全局唯一的 `pro
 
 serve 默认绑定 127.0.0.1:8080。先确认端口占用和本机访问，再考虑显式 host/port；不要为了跨设备访问直接暴露未审查报告。
 
+### `?view=live` 显示需要认证 / 空态 / 降级
+
+- **需要认证**：过程态页面必须从 `bugx report serve` 输出的带 `#bugx_token=` 片段链接进入；直接复制 `http://127.0.0.1:8080/?view=live` 不带凭据会显示该面板。重启服务后旧实例 Cookie 会被新 Bearer token 在 `/auth/bootstrap` 自动轮换，无需手动清 Cookie。
+- **当前无进行中审计**：`.bugx/current.json` 缺失、当前 lifecycle 没有 `state/supervisor.json`，或报告以 `--source eval` 启动（没有项目运行态）。先运行 `bugx engine --root . status --json` 确认是否有 Supervisor run。
+- **运行态暂时不可读**：页面会显示固定原因码（如 `PRIMARY_UNREADABLE` / `SIDECAR_REVISION_MISMATCH`）。通常发生在持久化写入窗口或 sidecar 与主快照 revision 不匹配；只读视图会 fail-closed，不会展示半份数据，下一次持久化后自动恢复。不要删除或手改 `state/` 文件。
+- **预算封板（可 reset）**：`BUDGET_EXHAUSTED` 不是 lifecycle 终态；需要继续审计时按 Supervisor 流程 `reset-budget`，不要把它当“已结束”。
+
 ### 终态
 
 报告应展示真实 attestation、coverage、Finding decision、receipt/hash、integrity 和任何 gate blocker。浏览器能打开但这些字段缺失时，报告仍未完成。
@@ -921,3 +928,24 @@ bugx feedback --mask-source --anonymous
 - **锁文件不可自行删除**：`*.lock` 文件由内核 `flock`/`msvcrt` 随持有进程退出自动释放，`bugx doctor` 与 `heal_stale_locks` 仅执行只读枚举，绝不删除锁文件。若持续报锁占用，请检查是否仍有残留 `bugx` 后台进程在运行。
 - **平台锁原语缺失（`LockBackendMissing`）**：当运行环境缺少 `fcntl`（POSIX）与 `msvcrt`（Windows）时，BugX 按 fail-closed 原则拒绝在无互斥保障下写入凭据、会话状态或技能包；请切换至标准 Python 运行时环境，不要尝试绕过锁门禁。
 
+## 18. 判读裁决是 clean 但单元一直 unverified，或语言编译检查不可用
+
+### 症状
+
+- `bugx engine judge --settle` 打印 `verdict=clean`，账本里对应单元却一直是 `unverified`，下一波 collect 又被重领。
+- `bugx engine judge` 打印 `语言编译检查不可用` 或 `N 个单元等待语言编译检查（后台进行中），本波顺延`。
+
+### 证据
+
+- `.bugx/…/state/judge/judge-log.jsonl` 里 `settle_ok` 的条数明显多于账本 covered 数。
+- 语言检查结果在 `.bugx/state/lang-check/<ts|rust>/<键>/result.json`：`status=blocked|timeout|died` 的 `detail` 是原因（项目未装 typescript、缺 `Cargo.lock`、依赖未缓存、cargo 不在 PATH 等），同目录 `stderr.log` / `runner-error.txt` 是原始输出。
+
+### 处置
+
+1. 2026-12-05 之前的构建有缺陷：settle 回读证据时丢失 `evidence_kind`，clean 裁决无法落 covered。先升级到当日的构建，再重跑 `bugx engine judge --all`（电池重新取证，毫秒级），然后对已有的裁决文件执行 `bugx engine judge --settle <verdicts.json>`——同一份源码的裁决不需要重判。
+2. `blocked` 且原因是依赖未安装：在受审项目里自行 `pnpm install` 或 `cargo fetch`，再重跑 collect。BugX 不会代为安装任何依赖。
+3. 检查仍在后台：稍后重跑 collect，或加 `--lang-wait <秒>`（上限 110）原地等待。
+
+### 终态
+
+- clean 裁决的单元在 settle 后变为 `covered`。Rust/TS 单元的证据 `command` 含 `<compile-check:…>`；检查不可用时退回 `asset-integrity` 证据，判读照常进行。

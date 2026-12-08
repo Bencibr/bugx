@@ -218,6 +218,8 @@ class PreState:
     allow_serial: bool = False
     serial_reason: str | None = None
     bootstrap_coverage: bool = False
+    networked: bool | None = None
+    campaign_limit: int | None = None
     # 派生标志
     noninteractive_startup: bool = False
     # 运行态现值
@@ -237,6 +239,8 @@ class PreState:
     lesson_context: dict = field(default_factory=dict)
     project_profile_prepared: bool = False
     project_profile_data: dict[str, Any] | None = None
+    campaign_result: dict[str, Any] | None = None
+    campaign_empty: bool = False
 
 
 def _normalize_startup_policy(field: str, value: str | None) -> str | None:

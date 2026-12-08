@@ -1,12 +1,12 @@
 usage: bugx [-h] [--version] [--log-level {DEBUG,INFO,WARNING,ERROR}]
             [--accept-data-sharing] [--privacy {standard,strict}]
             [--no-backup]
-            {help,completion,guide,init,dsh,hosts,install,reset,uninstall,doctor,mcp,capability,mcp-runtime,lesson,logic-analysis,probe,knowledge,skill,self-audit,engine,cloud,auth,telemetry,config,daemon,autonomous,goal,supervisor,plugin,update,patch-forge,log,stats,project,view,test-generate,test-audit,mining-audit,test-verify,audit,interaction,issue,feedback,advisory,report} ...
+            {help,completion,guide,init,dsh,hosts,install,reset,uninstall,doctor,mcp,capability,mcp-runtime,lesson,logic-analysis,probe,knowledge,skill,self-audit,engine,cloud,auth,campaign,telemetry,config,daemon,autonomous,goal,supervisor,plugin,update,patch-forge,log,stats,project,view,test-generate,test-audit,mining-audit,test-verify,audit,interaction,issue,feedback,advisory,blackbox,report} ...
 
 BugX 统一命令行入口（模块化调度器）。
 
 positional arguments:
-  {help,completion,guide,init,dsh,hosts,install,reset,uninstall,doctor,mcp,capability,mcp-runtime,lesson,logic-analysis,probe,knowledge,skill,self-audit,engine,cloud,auth,telemetry,config,daemon,autonomous,goal,supervisor,plugin,update,patch-forge,log,stats,project,view,test-generate,test-audit,mining-audit,test-verify,audit,interaction,issue,feedback,advisory,report}
+  {help,completion,guide,init,dsh,hosts,install,reset,uninstall,doctor,mcp,capability,mcp-runtime,lesson,logic-analysis,probe,knowledge,skill,self-audit,engine,cloud,auth,campaign,telemetry,config,daemon,autonomous,goal,supervisor,plugin,update,patch-forge,log,stats,project,view,test-generate,test-audit,mining-audit,test-verify,audit,interaction,issue,feedback,advisory,blackbox,report}
     help                显示 BugX 或指定命令的使用说明
     completion          输出 Bash、Zsh 或 Fish 的 Tab 补全脚本
     guide               检索 BugX 本地文档与操作指南（支持中英文按需检索）
@@ -30,6 +30,7 @@ positional arguments:
     engine              从全局引擎运行生命周期命令（项目不再提供 .bugx/core 入口）
     cloud               云端错题/经验集同步（显式命令）
     auth                登录、查看、设置或清除云端登录态
+    campaign            多设备协同并发挖掘：查看全局账本与同步本地出站队列
     telemetry           查看或导出单向飞轮取证数据
     config              设置本地 BugX 隐私与遥测配置
     daemon              BugX 自治持续挖掘常驻守护进程管理
@@ -55,6 +56,8 @@ positional arguments:
     issue               问题上报与会话异常诊断（将对话现场脱敏后提交至 BugX 服务端排查）
     feedback            问题与会话现场快速反馈（等同于 bugx issue report）
     advisory            GitHub Security Advisory (GHSA) 标准安全公告与 PR 修复草案管理
+    blackbox            黑盒探索、语义断言、流量基线与裁决（explore/assert/traffic/validate/repo
+                        rt）
     report              双轨制人性化安全审计报告生成器 (formal 商务正式, visual 高颜值交付)
 
 options:

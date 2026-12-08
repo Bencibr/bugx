@@ -47,3 +47,23 @@ bugx probe ui --root . --url http://127.0.0.1:8080 --journeys --strict
 2. 必须同时运行正例输入（稳定触发缺陷）+ 负例对照（正常输入通过）。
 3. `evidence.status` 只能填 `passed | failed | error | skipped | blocked`；`coverage` 才能填 `covered | blocked`。
 4. 验证过程中创建的临时脚本统一置于 `$TMPDIR/bugx-tests-*`，验证完毕立即物理删除，**绝不遗留进项目生产源码**。
+
+## 4. 黑盒探索、语义断言与流量基线（`bugx blackbox`）
+
+- 探索：`bugx blackbox explore --url <同源入口> --out <目录>`，产出 `plan.json`；
+  只做导航，不点击/不提交。
+- 用例：`generate` 把计划编译为 `bugx.case.v1` 与 `bugx-ui` 契约；`case-run` 执行并落盘
+  截图/DOM/控制台证据与 `session.jsonl`。自愈只使用用例里声明的 `fallbacks`。
+- 语义断言：`assert-prepare` 生成 `assertion-requests.json`；宿主回填
+  `assertion-verdict.json`（必须绑定 request/screenshot/DOM 三哈希）后
+  `assert-ingest`。缺失/伪造/undetermined 一律 `UNVERIFIED`，只能产生候选 Finding。
+- 流量：`traffic-capture` 落盘前脱敏；`traffic-replay` 默认只回放 GET/HEAD，
+  401/403 按 `BLOCKED`，响应漂移且双跑稳定才 `FAIL`。
+- 双跑：`validate` 只输出 `CONFIRMED_DETERMINISTIC/FLAKY/NOT_REPRODUCIBLE/BLOCKED`，
+  不替代 `finding_confirmation`。
+- 授权红队：`redteam --plan <plan> --authorization <auth>` 默认 dry-run；显式
+  `--execute --acknowledged` 才发送固定目录内的非破坏性注入与越权差分。授权文件
+  只写 `headers_env` 引用，不落明文凭据；`cmdi_echo` 默认关闭，需授权显式列出；
+  PUT/PATCH/DELETE、破坏性载荷、production 环境直接拒绝。报告与
+  `redteam-oracle.json` 成对落盘，结论只到 `CANDIDATE`，确认仍走
+  `bugx_supervisor_verify_finding` + confirm 门。

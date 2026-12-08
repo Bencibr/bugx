@@ -108,7 +108,9 @@ def unit_scope_paths(unit_ids: object) -> set[str] | None:
 
 
 def _matches_scope(changed: str, scopes: set[str]) -> bool:
-    normalized = changed.replace("\\", "/").lstrip("./")
+    from core.supervisor_types.target_fingerprint import strip_dot_slash
+
+    normalized = strip_dot_slash(changed)
     # porcelain v1 重命名行形如 "R  old -> new"，两侧都在归因范围内
     if " -> " in normalized:
         left, _, right = normalized.partition(" -> ")

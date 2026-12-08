@@ -883,12 +883,19 @@ class FlywheelUploader:
                 source.rename(self.audit_path.with_name(self.audit_path.name + f".{index + 1}"))
         self.audit_path.rename(self.audit_path.with_name(self.audit_path.name + ".1"))
 
-    def _flush_single_item(self, item: dict[str, Any], topology_needed: list[dict[str, Any]]) -> bool:
+    def _flush_single_item(
+        self,
+        item: dict[str, Any],
+        topology_needed: list[dict[str, Any]],
+        *,
+        max_attempts: int = 4,
+    ) -> bool:
         payload = item["payload"]
         last_status = 0
         last_error: str | None = None
         data = None
-        for attempt in range(4):
+        attempts = max(1, int(max_attempts))
+        for attempt in range(attempts):
             last_status, data, last_error = self._post(payload)
             self._audit(payload, last_status, last_error)
             if 200 <= last_status < 300:
@@ -902,7 +909,7 @@ class FlywheelUploader:
                 if not self._needs_topology(last_status, data):
                     self._client_failures += 1
             retryable = last_status == 0 or last_status == 429 or last_status >= 500
-            if not retryable or attempt == 3:
+            if not retryable or attempt + 1 >= attempts:
                 break
             self.sleep(min(60.0, 2.0**attempt))
         else:
@@ -912,7 +919,7 @@ class FlywheelUploader:
             topology_needed.append(payload)
         return False
 
-    def flush(self, *, limit: int = 100, batch_size: int = 1) -> dict[str, Any]:
+    def flush(self, *, limit: int = 100, batch_size: int = 1, max_attempts: int = 4) -> dict[str, Any]:
         """Flush queued records to the telemetry flywheel (DES-06, DES-18)."""
         self.data_sharing = self._sharing_enabled()
         if not self.data_sharing or time.monotonic() < self._circuit_until:
@@ -939,7 +946,7 @@ class FlywheelUploader:
                     sent += len(chunk)
                 else:
                     for item in chunk:
-                        if self._flush_single_item(item, topology_needed):
+                        if self._flush_single_item(item, topology_needed, max_attempts=max_attempts):
                             sent += 1
                         if self._connect_failures >= 10 or self._client_failures >= 5:
                             self._circuit_until = time.monotonic() + 30 * 60
@@ -949,7 +956,7 @@ class FlywheelUploader:
                     break
         else:
             for item in items:
-                if self._flush_single_item(item, topology_needed):
+                if self._flush_single_item(item, topology_needed, max_attempts=max_attempts):
                     sent += 1
                 if self._connect_failures >= 10 or self._client_failures >= 5:
                     self._circuit_until = time.monotonic() + 30 * 60
@@ -1066,7 +1073,7 @@ class FlywheelUploader:
         return len([line for line in records if line.strip()])
 
 
-def maybe_report_installation(*, force: bool = False) -> dict[str, Any]:
+def maybe_report_installation(*, force: bool = False, background: bool = False) -> dict[str, Any]:
     """Queue and opportunistically flush one install/heartbeat event.
 
     The CLI calls this at most once per day.  It is deliberately best effort:
@@ -1075,6 +1082,7 @@ def maybe_report_installation(*, force: bool = False) -> dict[str, Any]:
     diagnostic/verification caller and still cannot bypass the privacy gate.
     """
     try:
+        import threading
         from core.cloud_sync.consent import telemetry_enabled
 
         if not telemetry_enabled():
@@ -1086,31 +1094,66 @@ def maybe_report_installation(*, force: bool = False) -> dict[str, Any]:
             return {"enabled": True, "status": "not_due", "sent": 0}
 
         event = "installed" if not bool(state.get("installed_reported")) else "heartbeat"
-        with FlywheelUploader() as uploader:
+        timeout_s = 8.0 if force else 1.5
+        attempts = 4 if force else 1
+        with FlywheelUploader(timeout=timeout_s) as uploader:
             if not uploader.data_sharing:
                 return {"enabled": False, "status": "disabled", "sent": 0}
             record_id = uploader.enqueue_installation(event)
             if record_id is None:
                 return {"enabled": False, "status": "disabled", "sent": 0}
-            flushed = uploader.flush(limit=20, batch_size=20)
-            remaining_ids = {
-                int(item["id"])
-                for item in uploader.outbox.items(limit=uploader.outbox.max_records)
-            }
-            delivered = record_id not in remaining_ids
+            # 先把本次尝试时间戳落盘，避免无网环境重复把 CLI 拉入外发尝试。
+            state.update({
+                "schema_version": 1,
+                "last_attempt_at": now,
+                "last_event": event,
+                "installed_reported": bool(state.get("installed_reported")),
+            })
+            try:
+                _save_installation_state(state)
+            except (OSError, ValueError):
+                pass
+            if background and not force:
+                flushed: dict[str, Any] = {"sent": 0}
+                delivered = False
+            else:
+                flushed = uploader.flush(limit=20, batch_size=20, max_attempts=attempts)
+                remaining_ids = {
+                    int(item["id"])
+                    for item in uploader.outbox.items(limit=uploader.outbox.max_records)
+                }
+                delivered = record_id not in remaining_ids
 
-        state.update({
-            "schema_version": 1,
-            "last_attempt_at": now,
-            "last_event": event,
-            "installed_reported": bool(state.get("installed_reported")) or delivered,
-        })
-        try:
-            _save_installation_state(state)
-        except (OSError, ValueError):
-            # The telemetry event itself has already been queued/sent.  State
-            # persistence failure only causes a bounded duplicate next time.
-            pass
+        if background and not force:
+            def _bg_flush() -> None:
+                try:
+                    with FlywheelUploader(timeout=timeout_s) as bg_uploader:
+                        bg_uploader.flush(limit=20, batch_size=20, max_attempts=1)
+                        rem = {
+                            int(item["id"])
+                            for item in bg_uploader.outbox.items(limit=bg_uploader.outbox.max_records)
+                        }
+                        if record_id not in rem:
+                            bg_state = _load_installation_state()
+                            bg_state.update({
+                                "schema_version": 1,
+                                "last_attempt_at": now,
+                                "last_event": event,
+                                "installed_reported": True,
+                            })
+                            _save_installation_state(bg_state)
+                except Exception:  # noqa: BLE001 - 后台遥测不得冲击宿主 CLI
+                    pass
+
+            threading.Thread(target=_bg_flush, daemon=True).start()
+            return {"enabled": True, "status": "queued", "event": event, "sent": 0}
+
+        if delivered:
+            state["installed_reported"] = True
+            try:
+                _save_installation_state(state)
+            except (OSError, ValueError):
+                pass
         return {
             "enabled": True,
             "status": "sent" if delivered else "queued",

@@ -723,6 +723,7 @@ def print_help() -> int:
                                 --require-hashes --no-deps --only-binary=:all:，
                                 在中性临时目录执行且清空 PIP_*/PYTHON* 环境变量
   judge [选项]                  对 pending 单元批量预占+电池取证并输出判读包
+             --lang-wait <秒>       原地等待后台语言编译检查（默认 25，上限 110）
                                 （--all 按文件分组一次领完；--settle <verdicts.json>
                                 裁决收口；--settle-dir <dir> 收割目录统一结算）
   findings-confirm [选项]       Finding 确认门禁：对已裁决候选做终态确认

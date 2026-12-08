@@ -229,6 +229,7 @@ def _command_autonomous(args: argparse.Namespace) -> int:
                 max_wall_time=args.max_wall_time, agent_timeout=args.agent_timeout,
                 prompt=AUTONOMOUS_HOST_PROMPT, deadline=deadline,
                 adaptive_wall_time=adaptive_wall_time,
+                model=model or None,
             )
         except KeyboardInterrupt:
             result = {

@@ -39,6 +39,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | `__init__.py` | Python 包初始化与核心模块符号导出 | `__all__` |
 | `auto_sync.py` | 自动化增量同步引擎，在会话结算后触发非阻塞后台同步 | `AutoSyncCoordinator` |
+| `campaign_client.py` | DOC-021/DOC-023 多设备云端并发/接力挖掘客户端协调、三泳道 Outbox 与 `participant_id`/`lease_epoch` 栅栏 | `evaluate_join_gate`, `pre_join_and_claim`, `flush_campaign_outbox` |
+| `campaign_doc023.py` | DOC-023 Finding 仲裁、Attack Graph 联邦、跨 Commit 覆盖继承、骨架缓存、靶场协调与跨端审批 | `TargetEnvCoordinator`, `pull_and_merge_attack_graph`, `compute_safe_tree_diff_inheritance` |
 | `cloud_client.py` | 云端 OpenAPI 客户端，封装鉴权请求、协议序列化与异常转换 | `CloudClient`, `CloudClientError` |
 | `cloud_onboard.py` | 云端入网注册与登录控制器，处理授权状态与凭据绑定 | `onboard_project`, `CloudOnboardError` |
 | `cloud_schema.py` | 云端交互数据 Schema 强类型定义与结构校验器 | `validate_cloud_payload` |

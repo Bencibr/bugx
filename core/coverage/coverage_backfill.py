@@ -46,8 +46,9 @@ def auto_backfill_rows(
             owner = AUTO_OWNER
             stats["owner"] += 1
         if missing_plan_field(evidence):
-            scope = row.path.strip().strip("`")
-            evidence = covered.get(scope) or covered.get(row.number) or todo_reference or ""
+            scope = row.path.strip().strip("`").rstrip("/")
+            unit_key = f"{row.phase.strip()}:{row.number.strip()}:{scope}"
+            evidence = covered.get(unit_key) or covered.get(scope) or covered.get(row.number) or todo_reference or ""
             if evidence:
                 stats["evidence"] += 1
         out.append(replace(row, tool=tool, owner=owner, evidence=evidence))

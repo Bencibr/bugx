@@ -141,7 +141,10 @@ Worker stdio 通道可补齐遗漏的 `caller_role`，但显式错误角色仍�
 
 Web 项目必须额外加入 `web-standards` 审计轨道，先运行
 `web_conformance.py check --root <dir>`，再用 `bugx probe ui --root <dir> --url <URL>`
-或项目浏览器测试补动态证据。
+或项目浏览器测试补动态证据。UI 探针默认覆盖 `target-size`、`text-spacing`、
+`text-resize`、`forced-colors` 和 `layout-integrity`；`--breakpoints auto` 读取真实
+`@media`，`--baseline-dir` 保存 PNG/ARIA 基线，`--crawl`/`--fuzz-steps` 分别做有界
+跨页与种子化交互检查。`motion`/`ux-signals` 只作 `ADVISORY`，不得冒充合规通过。
 该轨道的 Oracle 是 WCAG 2.2 AA、WAI-ARIA 1.2 和 HTML/WHATWG 语义；缺少动态环境只能
 标记 `BLOCKED/UNVERIFIED`，不能声称 Web 标准完整通过。具体规则见
 全局引擎 `web-conformance.md`（用 `bugx engine path --name web-conformance.md` 定位）。

@@ -296,7 +296,7 @@ def git_diff_paths(root: Path, old_tree: str | None, new_tree: str | None) -> se
     for raw in result.stdout.split(b"\x00"):
         if not raw:
             continue
-        rel = raw.decode("utf-8", errors="surrogateescape").strip().replace("\\", "/").lstrip("./").rstrip("/")
+        rel = strip_dot_slash(raw.decode("utf-8", errors="surrogateescape").strip()).rstrip("/")
         if rel:
             paths.add(rel)
     return paths
@@ -307,19 +307,27 @@ def manifest_units_digest(root: Path) -> str:
     return hashlib.sha256(_manifest_units_blob(default_coverage_manifest(root))).hexdigest()
 
 
+def strip_dot_slash(path: str) -> str:
+    """Strip leading './' segments and '/' without eating leading dots on dotfiles (F-029)."""
+    text = str(path).replace("\\", "/")
+    while text.startswith("./"):
+        text = text[2:]
+    return text.lstrip("/")
+
+
 def unit_scope_path(unit_id: str) -> str:
-    """从单元 ID 提取仓库相对路径（``内部:3:src/a.py::f`` → ``src/a.py``）。
+    """从单元 ID 提取仓库相对路径（``内部:3:src/a.py::f`` / ``内部:1:src/calc.py`` → 相对路径）。
 
     与 ``finding_workflow._units_in_scopes`` 同一口径的字符串解析；解析不出
-    （无 ``::``、无路径形态）返回空串，由调用方 fail-closed。
+    （无路径形态、占位符）返回空串，由调用方 fail-closed。
     """
     text = str(unit_id).strip().strip("`")
-    if not text or "::" not in text:
+    if not text:
         return ""
-    head = text.split("::", 1)[0]
+    head = text.split("::", 1)[0] if "::" in text else text
     candidate = head.rsplit(":", 1)[-1].strip().strip("`")
-    candidate = candidate.replace("\\", "/").lstrip("./").rstrip("/")
-    if not candidate:
+    candidate = strip_dot_slash(candidate).rstrip("/")
+    if not candidate or candidate in {".", "..", "-"}:
         return ""
     last = candidate.rsplit("/", 1)[-1]
     if "/" not in candidate and "." not in last:
@@ -352,7 +360,7 @@ def disjoint_scoped_units(
         for row in rows:
             uid = module_coverage.coverage_unit_id(row)
             raw_path = getattr(row, "path", "").strip().strip("`").replace("\\", "/")
-            file_part = raw_path.split("::", 1)[0].lstrip("./").rstrip("/")
+            file_part = strip_dot_slash(raw_path.split("::", 1)[0]).rstrip("/")
             unit_paths[uid] = file_part
     for uid in units:
         up = unit_paths.get(uid) or unit_scope_path(uid)

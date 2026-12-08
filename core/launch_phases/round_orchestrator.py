@@ -471,11 +471,13 @@ _MANUAL_OPTIONS = {
 }
 _STARTUP_OPTIONS = (
     ("allow-serial", "approve-strategy", "autonomous", "bootstrap-coverage",
-     "ignore-global-budget", "json", "refresh-probes", "replay-share-pending"),
-    ("cloud-sync", "commit-policy", "fix-mode", "host", "lesson-category", "lesson-query",
-     "life-kind", "max-round-wall-seconds", "polling", "profile", "report-policy",
-     "review-mode", "serial-reason", "session-recovery", "startup-action",
-     "startup-interaction", "startup-request-id", "strategy-plan", "tooling-choice"),
+     "ignore-global-budget", "json", "networked", "no-networked",
+     "refresh-probes", "replay-share-pending"),
+    ("campaign-limit", "cloud-sync", "commit-policy", "fix-mode", "host",
+     "lesson-category", "lesson-query", "life-kind", "max-round-wall-seconds",
+     "polling", "profile", "report-policy", "review-mode", "serial-reason",
+     "session-recovery", "startup-action", "startup-interaction",
+     "startup-request-id", "strategy-plan", "tooling-choice"),
 )
 
 
@@ -1076,6 +1078,11 @@ def _main_impl(
                         pre_args, "--max-round-wall-seconds",
                     ),
                     host=_option_value(pre_args, "--host"),
+                    networked=(
+                        False if "--no-networked" in pre_args
+                        else (True if "--networked" in pre_args else None)
+                    ),
+                    campaign_limit=_option_value(pre_args, "--campaign-limit"),
                 )
         elif cmd == "control":
             sub = _options.action

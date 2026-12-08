@@ -262,7 +262,8 @@ def check(final: bool = False, root: Path = REPO_ROOT,
           evidence_manifest: Path | None = None,
           require_evidence: bool = False,
           auto_backfill: bool = False,
-          allow_business_partial: bool = False) -> int:
+          allow_business_partial: bool = False,
+          allocated_units: set[str] | None = None) -> int:
     rows, errors = parse_manifest(manifest)
     errors.extend(manifest_gate_errors(manifest))
     discovery_mode = manifest_discovery_mode(manifest)
@@ -301,6 +302,7 @@ def check(final: bool = False, root: Path = REPO_ROOT,
         require_evidence=require_evidence,
         discovery_mode=discovery_mode,
         allow_business_partial=bool(allow_business_partial and not final),
+        allocated_units=allocated_units,
     ))
     internals = [row for row in rows if row.phase == "内部"]
     business = [row for row in rows if row.phase == "业务"]
@@ -674,6 +676,10 @@ def main(argv: list[str] | None = None) -> int:
         "--allow-business-partial", action="store_true",
         help="允许风险驱动业务链路在内部覆盖未完成时进入候选队列；不改变覆盖完成判定",
     )
+    parser.add_argument(
+        "--allocated-units-file", type=Path, default=None,
+        help="DOC-021 多设备协同子集文件（JSON 数组）；存在时仅对该设备认领子集执行进度/终态门禁",
+    )
     parser.add_argument("--json", action="store_true")
     parser.add_argument(
         "--write", action="store_true",
@@ -826,12 +832,20 @@ def main(argv: list[str] | None = None) -> int:
                       f"（{item['observed_findings']} 个 finding）<- {item['path']}")
             print(f"[module_coverage] {result['note']}")
         return 0
+    allocated_units: set[str] | None = None
+    if getattr(args, "allocated_units_file", None) is not None:
+        raw_alloc = json.loads(args.allocated_units_file.read_text(encoding="utf-8"))
+        if not isinstance(raw_alloc, list):
+            print("[module_coverage] ✗ --allocated-units-file 必须是 JSON 数组", file=sys.stderr)
+            return 2
+        allocated_units = {str(u).strip() for u in raw_alloc if str(u).strip()}
     return check(
         args.command == "final-check", args.root, args.manifest,
         evidence_manifest=args.evidence,
         require_evidence=args.require_evidence,
         auto_backfill=args.auto_backfill,
         allow_business_partial=args.allow_business_partial,
+        allocated_units=allocated_units,
     )
 
 

@@ -18,11 +18,18 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from core.probes.ui_accessibility import keyboard_journey, load_axe, scan_accessibility
+from core.probes.ui_baseline import compare_baseline, write_baseline
+from core.probes.ui_census import MEASURE_CENSUS
 from core.probes.ui_contract import IDENTIFIER, UIContract, UIContractError, load_ui_contract
+from core.probes.ui_discovery import derive_viewports, discover_breakpoints, discover_routes
 from core.probes.ui_evidence import combine_status, make_manifest, write_ui_evidence
+from core.probes.ui_fuzz import run_ui_fuzz
+from core.probes.ui_layout import measure_extras
 from core.probes.ui_measurements import CHECK_JOURNEY, MEASURE_UI
 from core.probes.ui_repair import repair_tokens
 from core.probes.ui_review import review_ui, validate_model_tag
+from core.probes.ui_signals import collect_signals
+from core.probes.ui_static import audit_static_design
 from core.probes.ui_storybook import STORY_ROOT, StorybookError, StorybookIndex, read_storybook, wait_for_story
 from core.probes.ui_visual_diff import compare_visual
 from core.probes.web_probe import WebDynamicProbe
@@ -60,6 +67,17 @@ def _viewport(raw: str) -> tuple[str, int, int]:
     raise argparse.ArgumentTypeError("viewport must be NAME=WIDTHxHEIGHT, e.g. mobile=390x844")
 
 
+FREEZE_MOTION = """() => {
+  if (document.getElementById('bugx-freeze-motion')) return true;
+  const style = document.createElement('style');
+  style.id = 'bugx-freeze-motion';
+  style.textContent = '*,*::before,*::after{animation-play-state:paused!important;' +
+    'transition:none!important;}';
+  document.head.appendChild(style);
+  return true;
+}"""
+
+
 def _capture(
     page: Any, name: str, url: str, directory: Path, browser_version: str,
     *, axe: str, actions: list[dict] | None = None, after_navigation: Any = None,
@@ -77,6 +95,9 @@ def _capture(
             current.locator("body").wait_for(state="visible", timeout=TIMEOUT_MS)
         if after_navigation is not None:
             after_navigation(current)
+        # Pause animations and transitions before axe/screenshot so an intermediate
+        # animation frame cannot fabricate a contrast failure or pixel difference.
+        current.evaluate(FREEZE_MOTION)
 
     def inspect(current: Any) -> dict:
         if (expect_origin or story) and origin(current.url) != origin(url):
@@ -107,7 +128,8 @@ def _capture(
             **raw, **({"story": story} if story else {})}
 
 
-def _measure(page: Any, name: str, contract: UIContract) -> dict:
+def _measure(page: Any, name: str, contract: UIContract, *, extras: bool = True,
+             signals: bool = False) -> dict:
     from playwright.sync_api import TimeoutError
 
     page.evaluate("() => Promise.race([document.fonts.ready, new Promise(r => setTimeout(r, 1000))])"
@@ -117,6 +139,13 @@ def _measure(page: Any, name: str, contract: UIContract) -> dict:
         "components": [row for row in contract.components if not row.get("profiles") or name in row["profiles"]],
         "contrast": list(contract.contrast), "reflow": list(contract.reflow),
     })
+    census = contract.check("census")
+    if census:
+        details["census"] = page.evaluate(MEASURE_CENSUS, census)
+    if extras:
+        details["extras"] = measure_extras(page, contract)
+    if signals:
+        details["signals"] = collect_signals(page)
     actionable = [(rule, observed) for rule, observed in zip(contract.reflow, details["anchors"], strict=True)
                   if rule.get("interactive") and observed["status"] == "PASS"]
     if not actionable:
@@ -201,7 +230,8 @@ def _zoom_capture(chromium: Any, extension: Path, profile: Path, factor: int, ur
 
             capture = _capture(
                 page, name, url, directory, version, axe=axe, actions=[{"type": "press", "key": "Tab"}],
-                after_navigation=zoom, inspect_page=lambda current: _measure(current, name, contract),
+                after_navigation=zoom,
+                inspect_page=lambda current: _measure(current, name, contract, extras=False),
                 expect_origin=confined, masks=masks, story=story,
             )
             measured = capture.get("inspection", {}).get("viewport", {})
@@ -272,58 +302,114 @@ def _journey(context: Any, url: str, directory: Path, version: str, rule: dict,
     return capture
 
 
+def _tag_engine(case: dict, engine: str) -> dict:
+    if isinstance(case.get("browser"), dict):
+        case["browser"]["engine"] = engine
+    return case
+
+
+def _crawl_cases(browser: Any, url: str, directory: Path, version: str, axe: str,
+                 contract: UIContract, theme: str, max_pages: int) -> list[dict]:
+    from playwright.sync_api import Error
+
+    try:
+        with browser.new_context(
+            viewport={"width": 1280, "height": 900}, color_scheme=theme, service_workers="block",
+        ) as context:
+            page = context.new_page()
+            page.goto(url, wait_until="domcontentloaded", timeout=15000)
+            page.wait_for_timeout(300)
+            routes = discover_routes(page, url, max_pages)
+            page.close()
+            cases = []
+            for index, route in enumerate(routes, start=1):
+                cases.append(_capture(
+                    context.new_page(), f"crawl-{index:03d}", route, directory, version,
+                    axe=axe, actions=[], expect_origin=True,
+                    inspect_page=lambda current: _measure(current, "crawl", contract, extras=False),
+                ))
+            return cases
+    except (Error, OSError, ValueError) as exc:
+        return [{"name": "crawl-000", "status": "BLOCKED",
+                 "reason": (str(exc) or type(exc).__name__).splitlines()[0][:300]}]
+
+
 def run_ui_audit(
     url: str, directory: Path, viewports: tuple[tuple[str, int, int], ...],
     contract: UIContract, *, root: Path, axe: str, theme: str,
     run_journeys: bool, confined: bool = False, masks: tuple[str, ...] = (),
     browser_temp: Path | None = None,
     storybook: StorybookIndex | None = None, story_id: str | None = None,
+    browser_name: str = "chromium", breakpoints: dict | None = None,
+    crawl_pages: int = 0, fuzz_steps: int = 0, fuzz_seed: int = 1,
+    ux_signals: bool = False,
 ) -> dict:
-    """Render each viewport and journey in an isolated browser context."""
+    """Render each viewport, journey and optional crawl/fuzz in isolated contexts."""
     from playwright.sync_api import sync_playwright
 
     captures: list[dict] = []
     journeys: list[dict] = []
     keyboard: list[dict] = []
+    crawl: list[dict] | None = [] if crawl_pages > 0 else None
+    fuzz: dict | None = None
     state_plan = contract.journeys if run_journeys else ()
     keyboard_plan = contract.keyboard if run_journeys else ()
     story = storybook.story(story_id) if storybook is not None and story_id else None
+    zoom_names = [f"zoom-{factor * 100}" for factor in ZOOMS] if browser_name == "chromium" else []
     with WebDynamicProbe.browser_slot(), sync_playwright() as playwright:
-        with playwright.chromium.launch(headless=True, timeout=BROWSER_START_TIMEOUT_MS) as browser:
+        browser_type = getattr(playwright, browser_name)
+        with browser_type.launch(headless=True, timeout=BROWSER_START_TIMEOUT_MS) as browser:
             for name, width, height in viewports:
                 with browser.new_context(
                     viewport={"width": width, "height": height}, color_scheme=theme, service_workers="block",
                 ) as context:
-                    captures.append(_capture(
+                    capture = _capture(
                         context.new_page(), name, url, directory, browser.version, axe=axe,
                         actions=[{"type": "press", "key": "Tab"}], expect_origin=confined,
-                        inspect_page=lambda page: _measure(page, name, contract), masks=masks, story=story,
-                    ))
+                        inspect_page=lambda page, profile=name: _measure(
+                            page, profile, contract, extras=True, signals=ux_signals),
+                        masks=masks, story=story,
+                    )
+                    captures.append(_tag_engine(capture, browser_name))
             for is_keyboard, plan, cases in (
                 (False, state_plan, journeys), (True, keyboard_plan, keyboard),
             ):
                 for rule in plan:
                     with browser.new_context(viewport=ZOOM_BASE, color_scheme=theme, service_workers="block") as context:
-                        cases.append(_journey(context, url, directory, browser.version, rule,
-                                              axe, masks, keyboard=is_keyboard,
-                                              storybook=storybook, base_story=story))
-        with tempfile.TemporaryDirectory(prefix="bugx-ui-chromium-", dir=browser_temp) as temp:
-            zoom_root = Path(temp)
-            extension = _zoom_extension(zoom_root)
-            for factor in ZOOMS:
-                captures.append(_zoom_capture(playwright.chromium, extension, zoom_root / str(factor),
-                                              factor, url, directory, contract, theme, confined, axe, masks, story))
+                        cases.append(_tag_engine(_journey(
+                            context, url, directory, browser.version, rule, axe, masks,
+                            keyboard=is_keyboard, storybook=storybook, base_story=story), browser_name))
+            if crawl is not None:
+                crawl = _crawl_cases(browser, url, directory, browser.version, axe, contract,
+                                     theme, min(max(crawl_pages, 1), 10))
+                for case in crawl:
+                    _tag_engine(case, browser_name)
+            if fuzz_steps > 0:
+                fuzz = run_ui_fuzz(browser, url, steps=min(fuzz_steps, 60), seed=fuzz_seed,
+                                   viewport={"width": viewports[0][1], "height": viewports[0][2]},
+                                   directory=directory)
+        if browser_name == "chromium":
+            with tempfile.TemporaryDirectory(prefix="bugx-ui-chromium-", dir=browser_temp) as temp:
+                zoom_root = Path(temp)
+                extension = _zoom_extension(zoom_root)
+                for factor in ZOOMS:
+                    captures.append(_zoom_capture(
+                        playwright.chromium, extension, zoom_root / str(factor), factor, url,
+                        directory, contract, theme, confined, axe, masks, story))
     manifest = make_manifest(
         root=root, url=url, theme=theme,
         rules={"path": contract.source, "sha256": contract.sha256,
                "contrast": bool(contract.contrast), "reflow": bool(contract.reflow),
-               "token_source": contract.token_source},
+               "token_source": contract.token_source, "checks": contract.checks or {},
+               "zoom": browser_name == "chromium"},
         planned={
-            "captures": [name for name, _, _ in viewports] + [f"zoom-{factor * 100}" for factor in ZOOMS],
+            "captures": [name for name, _, _ in viewports] + zoom_names,
             "journeys": [f"journey-{rule['id']}" for rule in state_plan],
             "keyboard_journeys": [f"keyboard-{rule['id']}" for rule in keyboard_plan],
+            **({"crawl": [case["name"] for case in crawl]} if crawl is not None else {}),
         },
         captures=captures, journeys=journeys, keyboard=keyboard,
+        crawl=crawl, fuzz=fuzz, breakpoints=breakpoints,
     )
     if story:
         manifest["storybook"] = story
@@ -380,11 +466,58 @@ def _output_directory(path: Path | None) -> Path:
     return result
 
 
+def check_availability() -> dict[str, Any]:
+    """目标安全的可用性检查：只探测依赖，不渲染任何页面。"""
+    playwright = find_spec("playwright") is not None
+    pillow = find_spec("PIL") is not None
+    checks = [
+        {"name": "playwright", "ok": playwright, "required": True,
+         "detail": "playwright 包可导入" if playwright else "未安装 playwright（pip install playwright）"},
+        {"name": "pillow", "ok": pillow, "required": False,
+         "detail": "Pillow 可导入（视觉差异可用）" if pillow else "未安装 Pillow：视觉差异不可用"},
+    ]
+    return {
+        "name": "ui",
+        "status": "READY" if playwright else "DEGRADED",
+        "available": playwright,
+        "detail": "Playwright 可用" if playwright else "Playwright 不可用：UI 审计动态通道降级",
+        "checks": checks,
+        "capabilities": ["ui_audit", "axe_accessibility", "visual_diff", "layout_probes",
+                         "baseline", "crawl", "ui_fuzz", "ux_signals"] if playwright else [],
+        "fallbacks": {} if playwright else {"audit": "仅静态 HTML/无障碍基线（web_conformance）"},
+        "warnings": [],
+    }
+
+
+def _discover_viewports(url: str, theme: str, base: tuple[tuple[str, int, int], ...],
+                        browser_name: str) -> tuple[tuple[tuple[str, int, int], ...], dict | None]:
+    from playwright.sync_api import sync_playwright
+
+    try:
+        with WebDynamicProbe.browser_slot(), sync_playwright() as playwright:
+            browser_type = getattr(playwright, browser_name)
+            with browser_type.launch(headless=True, timeout=BROWSER_START_TIMEOUT_MS) as browser:
+                with browser.new_context(
+                    viewport={"width": 1280, "height": 900}, color_scheme=theme,
+                    service_workers="block",
+                ) as context:
+                    page = context.new_page()
+                    page.goto(url, wait_until="domcontentloaded", timeout=15000)
+                    page.wait_for_timeout(300)
+                    discovered = discover_breakpoints(page)
+    except Exception as exc:
+        return base, {"widths": [], "partial": True, "source": "runtime-style-sheets",
+                      "reason": (str(exc) or type(exc).__name__).splitlines()[0][:200]}
+    viewports, meta = derive_viewports(base, discovered)
+    return viewports, meta
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    target = parser.add_mutually_exclusive_group(required=True)
+    target = parser.add_mutually_exclusive_group(required=False)
     target.add_argument("--url", help="target page URL")
     target.add_argument("--storybook", help="running or published Storybook base URL")
+    parser.add_argument("--check", action="store_true", help="only probe local browser dependencies")
     story_mode = parser.add_mutually_exclusive_group()
     story_mode.add_argument("--story", help="exact Storybook story ID to audit")
     story_mode.add_argument("--list-stories", action="store_true", help="list renderable Storybook story IDs")
@@ -403,8 +536,32 @@ def main(argv: list[str] | None = None) -> int:
                         help="ignore the visible area of a dynamic element on both pages")
     parser.add_argument("--visual-max-diff", type=float, metavar="FRACTION",
                         help="maximum fraction of changed pixels (default 0.001)")
+    parser.add_argument("--browser", choices=("chromium", "webkit", "firefox"), default="chromium")
+    parser.add_argument("--breakpoints", choices=("auto", "off"), default="auto",
+                        help="derive boundary viewports from loaded @media widths")
+    parser.add_argument("--no-static", action="store_true", help="skip the static CSS design lint")
+    parser.add_argument("--baseline-dir", type=Path, help="persisted screenshot/ARIA baseline directory")
+    parser.add_argument("--update-baseline", action="store_true",
+                        help="replace the baseline with the current passing captures")
+    parser.add_argument("--baseline-max-diff", type=float, metavar="FRACTION",
+                        help="maximum changed-pixel ratio against the baseline (default 0.001)")
+    parser.add_argument("--crawl", action="store_true", help="audit bounded same-origin routes")
+    parser.add_argument("--max-pages", type=int, default=5, help="crawl page cap (1–10)")
+    parser.add_argument("--fuzz-steps", type=int, default=0, help="seeded UI monkey steps (0–60)")
+    parser.add_argument("--fuzz-seed", type=int, default=1, help="seeded UI monkey RNG seed")
+    parser.add_argument("--ux-signals", action="store_true", help="collect CLS/LCP/long-task signals")
+    parser.add_argument("--pseudo-locale", action="store_true", help="run the text-expansion probe")
+    parser.add_argument("--vision-min-confidence", type=float, default=0.5,
+                        help="downgrade visual findings below this 0–1 confidence")
     parser.add_argument("--strict", action="store_true", help="return 2 for incomplete or failing rules")
+    parser.add_argument("--json", action="store_true", help="emit structured JSON where applicable")
     args = parser.parse_args(argv)
+    if args.check:
+        payload = check_availability()
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return 0 if payload["available"] else 2
+    if not (args.url or args.storybook):
+        parser.error("one of --url or --storybook is required unless --check")
     try:
         if bool(args.story or args.list_stories) != bool(args.storybook):
             raise UIContractError("--storybook requires --story or --list-stories")
@@ -436,8 +593,24 @@ def main(argv: list[str] | None = None) -> int:
         limit = args.visual_max_diff if args.visual_max_diff is not None else 0.001
         if not 0 <= limit <= 1:
             raise UIContractError("--visual-max-diff must be within 0–1")
+        baseline_limit = args.baseline_max_diff if args.baseline_max_diff is not None else 0.001
+        if not 0 <= baseline_limit <= 1:
+            raise UIContractError("--baseline-max-diff must be within 0–1")
+        if args.update_baseline and args.baseline_dir is None:
+            raise UIContractError("--update-baseline requires --baseline-dir")
+        if not 1 <= args.max_pages <= 10:
+            raise UIContractError("--max-pages must be within 1–10")
+        if not 0 <= args.fuzz_steps <= 60:
+            raise UIContractError("--fuzz-steps must be within 0–60")
+        if not 0 <= args.fuzz_seed <= 2**32 - 1:
+            raise UIContractError("--fuzz-seed must be within 0–2^32-1")
+        if not 0 <= args.vision_min_confidence <= 1:
+            raise UIContractError("--vision-min-confidence must be within 0–1")
         root = args.root.resolve(strict=True)
         contract = load_ui_contract(root, args.design)
+        if args.pseudo_locale:
+            from dataclasses import replace
+            contract = replace(contract, checks={**(contract.checks or {}), "pseudo_locale": True})
         story_ids = {item["story"] for item in contract.journeys + contract.keyboard if "story" in item
                      and args.journeys}
         if story_ids and book is None:
@@ -452,6 +625,9 @@ def main(argv: list[str] | None = None) -> int:
                 reference_book.story(story_id)
         axe = load_axe()
         viewports = tuple(args.viewport or DEFAULT_VIEWPORTS)
+        breakpoints = None
+        if args.breakpoints == "auto" and not args.viewport:
+            viewports, breakpoints = _discover_viewports(url, args.color_scheme, viewports, args.browser)
         names = {name for name, _, _ in viewports}
         if len(names) != len(viewports) or len(names) > 8:
             raise UIContractError("provide at most eight uniquely named viewports")
@@ -463,20 +639,31 @@ def main(argv: list[str] | None = None) -> int:
 
         render_options = dict(root=root, axe=axe, theme=args.color_scheme, run_journeys=args.journeys,
                               confined=args.apply or reference_url is not None, masks=masks,
-                              storybook=book, story_id=args.story)
+                              storybook=book, story_id=args.story, browser_name=args.browser,
+                              breakpoints=breakpoints,
+                              crawl_pages=args.max_pages if args.crawl else 0,
+                              fuzz_steps=args.fuzz_steps, fuzz_seed=args.fuzz_seed,
+                              ux_signals=args.ux_signals)
+        recheck_options = {**render_options, "crawl_pages": 0, "fuzz_steps": 0}
 
         reference = None
         reference_dir = directory / "reference"
         if reference_url is not None:
             reference_dir.mkdir(mode=0o700)
             reference = run_ui_audit(reference_url, reference_dir, viewports, contract,
-                                     **{**render_options, "storybook": reference_book})
+                                     **{**render_options, "storybook": reference_book,
+                                        "crawl_pages": 0, "fuzz_steps": 0})
             write_ui_evidence(reference_dir, reference)
 
         def scan(output: Path, *, recheck: bool = False) -> dict:
             render_args = (url, output, viewports, contract)
-            result = (_bounded_recheck(render_args, render_options) if recheck
+            result = (_bounded_recheck(render_args, recheck_options) if recheck
                       else run_ui_audit(*render_args, **render_options))
+            if not args.no_static:
+                static = audit_static_design(root, contract)
+                result["static_design"] = static
+                if contract.check("static").get("enforce"):
+                    result["status"] = combine_status([result["status"], static["status"]])
             if reference is not None:
                 visual = compare_visual(reference, result, reference_dir, output, limit)
                 result.update(visual_regression=visual,
@@ -489,8 +676,16 @@ def main(argv: list[str] | None = None) -> int:
             repair, verified = repair_tokens(root, args.repair_css, directory, contract, manifest,
                                               apply=args.apply, verify=lambda output: scan(output, recheck=True))
             manifest = {**(verified if verified is not None else manifest), "repair": repair}
-        manifest["visual_ai_review"] = review_ui(manifest["captures"], contract.markdown,
-                                                args.vision_model, args.vision_port)
+        manifest["visual_ai_review"] = review_ui(
+            manifest["captures"], contract.markdown, args.vision_model, args.vision_port,
+            min_confidence=args.vision_min_confidence)
+        if args.baseline_dir is not None:
+            if args.update_baseline:
+                manifest["baseline"] = write_baseline(manifest, directory, args.baseline_dir)
+            else:
+                manifest["baseline"] = compare_baseline(
+                    manifest, directory, args.baseline_dir, baseline_limit)
+            manifest["status"] = combine_status([manifest["status"], manifest["baseline"]["status"]])
         write_ui_evidence(directory, manifest)
         print(json.dumps({
             "status": manifest["status"], "manifest": str(directory / "manifest.json"),
@@ -499,6 +694,13 @@ def main(argv: list[str] | None = None) -> int:
             "visual_review": manifest["visual_ai_review"]["status"], "repair": manifest.get("repair"),
             "visual_regression": manifest.get("visual_regression", {}).get("status"),
             "storybook": manifest.get("storybook"),
+            "breakpoints": manifest.get("breakpoints"),
+            "static_design": manifest.get("static_design"),
+            "baseline": manifest.get("baseline"),
+            "cross_page": manifest.get("cross_page"),
+            "fuzz": manifest.get("fuzz"),
+            "ux_signals": manifest.get("ux_signals"),
+            "motion": manifest.get("motion"),
         }, ensure_ascii=False, indent=2))
         if manifest.get("repair", {}).get("status") in {"BLOCKED", "ROLLED_BACK", "RECOVERY_REQUIRED"}:
             return 2

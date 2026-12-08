@@ -204,6 +204,8 @@ PROBE_SCRIPTS = {
     "sast": "sast_probe.py",
     "mobile": "mobile_probe.py",
     "ui": "ui_audit.py",
+    "web_dynamic": "web_probe.py",
+    "miniprogram": "miniprogram_probe.py",
     "android": "android_probe.py",
     "ios_binary": "ios_binary_probe.py",
     "codebase-memory": "codebase_memory_probe.py",

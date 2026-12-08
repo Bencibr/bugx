@@ -47,7 +47,11 @@ from core.launch_phases.supervisor_bridge import (
     ensure_supervisor,
     advance_supervisor_round,
 )
-from core.launch_phases.finding_settlement import settle_findings_path, auto_mode
+from core.launch_phases.finding_settlement import (
+    archive_settled_life_findings,
+    auto_mode,
+    settle_findings_path,
+)
 from core.launch_phases import post_observability
 
 try:
@@ -182,6 +186,7 @@ def lifecycle_stop_reason(cycles_completed, no_progress_cycles,
 
 def continue_small_lifecycle() -> tuple[dict, bool]:
     """结算一个 Life 后，自动开启同一 Round 的下一段运行。"""
+    previous_runtime = load_runtime()
     runtime, started = start_runtime(auto_started=True, new_lifecycle=False)
     if not started:
         return runtime, False
@@ -190,6 +195,7 @@ def continue_small_lifecycle() -> tuple[dict, bool]:
     except (OSError, ValueError, AttributeError, RuntimeError):
         close_runtime("aborted", reason="next small lifecycle Supervisor setup failed")
         return load_runtime(), False
+    archive_settled_life_findings(previous_runtime, load_runtime())
     previous_context = load_runtime().get("lesson_context") or {}
     try:
         context = lesson_context(

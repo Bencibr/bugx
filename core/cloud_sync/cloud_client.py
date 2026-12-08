@@ -519,10 +519,13 @@ class CloudClient:
         return self._request("GET", f"{PATCH_VERIFICATION_PATH}/{value}")
 
     def _request_raw(self, method: str, path: str, body: bytes,
-                     *, content_type: str) -> ReportResult:
+                     *, content_type: str,
+                     extra_headers: dict[str, str] | None = None) -> ReportResult:
         url = self.base + path
         headers = {"Accept": "application/json", **client_headers(),
                    "Content-Type": content_type, "Content-Length": str(len(body))}
+        if extra_headers:
+            headers.update(extra_headers)
         auth = self._auth_header()
         if auth is None:
             # 同 _request：补丁包上传同样必须带账号凭据，缺失即零 egress 拒绝。
@@ -596,6 +599,7 @@ class CloudClient:
             "access_denied": "用户已拒绝授权",
             "expired_token": "授权码已过期，请重新登录",
             "expired": "授权码已过期，请重新登录",
+            "device_limit_reached": "设备绑定数量已达账号上限，请先在控制台下线已有设备或升级 VIP",
         }
         did = device_id or get_device_id()
         backoff = 0.0
@@ -607,9 +611,10 @@ class CloudClient:
             err = str(data.get("error", "") or "")
             inner = data.get("data") if isinstance(data.get("data"), dict) else {}
             token = inner.get("token") or inner.get("access_token")
-            if err in {"access_denied", "expired_token", "expired"}:
+            if err in {"access_denied", "expired_token", "expired", "device_limit_reached"}:
+                msg = str(data.get("message") or "").strip() if err == "device_limit_reached" else ""
                 return ReportResult(ok=False, status=getattr(res, "status", None),
-                                    data=res.data, error=code_to_msg.get(err, err))
+                                    data=res.data, error=msg or code_to_msg.get(err, err))
             if token:
                 self.cred = CloudCredentials(
                     token=token, refresh_token=inner.get("refresh_token"),
@@ -652,14 +657,16 @@ class CloudClient:
         err = str(data.get("error", "") or "")
         inner = data.get("data") if isinstance(data.get("data"), dict) else {}
         token = inner.get("token") or inner.get("access_token")
-        if err in {"access_denied", "expired_token", "expired"}:
+        if err in {"access_denied", "expired_token", "expired", "device_limit_reached"}:
             code_to_msg = {
                 "access_denied": "用户已拒绝授权",
                 "expired_token": "授权码已过期，请重新登录",
                 "expired": "授权码已过期，请重新登录",
+                "device_limit_reached": "设备绑定数量已达账号上限，请先在控制台下线已有设备或升级 VIP",
             }
+            msg = str(data.get("message") or "").strip() if err == "device_limit_reached" else ""
             return ReportResult(ok=False, status=getattr(res, "status", None),
-                                data=res.data, error=code_to_msg.get(err, err))
+                                data=res.data, error=msg or code_to_msg.get(err, err))
         if token:
             self.cred = CloudCredentials(
                 token=token, refresh_token=inner.get("refresh_token"),
@@ -1075,6 +1082,161 @@ class CloudClient:
         return self._request("POST", self._import_path(scope, project_id), payload)
 
     # ---- 错题卡质量闭环（联调方案 §2.4）----
+    JUDGE_RELAY_PATH = "/api/v1/agent/judge/relay"
+    CAMPAIGNS_PATH = f"{AGENT_API_PREFIX}/campaigns"
+    _CAMPAIGN_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+    @classmethod
+    def _campaign_path(cls, campaign_id: str, suffix: str = "") -> str:
+        cid = str(campaign_id or "").strip()
+        if not cls._CAMPAIGN_ID_RE.fullmatch(cid):
+            raise ValueError("campaign_id 格式无效")
+        return f"{cls.CAMPAIGNS_PATH}/{cid}{suffix}"
+
+    def ensure_campaign(self, payload: dict[str, Any]) -> ReportResult:
+        """创建或幂等加入一个多设备协同挖掘 Campaign（POST /api/v1/agent/campaigns）。"""
+        return self._request("POST", self.CAMPAIGNS_PATH, payload=dict(payload))
+
+    def claim_campaign_units(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        """原子租约认领候选单元（POST /api/v1/agent/campaigns/:id/claim）。"""
+        return self._request("POST", self._campaign_path(campaign_id, "/claim"), payload=dict(payload))
+
+    def renew_campaign_lease(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        """续约本设备当前持有的单元租约（POST /api/v1/agent/campaigns/:id/renew）。"""
+        return self._request("POST", self._campaign_path(campaign_id, "/renew"), payload=dict(payload))
+
+    def release_campaign_units(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        """显式释放本设备认领的单元（POST /api/v1/agent/campaigns/:id/release）。"""
+        return self._request("POST", self._campaign_path(campaign_id, "/release"), payload=dict(payload))
+
+    def submit_campaign_reports(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        """提交终态覆盖与撤回流水（POST /api/v1/agent/campaigns/:id/reports）。"""
+        return self._request("POST", self._campaign_path(campaign_id, "/reports"), payload=dict(payload))
+
+    def get_campaign_status(self, *, campaign_id: str = "", project_key: str = "") -> ReportResult:
+        """查询多设备协同进度概览（GET /api/v1/agent/campaigns/status 或 /:id）。"""
+        cid = str(campaign_id or "").strip()
+        if cid:
+            return self._request("GET", self._campaign_path(cid), None)
+        pkey = str(project_key or "").strip()
+        if not pkey:
+            raise ValueError("必须提供 campaign_id 或 project_key")
+        return self._request("GET", f"{self.CAMPAIGNS_PATH}/status", None, params={"project_key": pkey})
+
+    def list_campaign_units(self, campaign_id: str, *, status: str = "") -> ReportResult:
+        """查询 Campaign 单元账本状态列表（GET /api/v1/agent/campaigns/:id/units）。"""
+        params = {"status": str(status).strip()} if str(status or "").strip() else None
+        return self._request("GET", self._campaign_path(campaign_id, "/units"), None, params=params)
+
+    def list_campaign_findings(self, campaign_id: str) -> ReportResult:
+        """查询跨设备去重漏洞指纹列表（GET /api/v1/agent/campaigns/:id/findings）。"""
+        return self._request("GET", self._campaign_path(campaign_id, "/findings"), None)
+
+    # ---- DOC-023 多端并发与跨天接力增强端点 ----
+
+    def claim_verify_finding(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/findings/claim-verify"), payload=dict(payload))
+
+    def submit_finding_events(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/findings/events"), payload=dict(payload))
+
+    def list_findings_arbitration(self, campaign_id: str) -> ReportResult:
+        return self._request("GET", self._campaign_path(campaign_id, "/findings/arbitration"), None)
+
+    def release_finding_leases(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/findings/release-leases"), payload=dict(payload))
+
+    def push_attack_graph_events(self, campaign_id: str, payload: dict[str, Any], *, compress: bool = True) -> ReportResult:
+        path = self._campaign_path(campaign_id, "/attack-graph/events")
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if compress and len(raw) > 512:
+            import gzip
+            gz = gzip.compress(raw, compresslevel=6)
+            return self._request_raw("POST", path, gz, content_type="application/json", extra_headers={"Content-Encoding": "gzip"})
+        return self._request("POST", path, payload=dict(payload))
+
+    def pull_attack_graph_events(
+        self,
+        campaign_id: str,
+        *,
+        cursor: int = 0,
+        exclude_participant: str = "",
+        limit: int = 200,
+        etag: str = "",
+    ) -> ReportResult:
+        params: dict[str, Any] = {"cursor": int(cursor), "limit": int(limit)}
+        if exclude_participant:
+            params["exclude_participant"] = str(exclude_participant)
+        extra = {"If-None-Match": str(etag)} if etag else None
+        return self._request("GET", self._campaign_path(campaign_id, "/attack-graph/events"), None, params=params, extra_headers=extra)
+
+    def query_cross_commit_inheritance(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/coverage/inherit-query"), payload=dict(payload))
+
+    def invalidate_campaign_units(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/coverage/invalidate"), payload=dict(payload))
+
+    def put_profile_skeleton(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("PUT", self._campaign_path(campaign_id, "/profiles/skeleton"), payload=dict(payload))
+
+    def get_profile_skeleton(
+        self,
+        campaign_id: str,
+        *,
+        project_key: str,
+        tree_oid: str,
+        manifest_digest: str,
+        analyzer_schema_version: str,
+    ) -> ReportResult:
+        return self._request(
+            "GET",
+            self._campaign_path(campaign_id, "/profiles/skeleton"),
+            None,
+            params={
+                "project_key": project_key,
+                "tree_oid": tree_oid,
+                "manifest_digest": manifest_digest,
+                "analyzer_schema_version": analyzer_schema_version,
+            },
+        )
+
+    def claim_env_slot_lease(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/env-coord/lease"), payload=dict(payload))
+
+    def release_env_slot_lease(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/env-coord/release"), payload=dict(payload))
+
+    def dedup_fuzz_signatures(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/env-coord/fuzz-dedup"), payload=dict(payload))
+
+    def create_pending_approval(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/control/pending"), payload=dict(payload))
+
+    def list_pending_approvals(self, campaign_id: str, *, status: str = "") -> ReportResult:
+        params = {"status": str(status).strip()} if str(status or "").strip() else None
+        return self._request("GET", self._campaign_path(campaign_id, "/control/pending"), None, params=params)
+
+    def decide_approval(self, campaign_id: str, payload: dict[str, Any]) -> ReportResult:
+        return self._request("POST", self._campaign_path(campaign_id, "/control/approve"), payload=dict(payload))
+
+    def open_control_stream(self, campaign_id: str) -> tuple[Any, dict[str, str]]:
+        """打开 SSE 控制面长连接（调用方负责关闭响应句柄）；未登录返回 (None, {})."""
+        auth = self._auth_header()
+        if auth is None:
+            return None, {}
+        url = self.base + self._campaign_path(campaign_id, "/control/stream")
+        headers = {
+            "Accept": "text/event-stream",
+            "Authorization": auth,
+            **client_headers(),
+        }
+        req = urllib.request.Request(url, headers=headers, method="GET")
+        return self._open_request(req), headers
+
+    def relay_judge(self, payload: dict) -> ReportResult:
+        """云端判读中继（DOC-021 设计项 11）。幂等键由 payload 的 request_id 承担。"""
+        return self._request("POST", self.JUDGE_RELAY_PATH, payload=payload)
+
     def post_log_report(self, body: dict) -> ReportResult:
         """内测期诊断日志上报（POST /api/v1/agent/log-reports，登录认证 + 每日限额）。
 

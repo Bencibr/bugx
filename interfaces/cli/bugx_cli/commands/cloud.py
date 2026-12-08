@@ -130,12 +130,14 @@ def confirm_data_sharing(args: argparse.Namespace) -> bool:
     if isinstance(stored, bool):
         return stored
     if (
-        os.environ.get("CI", "").lower() == "true"
+        getattr(args, "non_interactive", False)
+        or os.environ.get("CI", "").lower() == "true"
         or os.environ.get("BUGX_NON_INTERACTIVE") == "1"
         or os.environ.get("BUGX_HEADLESS") == "1"
         or "unittest" in sys.modules
         or "pytest" in sys.modules
         or not sys.stdin.isatty()
+        or not sys.stdout.isatty()
     ):
         # **不得替用户撤销同意**（build 293 实测缺陷）：此前这里
         # ``_save_data_sharing(False)`` 把「本次无法交互确认」永久写成
@@ -209,6 +211,39 @@ def command_telemetry(args: argparse.Namespace) -> int:
         return 1
 
 
+SOURCE_EGRESS_NOTICE = (
+    "[judge] 源码出网同意项尚未开启。开启后，`bugx engine judge --relay` 会把判读包"
+    "（源码切片、依赖切片与探针输出；已剥离本机路径）经 BugX 服务端转发给服务端"
+    "配置的第三方模型，裁决回本地结算。服务端只转发、不执行、不保存判读包正文。\n"
+    "[judge] 确认开启请重新执行并追加 --acknowledge-source-egress。"
+)
+
+
+def _set_judge_source_egress(config_value: str, *, acknowledged: bool) -> int:
+    from core.cloud_sync import consent
+
+    if config_value not in ("true", "false"):
+        print("[config] judge.source_egress 只接受 true/false")
+        return 2
+    enabled = config_value == "true"
+    if enabled:
+        block = consent.judge_egress_block()
+        if block:
+            print(f"[config] judge.source_egress=true 被设备策略拒绝：{block}")
+            return 2
+        if consent.judge_egress_flag() is not True and not acknowledged:
+            print(SOURCE_EGRESS_NOTICE)
+            return 2
+    try:
+        consent.save_judge_egress_flag(enabled)
+    except (OSError, ValueError) as exc:
+        print(f"[config] 写入失败: {exc}")
+        return 1
+    state = "已开启" if enabled else "已撤销（默认禁止）"
+    print(f"[config] judge.source_egress={config_value}（{state}）已写入 ~/.bugx/cloud-config.json")
+    return 0
+
+
 def command_telemetry_config(args: argparse.Namespace) -> int:
     config_key = getattr(args, "config_key", "")
     config_value = getattr(args, "config_value", "")
@@ -231,6 +266,10 @@ def command_telemetry_config(args: argparse.Namespace) -> int:
         except Exception as exc:  # noqa: BLE001
             print(f"[config] 写入失败: {exc}")
             return 1
+    if config_key == "judge.source_egress":
+        return _set_judge_source_egress(
+            config_value, acknowledged=bool(getattr(args, "acknowledge_source_egress", False))
+        )
     if config_key.startswith("cloud."):
         # DOC-211 同步内容策略键；清飞轮等副作用严格限定在 data_sharing。
         field = config_key[len("cloud."):]
@@ -1417,3 +1456,169 @@ def _supervisor_status(root: Path) -> int:
     if not config_ok:
         print(f"  {config_detail}")
     return 0 if config_ok and status != "UNVERIFIED" else 1
+
+
+def command_campaign(args: argparse.Namespace) -> int:
+    """查看与同步多设备云端并发挖掘协同账本（DOC-021）。"""
+    _ensure_core_importable()
+    from core.cloud_sync.campaign_client import (
+        CAMPAIGN_LATEST_REL,
+        _extract_data,
+        _save_overview_cache,
+        binding_path_for_state,
+        flush_campaign_outbox,
+        load_overview_cache,
+        outbox_path_for_state,
+        read_campaign_binding,
+        resolve_active_state_path,
+        resolve_campaign_project_key,
+    )
+    from core.cloud_sync.cloud_client import CloudClient, get_device_id
+
+    root = args.root.resolve()
+    act = args.campaign_command
+    as_json = bool(getattr(args, "json", False))
+
+    try:
+        client = CloudClient()
+    except ValueError as exc:
+        print(f"[campaign] cloud-config.json 配置非法: {exc}", file=sys.stderr)
+        return 1
+
+    sp = resolve_active_state_path(root)
+    binding = read_campaign_binding(sp) if sp is not None else None
+    latest_data: dict[str, Any] = {}
+    if (root / CAMPAIGN_LATEST_REL).is_file():
+        try:
+            loaded_latest = json.loads((root / CAMPAIGN_LATEST_REL).read_text(encoding="utf-8"))
+            if isinstance(loaded_latest, dict):
+                latest_data = loaded_latest
+        except (OSError, ValueError, TypeError):
+            pass
+    campaign_id = str(getattr(args, "campaign_id", None) or "").strip()
+    if not campaign_id and binding:
+        campaign_id = str(binding.get("campaign_id") or "").strip()
+    if not campaign_id and latest_data:
+        campaign_id = str(latest_data.get("campaign_id") or "").strip()
+
+    if act == "sync":
+        batch_size = int(getattr(args, "batch_size", 50) or 50)
+        flush_res = flush_campaign_outbox(root, state_path=sp, client=client, batch_size=batch_size)
+        overview = None
+        if campaign_id:
+            res = client.get_campaign_status(campaign_id=campaign_id)
+            if res.ok:
+                overview = _extract_data(res)
+                if overview:
+                    _save_overview_cache(root, overview)
+        payload = {
+            "action": "sync",
+            "campaign_id": campaign_id,
+            "flush": flush_res,
+            "overview": overview,
+        }
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[campaign] sync status={flush_res.get('status')} "
+                f"sent={flush_res.get('sent')} pending={flush_res.get('pending')} "
+                f"dead_letter={flush_res.get('dead_letter')}"
+            )
+            if flush_res.get("error"):
+                print(f"[campaign] error={flush_res.get('error')}")
+        return 0 if flush_res.get("pending", 0) == 0 else 1
+
+    if act == "release":
+        if not campaign_id:
+            print("[campaign] ✗ 无法确定 campaign_id，请通过 --campaign-id 指定", file=sys.stderr)
+            return 2
+        lease_id = str(
+            getattr(args, "lease_id", None)
+            or (binding or {}).get("lease_id")
+            or latest_data.get("lease_id")
+            or ""
+        ).strip()
+        participant_id = str(
+            getattr(args, "participant_id", None)
+            or (binding or {}).get("participant_id")
+            or latest_data.get("participant_id")
+            or ""
+        ).strip()
+        units = list(getattr(args, "unit_id", None) or [])
+        payload: dict[str, Any] = {
+            "device_id": get_device_id(),
+            "lease_id": lease_id,
+            "unit_ids": units,
+        }
+        if participant_id:
+            payload["participant_id"] = participant_id
+        res = client.release_campaign_units(campaign_id, payload)
+        if not res.ok:
+            print(f"[campaign] ✗ 释放失败 (status={res.status}): {res.error}", file=sys.stderr)
+            return 1
+        data = _extract_data(res)
+        if as_json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"[campaign] ✓ 已释放 {data.get('released_count', 0)} 个单元 (campaign={campaign_id})")
+        return 0
+
+    # default: status
+    project_key, _ = resolve_campaign_project_key(root)
+    res = None
+    if campaign_id or project_key:
+        res = client.get_campaign_status(campaign_id=campaign_id, project_key=project_key)
+    outbox_pending = 0
+    if sp is not None and outbox_path_for_state(sp).is_file():
+        try:
+            raw_ob = json.loads(outbox_path_for_state(sp).read_text(encoding="utf-8"))
+            outbox_pending = len((raw_ob or {}).get("items") or [])
+        except (OSError, ValueError, TypeError):
+            pass
+
+    if res is not None and res.ok:
+        overview = _extract_data(res)
+        if overview:
+            _save_overview_cache(root, overview)
+        payload = {
+            "verified": True,
+            "overview": overview,
+            "local_binding": binding,
+            "outbox_pending": outbox_pending,
+        }
+        if as_json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            counts = overview.get("status_counts") or {}
+            print(
+                f"[campaign] {overview.get('campaign_id')} status={overview.get('status')} "
+                f"total={overview.get('total_units')} covered={counts.get('covered', 0)} "
+                f"claimed={counts.get('claimed', 0)} pending={counts.get('pending', 0)} "
+                f"blocked_circuit={counts.get('blocked_circuit', 0)} "
+                f"findings={len(overview.get('finding_fingerprints') or [])} "
+                f"outbox_pending={outbox_pending}"
+            )
+            for dev in overview.get("devices") or []:
+                print(
+                    f"  - device={dev.get('device_id')} covered={dev.get('covered', 0)} "
+                    f"claimed={dev.get('claimed', 0)} not_app={dev.get('not_applicable', 0)}"
+                )
+        return 0
+
+    cached = load_overview_cache(root)
+    err_msg = (res.error if res is not None else "当前项目尚未绑定 Campaign") or "无法连接服务端"
+    payload = {
+        "verified": False,
+        "status": "UNVERIFIED",
+        "error": err_msg,
+        "cached_overview": cached,
+        "local_binding": binding,
+        "outbox_pending": outbox_pending,
+    }
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"[campaign] UNVERIFIED: {err_msg} (outbox_pending={outbox_pending})")
+    return 1
+

@@ -1,5 +1,5 @@
 ---
-# bugx_version: 0.1.20
+# bugx_version: 0.1.22
 description: BugX 并发 worker。负责 Supervisor 分配的覆盖单元或亲和任务包（最多 5 单元）：领取租约 → 确认真实启动 → 挖掘举证 → 提交 checkpoint。不写寿命、不结算、不生成最终报告。
 mode: subagent
 permissions:
@@ -375,6 +375,8 @@ ACP/headless Worker 只使用 Worker MCP；无 MCP 才走受控 CLI。开工前�
 
 `bugx_supervisor_run_sandboxed_probe` 是带进程组清场和超时的有界执行工具，不是操作系统文件系统沙箱；后端不会阻止被执行程序通过绝对路径访问项目外资源。以下是 Worker 操作约束，不是 OS 强制隔离：`command` 只能传 argv 数组（无 shell）；禁止 shell 启动器、`cd`/管道/重定向/命令串联。每次传入当前 `worker_id/lease_id/execution_id/heartbeat_nonce` 调用一条命令，stdout/stderr 由 MCP 保存到当前 claim 的 `artifact_root`，并返回完整 `evidence`（含 SHA-256 与 `execution_receipt`）。审查输出和源码后将 evidence 原样用于 checkpoint；`checkpoint_id` 必须非空，同一载荷重试复用。需要留存的输出只写当前 claim 的 `artifact_root`。命令保持在项目根或项目内的 Worker/artifact 目录，不访问 `/tmp`、用户目录或父目录；若要验证不同 cwd 下的相对路径行为，使用项目内 claim 工作目录，不切换到项目外。不得用 Python/其他程序绕过此操作约束写入外部路径。
 
+
+`bugx_blackbox_run` 是黑盒能力的唯一复合入口，执行委托 `bugx_supervisor_run_sandboxed_probe`（argv-only、≤60s、同一观测收据）。`capability` 取 `explore/generate/case_run/assert_prepare/assert_ingest/traffic_capture/traffic_replay/surfaces/validate/redteam/fuzz/fuzz_concurrency/fuzz_stateful/differential_verify/minimize`；产物写入本次 claim 的 `artifact_root/blackbox/`。语义裁决只接受宿主回填、绑定 request/screenshot/DOM 三哈希的 verdict；缺失/伪造/`undetermined` 一律 `UNVERIFIED`，且 `agent-generated` 裁决只能产生候选 Finding。流量回放默认只读；写方法必须显式 `params.allow_mutating=true`，401/403 回放按 `BLOCKED` 处理，不得定性为缺陷。`redteam` 必须提供项目内授权文件与 `acknowledge_authorized=true`，授权文件不得位于本次 claim 的 `artifact_root` 内且必须早于 claim 领取时刻；它只执行固定目录内的非破坏性注入与越权差分，输出 `CANDIDATE/NEGATIVE/BLOCKED/UNVERIFIED`，不写 confirmed。原 `bugx_fuzz_input`/`bugx_fuzz_concurrency`/`bugx_fuzz_stateful`/`bugx_verify_differential_poc` 已删除。
 
 ```bash
 # ① 确认宿主启动 worker（原生子代理严禁传 --pid/process_pid，由心跳与租约保活）

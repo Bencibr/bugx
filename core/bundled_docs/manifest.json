@@ -1,38 +1,38 @@
 {
   "schema_version": 1,
-  "contract_version": "0.1.20",
+  "contract_version": "0.1.22",
   "file_count": 22,
-  "total_bytes": 493929,
+  "total_bytes": 530389,
   "files": [
     {
       "path": "OVERVIEW.md",
       "source": "README.md",
-      "bytes": 7694,
-      "sha256": "248c705d509c89612c4b5dfa9d8d13921806a27cad12ddc7001863f34c4ef2cf"
+      "bytes": 8932,
+      "sha256": "abc24d2a63c3ebb533e7c5502e455e39878aa66e567119001bba6747f08457d3"
     },
     {
       "path": "README_EN.md",
       "source": "README_EN.md",
-      "bytes": 7123,
-      "sha256": "fd033df9ce4e0dcbaef8264a3c6c7cf5b5a1c178b36c8646aa0d35dc8a3e6d12"
+      "bytes": 8373,
+      "sha256": "ec1577048856d9b600357cb2c47c5dcbcd4e67f8b910cd2a97a62852517e0494"
     },
     {
       "path": "reference/01_ENVIRONMENT_VARIABLES.md",
       "source": "docs/04_reference/01_ENVIRONMENT_VARIABLES.md",
-      "bytes": 41845,
-      "sha256": "73a24f01b2aaff81f4aaf56c4575c392c7e47a46c061bf5607847535f5a2f304"
+      "bytes": 42932,
+      "sha256": "b131635e6a32699c36088ac269a02dc7390af10e4523752e893a48c9832e2184"
     },
     {
       "path": "reference/04_REPOSITORY_TOPOLOGY.md",
       "source": "docs/02_architecture/04_REPOSITORY_TOPOLOGY.md",
       "bytes": 13056,
-      "sha256": "9c7131d173cfee714264e92fd0485091f9ae78e7e7327c0488b28c10f303ce75"
+      "sha256": "9d8747e9b248f8dce2ec50f67e9cc640938d4ba7a5e8a4b5de1bab3e97b71f04"
     },
     {
       "path": "hosts/platform_bugx_SKILL.md",
       "source": "skills/platform/bugx/SKILL.md",
       "bytes": 3943,
-      "sha256": "606ede87554ab9d09c3aea297a57e85275fede40e7423370aa5d4d066c556cd3"
+      "sha256": "cdd2f43cc849f7966081635ef48613db27db8938be26dcc32aa1fa536e0929a3"
     },
     {
       "path": "hosts/cline_bugx_SKILL.md",
@@ -43,38 +43,38 @@
     {
       "path": "guides/01_USER_GUIDE.md",
       "source": "docs/01_guides/01_USER_GUIDE.md",
-      "bytes": 65486,
-      "sha256": "ff0987399f95c3c47a0a89f926619d0f17a96b15b0a05135147c6a1648efea35"
+      "bytes": 66813,
+      "sha256": "fc13abc50e6bf626e62ddef7ecbf84d2c153d825c43faa053596fdd6806c19c1"
     },
     {
       "path": "guides/02_COMMANDS.md",
       "source": "docs/01_guides/02_COMMANDS.md",
-      "bytes": 60899,
-      "sha256": "6c7728a083785737e87bc1e28991a6ff75b9e9b7538b56158b00e63d96818e58"
+      "bytes": 65243,
+      "sha256": "e1e59549f8dedbe1c34cc73840098030e6ff750d5c8db00370ee8249fd4a8fbf"
     },
     {
       "path": "guides/03_TROUBLESHOOTING.md",
       "source": "docs/01_guides/03_TROUBLESHOOTING.md",
-      "bytes": 48404,
-      "sha256": "06a1c4b69433fb87f97ca7bac0421bb03161967385808d515e4e33436aa0a015"
+      "bytes": 51453,
+      "sha256": "1a7400a43496b09b66ee04a38cebbca0cee0e71062fc9a1240ab5e26bccfc8f6"
     },
     {
       "path": "guides/04_CLOUD_AUTH_AND_SYNC_COOKBOOK.md",
       "source": "docs/01_guides/04_CLOUD_AUTH_AND_SYNC_COOKBOOK.md",
-      "bytes": 2964,
-      "sha256": "5b819e55f6a6a86bd7c57a46d24a57070b199b0fed41604383e03bf3c205f411"
+      "bytes": 6299,
+      "sha256": "620c0e31cf14726996396b12a0b84dab9745e03033084f81eeb613b843b4069e"
     },
     {
       "path": "guides/05_HOST_MATRIX_AND_DISPATCH.md",
       "source": "docs/01_guides/05_HOST_MATRIX_AND_DISPATCH.md",
-      "bytes": 4187,
-      "sha256": "502e08f98792d5f16d5af3a7983c7398f614eed4428068c523c257b0acc398b0"
+      "bytes": 4650,
+      "sha256": "ac35d96b693f83682883e988e2667c462b0843609d38558a8623c93c4884d93f"
     },
     {
       "path": "guides/06_PROBES_AND_POC_COOKBOOK.md",
       "source": "docs/01_guides/06_PROBES_AND_POC_COOKBOOK.md",
-      "bytes": 3154,
-      "sha256": "8a53e1831d504928e7e94e9fd1fa192dc5bf9fcae8053b8f506b72264c7cb848"
+      "bytes": 4627,
+      "sha256": "4e285e3bb5e9befed270bcf6f650275e4cecc559f723cf44cc33589c288398d7"
     },
     {
       "path": "guides/07_LIFECYCLE_AND_RECOVERY_STATES.md",
@@ -91,26 +91,26 @@
     {
       "path": "ai/01_AI_REFERENCE.md",
       "source": "docs/03_ai/01_AI_REFERENCE.md",
-      "bytes": 78366,
-      "sha256": "246d4a17f01344d792f4b8ab4080c3f6b9e0247f803ab6640680135d3223fab5"
+      "bytes": 96888,
+      "sha256": "b5bd9ac8d6e4364e8a15d631862adcf9ac879b1b63b594a8488f95a9adca3968"
     },
     {
       "path": "ai/02_AI_USAGE.md",
       "source": "docs/03_ai/02_AI_USAGE.md",
-      "bytes": 15901,
-      "sha256": "625e7d4ad7ae93492a67bd4325bdfa9ea75f6f59034d557ee3fa04f7af765440"
+      "bytes": 15905,
+      "sha256": "211f20a61229f5bfa174ab0530eeea4ea0bee55553265680026f40ed2a3728d4"
     },
     {
       "path": "ai/03_AI_COMMANDS.md",
       "source": "docs/03_ai/03_AI_COMMANDS.md",
-      "bytes": 46198,
-      "sha256": "8a5327783cfb88a32b1effa8f0d7ab6b4973587bccdebcae006b2094f5efb241"
+      "bytes": 46437,
+      "sha256": "08d02278a582de7a827b70c8ff30ccee7bf1052484764cb640d9f4c8a48e109a"
     },
     {
       "path": "hosts/bugx_SKILL.md",
       "source": "ecosystem/plugins/bugx/skills/bugx/SKILL.md",
-      "bytes": 11646,
-      "sha256": "72d03b3951a782e57465c8b518bc70c272c04c3bc09a20d617c3243eb627b67d"
+      "bytes": 11775,
+      "sha256": "d0d394588d8da39f9fab8a80209161a48c251ccd38848af09ace520014d71436"
     },
     {
       "path": "hosts/bugx-claude_SKILL.md",

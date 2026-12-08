@@ -65,11 +65,14 @@ flowchart TD
 | `candidate_revalidation.py` | 候选缺陷与修复补丁复验器，执行反事实测试与验证断言 | `revalidate_candidate_findings` |
 | `common.py` | 生命周期阶段共享基础设施、上下文提取与运行态通用函数 | `LifecycleContext`, `resolve_phase_env` |
 | `finding_confirm_phase.py` | 缺陷人机交互确认与自治确认策略执行阶段 | `run_finding_confirm_phase` |
+| `finding_deferrals.py` | 未终态 Finding 的跨轮顺延通道：负责人缺席的未裁决候选可登记为 deferred 带入后续轮次，避免永久阻塞结算或被强行驳回 | `load_deferrals`, `set_deferral`, `active_deferral`, `split_deferred` |
 | `finding_settlement.py` | Finding 最终结算逻辑，将有效 Finding 沉淀至状态账本 | `settle_findings_to_ledger` |
 | `findings_adjudication.py` | 攻防结果仲裁中心，执行双重验证并防范虚假自洽通过 | `adjudicate_findings` |
 | `findings_snapshot.py` | 阶段性缺陷快照持久化与脏状态版本管理 | `create_findings_snapshot` |
+| `git_state.py` | 验收收据使用的只读 Git 基线快照：解析工作树改动路径并计算摘要，不写入 Git 状态，哈希脏文件时不跟随符号链接 | `capture_git_state`, `parse_porcelain_paths`, `worktree_digest` |
 | `INTERFACE.md` | 生命周期内部组件间解耦契约定义文档 | 阶段间类型签名与事件规范 |
 | `judge_phase.py` | Judge 阶段调度，调起 Judge Agent 审查 Worker 提交证据 | `run_judge_phase` |
+| `judge_relay.py` | 云端判读中继：出网视图、上传与重试、模型校准、回执流水与预算记账 | `main` |
 | `lesson_context.py` | 复盘错题集上下文抽取器，提取历史经验注入当前轮次提示词 | `inject_lesson_context` |
 | `lifecycle_reporter.py` | 生命周期摘要报告生成器，输出 Markdown 与控制台终端汇总 | `generate_lifecycle_summary` |
 | `orchestrator_controls.py` | 编排器运行控制策略（熔断阈值、超时重试、用户中断信号处理） | `OrchestratorControlGate` |
@@ -91,7 +94,7 @@ flowchart TD
 | `startup_gates.py` | 启动前置安全门禁（文件树白名单、脏工作区检查、权限拦截） | `verify_startup_gates` |
 | `startup_interaction.py` | 交互式问答决策引擎，根据终端能力与配置解析交互模式 | `resolve_startup_interaction` |
 | `verify_loop.py` | 独立验证员盲审输入包构造、Anti-Gaming 校验与报错驱动 PoC 自纠错闭环 | `build_verify_bundle`, `execute_verify_attempt`, `run_verification_loop` |
-| `startup_version_gate.py` | 版本硬门禁校验器，确保运行时版本严格等于 `0.1.20` 绝不漂移 | `assert_version_integrity` |
+| `startup_version_gate.py` | 版本硬门禁校验器，确保运行时版本与仓库基线一致绝不漂移 | `assert_version_integrity` |
 | `supervisor_bridge.py` | Supervisor 模块间解耦桥接层，提供轻量化调用门面 | `SupervisorBridge` |
 | `supervisor_coverage.py` | 覆盖率生命周期继承器，支持空闲历史会话继承与动态分发 | `SupervisorCoverageSync` |
 | `supervisor_degraded.py` | 降级容灾与探针就地自愈控制器，无损处理缺失依赖与环境 | `SupervisorDegradedCoordinator` |
@@ -103,7 +106,7 @@ flowchart TD
 
 ## 3. 核心设计契约与公理 (Design Axioms)
 
-1. **版本绝对固化公理**：`startup_version_gate.py` 必须在任何业务逻辑启动前执行，基线版本严格锁定在 `0.1.20`，杜绝任何环境版本漂移。
+1. **版本绝对固化公理**：`startup_version_gate.py` 必须在任何业务逻辑启动前执行，严格校验运行时声明与发布基线一致，杜绝任何环境版本漂移。
 2. **状态机单向流转与幂等性**：生命周期从 `Pre` $\rightarrow$ `Round` $\rightarrow$ `Worker` $\rightarrow$ `Judge` $\rightarrow$ `Settlement` $\rightarrow$ `Post` 严格单向流动，禁止逆流操作；重试必须走显式的轮次迭代（`advance_round_lifecycle`）。
 3. **证据零伪造公理**：在 `findings_adjudication.py` 与 `candidate_revalidation.py` 中，所有缺陷判定必须有可执行的反事实测试证据，严禁仅凭模型推理文本定性。
 4. **工作树物理安全红线**：`post_dry_run.py` 与 `post_commit.py` 严格遵守工作树保护宪法，未授权时绝对禁止覆盖用户未暂存的修改。

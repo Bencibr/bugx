@@ -28,10 +28,10 @@ It partitions codebases into deterministic audit units, orchestrates concurrent 
 
 ### ✨ Key Features
 
-- 🛡️ **Real Execution Verification (Zero False Alarms)**: Suspected flaws are verified in an isolated sandbox with dual positive tests and a clean negative control. Every finding carries executable PoC commands, exit codes, and output hashes.
-- 📋 **Ledger-Tracked State Machine Coverage**: Codebases are decomposed into atomic units (covered / blocked / pending). Audits resume seamlessly across sessions, and completion is determined by ledger state—not conversational claims.
-- 🔌 **Universal Host Integration via MCP / ACP**: Seamlessly plugs into Google Antigravity, Claude Code, Cursor, Trae, OpenAI Codex, Kimi Code, MiniMax Code, and ZCode. Fully supports Gemini 4, Claude 5.2, and GPT-6.2 models.
-- 📊 **Built-in Web Studio Dashboard**: Live interactive web interface (`bugx report serve`) visualizing coverage status, call chains, PoC proof artifacts, and mutation test efficacy.
+- 🛡️ **Real Execution Verification (Zero False Alarms)**: Suspected flaws are verified via isolated sandbox PoCs, compiler-backed TypeScript/Rust diagnostics, and authorized black-box red-team tests. Every finding carries executable commands, exit codes, and output hashes.
+- 📋 **Ledger-Tracked Coverage & Multi-Device Campaigns**: Decomposes targets into atomic units (covered / blocked / pending), supports cross-session resume, `bugx campaign` multi-device sharding, and calibrated `judge --relay` verdict relay.
+- 🔌 **Universal Host Integration via MCP / ACP**: Out-of-the-box plugins and CLI (auto-provisions standalone Python when missing and silently wires MCP) for Google Antigravity, Claude Code, Codex, OpenCode, Cline, Qoder, Trae, DSH, Kimi Code, MiniMax Code, ZCode, Agnes Code, Pi, CatPawAI, WorkBuddy, and GitHub Copilot. Supports Gemini 4 (Hydrogen / Carbon / Neon), Claude 5.2 / 5.5, GPT-6.2 Astra / Sol, and DeepSeek-V4 Pro / V4.1 models.
+- 📊 **Built-in Web Studio Dashboard**: Live interactive web interface (`bugx report serve`) visualizing coverage status, call chains, PoC proof artifacts, and `/?view=live` real-time round progress.
 
 ### 🚀 Quick Start
 
@@ -69,11 +69,14 @@ bugx install
   ```bash
   bugx autonomous --host opencode   # Autonomous audit
   bugx report serve                 # Live web dashboard at http://127.0.0.1:8080
+  bugx blackbox --help              # Web/UI black-box: explore / assert / traffic replay & red-team
+  bugx campaign status              # Multi-device cloud campaign sharding & sync
+  bugx probe ui --help              # UI design audit: token/contrast/axe/visual checks
   ```
 
 ### 🖥️ BugX Studio Web Dashboard
 
-Run `bugx report serve` to inspect audit topology, evidence chains, and verified findings:
+Run `bugx report serve` to inspect audit topology, evidence chains, and verified findings. While an audit is running, open `http://127.0.0.1:8080/?view=live` for a read-only live view of the current round, coverage matrix, worker/checkpoint timeline, budget usage, and unattested blockers (clearly watermarked and separate from the final signed report):
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/Bencibr/bugx/main/core/assets/webui-studio.jpg" alt="BugX Studio workbench" width="860">
@@ -96,12 +99,14 @@ Run `bugx report serve` to inspect audit topology, evidence chains, and verified
 | **ZCode** | Official marketplace plugin with BugX Agent, Skills & MCP ([Official Marketplace](https://github.com/zai-org/zcode-plugins)) | `bugx install --agent zcode` |
 | **Agnes Code** | Official marketplace plugin for terminal BugX reviews ([Official Marketplace](https://github.com/AgnesAI-Labs/agh-plugin-market)) | `bugx install --agent agnescode` |
 | **WorkBuddy / CodeBuddy** | Native Skill, Desktop Multi-variant Mirror, Project MCP | `bugx install --agent workbuddy` |
+| **Pi** | Native Extension & Skill, Project `.pi/mcp.json` | `bugx install --agent pi` |
+| **CatPawAI** | User Skill, Custom Agent & Global MCP | `bugx install --agent catpaw` |
 | **GitHub Copilot** | Project Agent/Instructions, User Agent, Project MCP | `bugx install --agent copilot` |
-| **Cursor / Windsurf** | Standard User/Project MCP Integration | `bugx install` (auto-detected) |
+| **Cursor / Windsurf** | Standard MCP Integration (`mcpServers`) | `bugx mcp serve --root . --role host` |
 
 ### 🔍 Keywords
 
-Google Antigravity · Gemini 4 · Gemini 4 Carbon · Gemini 4 Neon · Gemini Code Assist · G4 Model · Claude 5.2 · Claude Fable 5.2 · Claude Mythos 5.2 · Claude Code Audit · GPT-6.2 Code Review · Autonomous Code Review · Automated Code Audit · AI Code Review · Code Review Agent · AI Agent · Vibe Coding Security · PR Review · Zero False Positive · PoC Verification · Blind Verification · Security Audit · Vulnerability Scanner · Static Analysis · MCP Server · MCP Security · Cursor · Windsurf · Trae · OpenAI Codex · OpenCode · Cline · Qoder · GitHub Copilot · DeepSeek Harness · Behavior Diff · Memory Leak Detection · Python Security · JavaScript Security · DevSecOps
+Google Antigravity · Gemini 4 · Gemini 4 Hydrogen · Gemini 4 Carbon · Gemini 4 Neon · Gemini 3.8 Flash · Gemini Code Assist · G4 Model · Claude 5.2 · Claude Fable 5.2 · Claude Mythos 5.2 · Claude Opus 5.5 · Claude Sonnet 5.5 · Claude Haiku 5.5 · Claude Code Audit · GPT-6.2 Astra · GPT-6.2 Sol · GPT-6.2 Code Review · DeepSeek-V4 Pro · DeepSeek-V4.1-Flash · Autonomous Code Review · Automated Code Audit · AI Code Review · Code Review Agent · AI Agent · Vibe Coding Security · PR Review · Zero False Positive · PoC Verification · Blind Verification · Security Audit · Vulnerability Scanner · Static Analysis · MCP Server · MCP Security · Cursor · Windsurf · Trae · OpenAI Codex · OpenCode · Cline · Qoder · Pi · CatPawAI · GitHub Copilot · DeepSeek Harness · Behavior Diff · Memory Leak Detection · Python Security · JavaScript Security · DevSecOps
 
 ---
 
@@ -113,10 +118,10 @@ BugX 可以装在你的 AI 编程工具或命令行里，专门用来**排查代
 
 ### ✨ 核心特点
 
-- 🛡️ **真跑验证，少报假问题**：找到可疑 Bug 后会实际运行复现脚本或测试用例，附上执行的命令、退出码和输出日志，有据可查。
-- 📋 **进度可追踪，中断可续**：按模块和文件记录已查/未查进度，长项目不怕查一半漏掉，随时可以接着跑。
-- 🔌 **主流 AI 编程工具开箱即用**：一条命令自动适配 Antigravity、Claude Code、Cursor、Trae、Codex、OpenCode、Cline、Qoder、DSH、Kimi、MiniMax、ZCode、Agnes Code 等。
-- 📊 **本地 Web 报告看板**：提供可视化页面查看漏洞详情、调用路径、复现记录与测试结果。
+- 🛡️ **真跑验证，少报假问题**：覆盖真实沙箱 PoC 复现、TypeScript/Rust 编译型诊断证据与授权黑盒红队主动验证，每条结论都附执行命令、退出码与输出指纹。
+- 📋 **进度可追踪，支持多设备协同**：按模块和文件记录覆盖账本，支持断点续跑、`bugx campaign` 多设备拓扑分片接力与 `judge --relay` 云端判读校准。
+- 🔌 **主流 AI 编程工具开箱即用**：官方插件与 CLI 即装即用（缺 Python 3.11+ 自动配置独立运行时，首轮静默接线），适配 Antigravity、Claude Code、Codex、OpenCode、Cline、Qoder、Trae、DSH、Kimi、MiniMax、ZCode、Agnes Code、Pi、CatPawAI、WorkBuddy、GitHub Copilot 等。
+- 📊 **本地 Web 报告看板**：通过 `bugx report serve` 查看漏洞详情、调用路径、复现证据与 `/?view=live` 实时运行进度。
 
 ### 🚀 快速开始
 
@@ -147,6 +152,9 @@ bugx install
   ```bash
   bugx autonomous --host opencode   # 全自动闭环审计
   bugx report serve                 # 启动本地实时 Web 看板 (http://127.0.0.1:8080)
+  bugx blackbox --help              # Web/UI 黑盒：探索 / 语义断言 / 流量回放与红队验证
+  bugx campaign status              # 多设备云端协同战役：查看状态 / 同步账本
+  bugx probe ui --help              # UI 设计审计：契约 token/对比度/axe/视觉对照
   ```
 
 ### 📚 文档与支持
@@ -158,7 +166,7 @@ bugx install
 
 ### 🔍 搜索关键词 (Keywords)
 
-Google Antigravity · 反重力 · 反重力智能体 · Gemini 4 · Gemini 4 Carbon · Gemini 4 Neon · Gemini · Gemini 编程助手 · Gemini Code Assist · G4 模型 · Claude 5.2 · Claude Fable 5.2 · Claude Mythos 5.2 · Claude Code 审计 · GPT-6.2 代码审计 · 自动代码审计 · AI 代码审计 · 自动化 Code Review · Code Review · 代码审查 Agent · 代码审计智能体 · AI Agent · Vibe Coding 安全 · 氛围编程审计 · PR 自动审查 · 零误报 · 真实 PoC 复现 · 盲审验证 · 安全审计 · 漏洞扫描 · 漏洞挖掘 · 静态分析 · MCP 服务 · MCP 安全 · Cursor 审计 · Windsurf 审计 · Trae 审计 · Codex 审计 · OpenCode 审计 · Cline 审计 · Qoder 审计 · DeepSeek Harness 审计 · 编程助手安全 · 自主审计 · 行为差分 · 内存泄漏检测 · Python 安全 · JavaScript 安全 · DevSecOps
+Google Antigravity · 反重力 · 反重力智能体 · Gemini 4 · Gemini 4 Hydrogen · Gemini 4 Carbon · Gemini 4 Neon · Gemini 3.8 Flash · Gemini · Gemini 编程助手 · Gemini Code Assist · G4 模型 · Claude 5.2 · Claude Fable 5.2 · Claude Mythos 5.2 · Claude Opus 5.5 · Claude Sonnet 5.5 · Claude Haiku 5.5 · Claude Code 审计 · GPT-6.2 Astra · GPT-6.2 Sol · GPT-6.2 代码审计 · DeepSeek-V4 Pro · DeepSeek-V4.1-Flash · 自动代码审计 · AI 代码审计 · 自动化 Code Review · Code Review · 代码审查 Agent · 代码审计智能体 · AI Agent · Vibe Coding 安全 · 氛围编程审计 · PR 自动审查 · 零误报 · 真实 PoC 复现 · 盲审验证 · 安全审计 · 漏洞扫描 · 漏洞挖掘 · 静态分析 · MCP 服务 · MCP 安全 · Cursor 审计 · Windsurf 审计 · Trae 审计 · Codex 审计 · OpenCode 审计 · Cline 审计 · Qoder 审计 · Pi 审计 · CatPawAI 审计 · GitHub Copilot 审计 · DeepSeek Harness 审计 · 编程助手安全 · 自主审计 · 行为差分 · 内存泄漏检测 · Python 安全 · JavaScript 安全 · DevSecOps
 
 ### 📄 License
 

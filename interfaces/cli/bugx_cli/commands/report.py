@@ -145,12 +145,14 @@ def command_report(args: argparse.Namespace) -> int:
             # 唯一交给操作者的入口是带片段的 URL：token 走 fragment，不走 query，
             # 因此不会进入 HTTP 请求、访问日志或 Referer。
             entry_url = server.browser_url("/")
+            live_url = server.browser_url("/?view=live")
             base_url = server.security_context.public_base_url
             if as_json:
                 print(json.dumps({
                     "status": "ok",
                     "server": base_url + "/",
                     "url": entry_url,
+                    "live_url": live_url,
                     "report_id": bundle.report_id,
                 }))
             else:
@@ -160,6 +162,7 @@ def command_report(args: argparse.Namespace) -> int:
                 print("  API 客户端请改用请求头 Authorization: Bearer <片段中的 token>。")
                 print(f"  - 🗂️ 受管项目空间:   {base_url}/?view=projects")
                 print(f"  - 🔍 漏洞控制台:     {base_url}/?view=workbench")
+                print(f"  - 📡 过程态实时视图: {live_url}")
                 print(f"  - ⚡ 高颜值交付报告: {base_url}/?view=visual")
                 print(f"  - 🏛️ 商务正式报告:   {base_url}/?view=formal")
                 print(f"  - 🔄 同步中心看板:   {base_url}/?view=sync")

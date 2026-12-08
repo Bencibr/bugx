@@ -54,95 +54,10 @@ def _confined_output_path(service: Any, output_file: str) -> Path:
     return out_path
 
 
-def handle_fuzz_concurrency(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
-    raw_target_cmd = arguments.get("target_cmd")
-    # target_cmd 必须是 argv 数组：字符串命令会退化为 shell 解释（命令拼接、
-    # 管道、重定向），而执行发生在 MCP server 进程内，宿主 permission.bash
-    # 的 deny 规则不适用。协议层在此显式拒绝 str，不做「看起来安全就放行」的
-    # 猜测。
-    if isinstance(raw_target_cmd, (str, bytes)):
-        raise McpProtocolError(
-            "target_cmd 必须是 argv 数组（如 [\"python3\",\"-m\",\"unittest\",\"tests/test_x.py\"]），"
-            "不接受字符串命令",
-            code=-32602,
-        )
-    if not isinstance(raw_target_cmd, list) or not raw_target_cmd:
-        raise McpProtocolError("target_cmd 必须是非空 argv 数组", code=-32602)
-    target_cmd: list[str] = []
-    for item in raw_target_cmd:
-        if not isinstance(item, str) or not item:
-            raise McpProtocolError("target_cmd 的每个元素必须是非空字符串", code=-32602)
-        target_cmd.append(item)
-    if sum(len(item) for item in target_cmd) > MAX_COMMAND_LENGTH:
-        raise McpProtocolError(f"target_cmd 过长（>{MAX_COMMAND_LENGTH}）", code=-32602)
-    threads = int(number_argument(arguments, "threads", 8))
-    iterations = int(number_argument(arguments, "iterations", 30))
-    timeout = number_argument(arguments, "timeout", 2.0)
-    from core.fuzzing import concurrency_fuzzer
-    try:
-        res = concurrency_fuzzer.fuzz_command(
-            target_cmd,
-            cwd=service.root,
-            concurrency=threads,
-            iterations=iterations,
-            timeout_per_iter=timeout,
-        )
-        return {"status": "ok", "report": res}
-    except McpProtocolError:
-        raise
-    except Exception as exc:
-        raise McpProtocolError(f"并发时序扰动执行失败: {exc}", code=-32603) from exc
 
 
-def handle_fuzz_stateful(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
-    raw_transitions = arguments.get("transitions")
-    if not isinstance(raw_transitions, list):
-        raise McpProtocolError("transitions 必须是跃迁数组", code=-32602)
-    max_length = int(number_argument(arguments, "max_length", 4))
-    max_sequences = int(number_argument(arguments, "max_sequences", 20))
-    from core.fuzzing import stateful_fuzzer
-    try:
-        res = stateful_fuzzer.fuzz_transitions(
-            raw_transitions,
-            max_length=max_length,
-            max_sequences=max_sequences,
-        )
-        return {"status": "ok", "report": res}
-    except Exception as exc:
-        raise McpProtocolError(f"状态机变异推演失败: {exc}", code=-32603) from exc
 
 
-def handle_verify_differential_poc(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
-    cmd_template = arguments.get("command_template")
-    poc_input = arguments.get("poc_input")
-    if not isinstance(cmd_template, str) or not cmd_template.strip():
-        raise McpProtocolError("command_template 必须是非空字符串", code=-32602)
-    if isinstance(poc_input, str):
-        if not poc_input.strip():
-            raise McpProtocolError("poc_input 字符串不得为空", code=-32602)
-    elif isinstance(poc_input, os.PathLike):
-        # PathLike is useful for direct library callers; JSON MCP clients use
-        # a string path and are resolved relative to the audited project.
-        if not str(poc_input).strip():
-            raise McpProtocolError("poc_input 路径不得为空", code=-32602)
-    elif isinstance(poc_input, (dict, list)):
-        check_json_depth_and_keys(poc_input)
-    else:
-        raise McpProtocolError(
-            "poc_input 必须是非空字符串/路径，或 JSON 对象/数组", code=-32602,
-        )
-    timeout = number_argument(arguments, "timeout", 10.0)
-    from core.fuzzing import differential_oracle
-    try:
-        res = differential_oracle.verify_differential_poc(
-            cmd_template,
-            poc_input,
-            timeout=timeout,
-            allowed_root=service.root,
-        )
-        return {"status": "ok", "differential_report": res}
-    except Exception as exc:
-        raise McpProtocolError(f"差分沙盒双跑裁决失败: {exc}", code=-32603) from exc
 
 
 def handle_ingest_coverage(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -210,39 +125,6 @@ def _optional_project_path(
     return raw
 
 
-def handle_fuzz_input(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
-    target_cmd = arguments.get("cmd")
-    if not isinstance(target_cmd, str) or not target_cmd.strip():
-        raise McpProtocolError("cmd 必须是非空字符串", code=-32602)
-    # input_content 是纯内容；需要「从项目内文件取种子」时用 input_path。
-    # 二者不可混用，避免内容被静默当成路径（任意文件读取）。
-    input_content = optional_string(arguments, "input_content")
-    input_path = _optional_project_path(service, arguments, "input_path")
-    if input_content is not None and input_path is not None:
-        raise McpProtocolError("input_content 与 input_path 不能同时提供", code=-32602)
-    iterations = int(number_argument(arguments, "iterations", 30))
-    timeout = number_argument(arguments, "timeout", 2.0)
-    language = optional_string(arguments, "language")
-    seed = None
-    if "seed" in arguments and arguments["seed"] is not None:
-        seed = int(number_argument(arguments, "seed", 0))
-    from core.fuzzing import fuzz_input
-    try:
-        res = fuzz_input.fuzz_target(
-            target_cmd,
-            input_content=input_content,
-            input_path=input_path,
-            root=service.root,
-            count=iterations,
-            timeout=timeout,
-            lang=language,
-            seed=seed,
-        )
-        return {"status": "ok", "report": res}
-    except McpProtocolError:
-        raise
-    except Exception as exc:
-        raise McpProtocolError(f"输入变异模糊测试执行失败: {exc}", code=-32603) from exc
 
 
 def handle_minimize_repro(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -569,12 +451,8 @@ def handle_test_mutate(service: Any, arguments: Mapping[str, object]) -> dict[st
 
 
 MINING_HANDLERS: dict[str, Any] = {
-    "bugx_fuzz_concurrency": handle_fuzz_concurrency,
-    "bugx_fuzz_stateful": handle_fuzz_stateful,
-    "bugx_verify_differential_poc": handle_verify_differential_poc,
     "bugx_ingest_coverage": handle_ingest_coverage,
     "bugx_inspect_mobile_ui": handle_inspect_mobile_ui,
-    "bugx_fuzz_input": handle_fuzz_input,
     "bugx_minimize_repro": handle_minimize_repro,
     "bugx_query_behavior_graph": handle_query_behavior_graph,
     "bugx_audit_web_conformance": handle_audit_web_conformance,

@@ -20,6 +20,7 @@ import ast
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -35,8 +36,21 @@ _MAX_OUTPUT_CHARS = 900
 _MAX_PROBES_PER_UNIT = 8
 _BEHAVIORAL_EVIDENCE = "behavioral"
 _INTROSPECTION_EVIDENCE = "introspection"
+_COMPILE_EVIDENCE = "compile"
+#: 可晋升 covered 的证据种类。behavioral = 真实执行；compile = 真实编译器/类型
+#: 检查器处理过该文件且未报错（见 core/planning/language_battery.py）。
+#: introspection（成员枚举/签名反射）永不晋升。
+_COVERAGE_EVIDENCE_KINDS = frozenset({_BEHAVIORAL_EVIDENCE, _COMPILE_EVIDENCE})
 
 _VERDICT_STATUSES = ("clean", "bug", "insufficient_data")
+
+
+def _language_battery() -> Any:
+    """按语言分派的编译证据电池（惰性导入，避免包初始化环）。"""
+
+    from core.planning import language_battery
+
+    return language_battery
 
 
 def unit_parts(unit_id: str) -> tuple[str, str]:
@@ -345,20 +359,35 @@ _ARTIFACT_MARKERS = (
 )
 
 
-def static_profile(source: str, rules: dict[str, Any] | None = None) -> dict[str, Any]:
+def static_profile(
+    source: str, rules: dict[str, Any] | None = None, *, language: str = "python",
+) -> dict[str, Any]:
     """AST 白名单静态画像：平凡单元（print("hello") 类）不需要任何模型回合。
 
     trivial=True 要求全部调用在安全白名单内、导入在安全模块表内、
     无风险信号——任何一个不满足都 fail-toward-judge（宁可多判读，不误关单）。
+
+    ``language``：``python`` 走 AST 且解析失败报 syntax-error；``asset`` 只把
+    AST 当平凡性启发式（解析失败=不平凡，不是语法错误信号）；其余语言不做
+    AST 分析，平凡性无法证明，也不存在 syntax-error。
     """
     rules = rules or default_rules()
     signals: list[str] = []
     trivial = True
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return {"trivial": False, "signals": ["syntax-error"]}
-    for node in ast.walk(tree):
+    tree: ast.AST | None = None
+    if language in ("python", "asset"):
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            if language == "python":
+                return {"trivial": False, "signals": ["syntax-error"]}
+            trivial = False  # 资产不是 Python 源码：解析失败只说明「不平凡」
+    else:
+        # 非 Python 源码没有 Python AST 可言：平凡性无法证明（fail-toward-judge）。
+        # 旧实现对 Rust/TS 一律报 syntax-error，把全部非 Python 单元误标成
+        # dangerous 级（tokcaddy 实测 358 个）。
+        trivial = False
+    for node in (ast.walk(tree) if tree is not None else ()):
         if isinstance(node, ast.Call):
             fn = node.func
             name = (
@@ -394,7 +423,7 @@ def static_profile(source: str, rules: dict[str, Any] | None = None) -> dict[str
     # 变量中转 SQL 拼接（AST 级，堵子串盲区）：`q = f"...{kw}"`（或
     # `%`/`.format()`/+= 拼接）后 `execute(q)` —— execute 调用点看不到
     # f-string 子串，2026-11-08 实测 search_users 由此漏报 sql-concat。
-    if _dynamic_sql_execute(tree):
+    if tree is not None and _dynamic_sql_execute(tree):
         signals.append("sql-concat")
     if signals:
         trivial = False
@@ -475,7 +504,7 @@ def sentinel_fired(evidence: list[dict[str, Any]]) -> bool:
 
 def classify_unit(
     source: str, evidence: list[dict[str, Any]],
-    rules: dict[str, Any] | None = None,
+    rules: dict[str, Any] | None = None, *, language: str = "python",
 ) -> dict[str, Any]:
     """机器初审分类器（DOC-257 pre-screen）。
 
@@ -484,7 +513,7 @@ def classify_unit(
     - judge：其余
     """
     rules = rules or default_rules()
-    profile = static_profile(source, rules)
+    profile = static_profile(source, rules, language=language)
     fired = sentinel_fired(evidence)
     # artifact-only：全部探针输出都可由已知伪影标记解释 ⇒ 单元在电池上下文
     # 不可探测，行为证据为零信息量——送 judge 是纯浪费（l4adv 实测 15 单元
@@ -534,7 +563,7 @@ def has_exec_signal(
 
 def risk_grade(
     source: str, dep_sources: list[str] | None = None,
-    rules: dict[str, Any] | None = None,
+    rules: dict[str, Any] | None = None, *, language: str = "python",
 ) -> str:
     """三级风险分级（单一真相源，供 collect 分组/AI 兜底/排序共用）。
 
@@ -546,7 +575,7 @@ def risk_grade(
     反哺 risk_tokens 同时进入 static_profile 标签表与执行语料，因此一条
     反哺即刻把同形态单元从 unknown/dangerous 升级，无需改引擎。
     """
-    profile = static_profile(source, rules)
+    profile = static_profile(source, rules, language=language)
     if profile["signals"] or has_exec_signal(source, dep_sources=dep_sources, rules=rules):
         return "dangerous"
     return "trivial" if profile["trivial"] else "unknown"
@@ -620,7 +649,10 @@ def run_battery(
         unit_source = target.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         unit_source = ""
-    all_probes = _battery_probes(file_path, symbol, root)
+    family = _language_battery().probe_family(file_path)
+    # 只有 Python 单元跑 importlib 电池：其余语言跑它只会产出 ModuleNotFoundError
+    # 伪影（tokcaddy 实测 1211 条产物里 799 条），徒增判读噪声。
+    all_probes = _battery_probes(file_path, symbol, root) if family == "python" else []
     rules = load_rules(root / ".bugx") if rules is None else rules
     # L2：执行信号语料 = 本单元源码 + 依赖切片——被调方有 shell 时，
     # 调用方单元也应有差分探针（此前只看本文件导致哨兵漏触发）。
@@ -640,7 +672,7 @@ def run_battery(
                     + ("import json\nprint('parsed_items=%d' % len(json.loads(raw)))\n" if suffix == "json" else
                        "import yaml\ndata = yaml.safe_load(raw)\nassert data is not None, 'unparsable asset'\nprint('parsed_type=%s' % type(data).__name__)\n"))
         all_probes = all_probes + [{"desc": f"asset-integrity[{suffix or 'text'}] {file_path}", "code": code}]
-    if has_exec_signal(unit_source, dep_sources=dep_sources, rules=rules):
+    if family == "python" and has_exec_signal(unit_source, dep_sources=dep_sources, rules=rules):
         all_probes = all_probes + _differential_probes(file_path, symbol)
     evidence: list[dict[str, Any]] = []
     # 并发修复：探针彼此独立（各起子进程、各写自己的 artifact），串行
@@ -730,6 +762,21 @@ def run_battery(
         for pair in indexed:
             _index, entry = _execute(pair)
             evidence.append(entry)
+    if family in _language_battery().COMPILE_FAMILIES:
+        # compile 证据：复用本语言族那一次项目级编译/类型检查的诊断归属。
+        # 没有结果（工具链缺失、后台未完成、该文件未被编译器处理）就不产证据。
+        try:
+            compile_entry = _language_battery().compile_evidence_for(
+                root=root, unit_id=unit_id, file_path=file_path,
+                artifact_root=artifact_root, lease_id=lease_id,
+                execution_id=execution_id, worker_id=worker_id, run_id=run_id,
+                target_fingerprint=target_fingerprint, round_no=round_no,
+            )
+        except (OSError, ValueError, RuntimeError, KeyError) as exc:
+            print(f"[judge] ⚠ compile 证据不可用 {unit_id}：{str(exc)[:120]}")
+            compile_entry = None
+        if compile_entry is not None:
+            evidence.append(compile_entry)
     return evidence
 
 
@@ -810,6 +857,7 @@ def build_package(
         "unit_id": unit_id,
         "file": file_path,
         "symbol": symbol,
+        "language": _language_battery().profile_language(file_path),
         "source": sliced,
         "dependencies": deps,
         "observations": observations,
@@ -819,6 +867,29 @@ def build_package(
 def package_prompt(package: Mapping[str, Any]) -> str:
     """judge 子代理的完整提示词：数据进、裁决出，一个回合。"""
     payload = json.dumps(package, ensure_ascii=False)
+    language = str(package.get("language") or "")
+    if language == "python":
+        repro_clause = (
+            "findings 的 reproduction 必须是一条可直接执行的 python3 单行命令"
+            "（可基于 observations 中已验证的探针改写），不得拼接说明文字；"
+            "证据行号写源码切片中的真实行号。\n"
+        )
+        probe_clause = ""
+    else:
+        # 非 Python 单元：宿主不会把 reproduction 当 Python 执行（execute_reproduction
+        # 只认 python3 前缀），继续要求 python3 单行命令只会逼出无法执行的伪复现。
+        repro_clause = (
+            f"本单元不是 Python（language={language or 'asset'}）：findings 的 reproduction "
+            "写成一条人类可读的复现配方（命令、输入、预期与实际输出），宿主不会把它"
+            "当 Python 执行，实证由宿主按工具链另行完成；"
+            "observations 里 <compile-check:...> 是真实编译器/类型检查器对该文件的诊断："
+            "exit_code=0 表示无错误，非 0 时 stderr 就是诊断正文，可直接据此定位缺陷；"
+            "证据行号写源码切片中的真实行号。\n"
+        )
+        probe_clause = (
+            "本单元不是 Python：probe_requests 仍只接受纯 python 观测代码"
+            "（不能启动 node/cargo 等外部工具）。\n"
+        )
     return (
         "你是 BugX 判读员（judge）。下面是一个覆盖单元的判读包：源码切片、"
         "依赖切片与边界电池的实测输出。你的唯一职责是【判断这份数据】——"
@@ -839,9 +910,7 @@ def package_prompt(package: Mapping[str, Any]) -> str:
         "risk_tokens=[新风险token...]（更严，即时生效）；"
         "safe_calls=[可安全直关的调用名...]、artifact_markers=[新探针伪影标记...]（更松，"
         "独立出现≥3次才生效）。只在有把握时提供。\n"
-        "findings 的 reproduction 必须是一条可直接执行的 python3 单行命令"
-        "（可基于 observations 中已验证的探针改写），不得拼接说明文字；"
-        "证据行号写源码切片中的真实行号。\n"
+        f"{repro_clause}"
         "若判读包含 unit_group 数组，表示该文件的全部这些单元共用本包"
         "证据：verdict 适用于整组，输出 unit_id 用组内主要单元即可"
         "（宿主会按组落账）。\n"
@@ -851,6 +920,7 @@ def package_prompt(package: Mapping[str, Any]) -> str:
         "python 代码（用换行分隔语句、chr() 构造载荷）；宿主会确定性执行并把"
         "结果作为增广证据回给你复审一次（至多一跳）。本包若已带 probe_round 标记，"
         "禁止再提 probe_requests，必须给出终态裁决。\n"
+        f"{probe_clause}"
         "若判 bug，请把两条 assert 型验证命令放进对应 finding 内部"
         "（verification_positive/verification_negative 字段，供宿主引擎双跑实证）。"
         "宿主会自动包装 python3 -c，因此只给【纯代码体】，禁止带 python3 -c 外壳："
@@ -1043,32 +1113,56 @@ def execute_reproduction(
     """宿主确定性实跑 judge 给出的复现命令，产出真实收据。
 
     这是判读式路径的反伪造锚点：finding 的复现不是「judge 说能跑」，
-    而是宿主真跑出的 exit_code + artifact。命令必须以 python3 开头，
-    其余一律拒绝（防注入）。
+    而是宿主真跑出的 exit_code + artifact。命令必须是以下两种形态之一，
+    其余一律拒绝（防注入）：
+
+    - ``python3 -c <单行代码> [参数…]``：按 argv 直接交给解释器，不经 shell；
+    - ``python3 <项目内脚本> [参数…]``：脚本必须是项目 root 内已存在的文件。
+
+    2026-12-06 修复：此前用 ``command.split(" ", 1)`` 把 ``-c '…'`` 整段当成
+    脚本路径传给解释器，引号里的代码被当成字符串字面量——判读提示词要求的
+    ``python3 -c '…'`` 形式从未被真正执行，却恒定记成 exit 0 的 passed 证据。
     """
     command = str(command).strip()
     if not command.startswith("python3 ") and not command.startswith("python3\t"):
         return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    tail = argv[1:]
+    if argv[0] != "python3" or not tail:
+        return None
     root = Path(root).resolve()
     artifact_root = (root / artifact_root).resolve() if not Path(artifact_root).is_absolute() else Path(artifact_root).resolve()
     artifact_root.mkdir(parents=True, exist_ok=True)
-    argv = command.split(" ", 1)
-    # F-RSI-20261112-092：复现脚本的执行边界必须锁定在被审项目 root 内——
-    # judge 给出的相对路径（../）或绝对路径可指向 root 外任意 py 文件
-    # （宿主机脚本/引擎自身代码），越出「复现被审项目缺陷」的边界。
-    if len(argv) > 1:
-        script = Path(argv[1])
+    if tail[0] == "-c":
+        if len(tail) < 2 or not tail[1].strip():
+            return None
+        run_argv = [sys.executable, *tail]
+    else:
+        if tail[0].startswith("-"):
+            return None  # 只接受 -c 与脚本路径两种形态，其余解释器选项一律拒绝
+        # F-RSI-20261112-092：复现脚本的执行边界必须锁定在被审项目 root 内——
+        # judge 给出的相对路径（../）或绝对路径可指向 root 外任意 py 文件
+        # （宿主机脚本/引擎自身代码），越出「复现被审项目缺陷」的边界。
+        script = Path(tail[0])
         script = (root / script).resolve() if not script.is_absolute() else script.resolve()
         if script != root and root not in script.parents:
             print(
-                f"[judge] ✗ 复现命令越界拒绝：{argv[1]} 不在项目 root 内",
+                f"[judge] ✗ 复现命令越界拒绝：{tail[0]} 不在项目 root 内",
                 file=sys.stderr,
             )
             return None
+        if not script.is_file():
+            # 脚本不存在时解释器同样非零退出——那不是「复现失败」，不能当复现证据。
+            print(f"[judge] ✗ 复现脚本不存在，拒绝作为复现证据：{tail[0]}", file=sys.stderr)
+            return None
+        run_argv = [sys.executable, str(script), *tail[1:]]
     started = time.time()
     try:
         proc = subprocess.run(
-            [sys.executable, argv[1]] if argv[0] == "python3" else argv,
+            run_argv,
             cwd=str(root), capture_output=True, text=True,
             timeout=_PROBE_TIMEOUT_SECONDS, check=False,
         )
@@ -1076,7 +1170,7 @@ def execute_reproduction(
     except subprocess.TimeoutExpired:
         return None
     record = {
-        "schema_version": 1, "argv": [sys.executable, argv[1]] if len(argv) > 1 else [sys.executable],
+        "schema_version": 1, "argv": run_argv,
         "command": command, "exit_code": exit_code,
         "evidence_kind": _BEHAVIORAL_EVIDENCE,
         "stdout": out[:2000], "stderr": err[-2000:],
@@ -1112,12 +1206,19 @@ def execute_reproduction(
     }
 
 
-def parse_verdict(text: str, unit_id: str) -> dict[str, Any]:
-    """从 judge 的回复文本解析裁决 JSON（宽容前后噪声，fail-closed 默认）。"""
+def parse_verdict(text: str, unit_id: str, *, strict: bool = False) -> dict[str, Any] | None:
+    """从 judge 的回复文本解析裁决 JSON（宽容前后噪声，fail-closed 默认）。
+
+    ``strict=True`` 供云端判读中继使用：没有 JSON、JSON 不可解析、截取到的片段不是对象
+    或 verdict 取值非法时返回 ``None``（该单元记为未裁决），而不是兜成
+    ``insufficient_data`` 把单元关单。
+    """
     text = str(text or "").strip()
     start = text.find("{")
     end = text.rfind("}")
     if start < 0 or end <= start:
+        if strict:
+            return None
         return {"unit_id": unit_id, "verdict": "insufficient_data", "findings": [],
                 "notes": "judge output contained no JSON"}
     try:
@@ -1128,10 +1229,20 @@ def parse_verdict(text: str, unit_id: str) -> dict[str, Any]:
         try:
             data = json.loads(text[start:end + 1], strict=False)
         except ValueError:
+            if strict:
+                return None
             return {"unit_id": unit_id, "verdict": "insufficient_data", "findings": [],
                     "notes": "judge output JSON unparsable"}
+    if not isinstance(data, dict):
+        if strict:
+            return None
+        # 顶层不是对象时同样 fail-closed，而不是在 .get 上抛 AttributeError。
+        return {"unit_id": unit_id, "verdict": "insufficient_data", "findings": [],
+                "notes": "judge output JSON is not an object"}
     verdict = str(data.get("verdict") or "insufficient_data")
     if verdict not in _VERDICT_STATUSES:
+        if strict:
+            return None
         verdict = "insufficient_data"
     data["verdict"] = verdict
     data["unit_id"] = unit_id
@@ -1146,7 +1257,7 @@ def _is_coverage_evidence(
     reproduction: bool = False,
     has_findings: bool = False,
 ) -> bool:
-    if evidence.get("evidence_kind") != _BEHAVIORAL_EVIDENCE:
+    if evidence.get("evidence_kind") not in _COVERAGE_EVIDENCE_KINDS:
         return False
     if evidence.get("status") == "passed" and evidence.get("exit_code") == 0:
         return True
@@ -1158,6 +1269,20 @@ def _is_coverage_evidence(
     )
 
 
+def _evidence_strength(evidence: Mapping[str, Any]) -> int:
+    """同单元多条可晋升证据时取信息量最大者。
+
+    真实执行 > 编译/类型检查 > 资产完整性（asset-integrity 只证明文件非空）。
+    """
+    kind = evidence.get("evidence_kind")
+    command = str(evidence.get("command") or "")
+    if kind == _COMPILE_EVIDENCE:
+        return 2
+    if kind == _BEHAVIORAL_EVIDENCE:
+        return 0 if "asset-integrity" in command else 3
+    return -1
+
+
 def checkpoint_payload_from_verdict(
     claim: Mapping[str, Any],
     verdict: Mapping[str, Any],
@@ -1166,7 +1291,8 @@ def checkpoint_payload_from_verdict(
 ) -> dict[str, Any] | None:
     """把裁决映射成 supervisor checkpoint payload（机器构造，无手搓）。
 
-    - clean 且单元有显式 behavioral 电池/复现证据 → 全单元 covered
+    - clean 且单元有显式 behavioral/compile 电池/复现证据 → 全单元 covered
+      （同单元多条可晋升证据时取信息量最大者，见 _evidence_strength）
     - insufficient_data → 全单元 unverified（judge 明确拒判：不得以电池
       探针通过冒充已覆盖；artifact_only 例外记 not_applicable）
     - bug → 单元 covered，findings 附带，且每条 finding 的复现收据
@@ -1228,10 +1354,13 @@ def checkpoint_payload_from_verdict(
         ):
             chosen = reproduction_evidence
         elif own:
-            chosen = own[0]
+            chosen = max(own, key=_evidence_strength)
         elif len(unit_ids) == 1:
+            # 单单元 claim 的兜底同样只能用本单元的证据（复现产物的 unit_id 为
+            # 空，按约定视为本单元）；不得借同批其他单元的证据关单。
             chosen = next(
-                (e for e in battery_evidence if _is_coverage_evidence(e)),
+                (e for e in battery_evidence
+                 if e.get("_unit_id") in (unit, "") and _is_coverage_evidence(e)),
                 None,
             )
         if chosen is None:

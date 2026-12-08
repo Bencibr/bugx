@@ -1,6 +1,6 @@
 # BugX 微内核与核心领域系统 (Core Microkernel & Domain Architecture)
 
-> **版本契约**: `0.1.20` | **调度微内核**: `core/launch_bugx.py` + `core/supervisor/`
+> **版本契约**: `0.1.22` | **调度微内核**: `core/launch_bugx.py` + `core/supervisor/`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md) 与 [`docs/02_architecture/06_MODULE_GOVERNANCE_SPEC.md`](../docs/02_architecture/06_MODULE_GOVERNANCE_SPEC.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 索引对齐防漂移)
 
@@ -156,6 +156,7 @@ flowchart TD
 | `assets/` | Layer 0 | 报告生成、样式注入及预置配置的静态资产资源包 | [assets/README.md](assets/README.md) |
 | `audit_packs/` | Layer 1 | 收拢 `web-audit`, `mobile-audit`, `desktop-audit` 等垂直攻防规则包 | [audit_packs/README.md](audit_packs/README.md) |
 | `autonomous_cve/` | Layer 4 | 真实世界 CVE 漏洞自动发现、利用链构造与修复验证流水线 | [autonomous_cve/README.md](autonomous_cve/README.md) |
+| `blackbox/` | Layer 2 | 同源探索、用例执行、语义断言、流量基线、授权红队主动验证与多面报告 | `core/blackbox/` |
 | `bundled_docs/` | Layer 0 | 随包官方离线文档基线（`guides/`、`ai/`、`reference/`、`hosts/` + `manifest.json`） | [bundled_docs/README.md](bundled_docs/README.md) |
 | `cloud_sync/` | Layer 5 | 云端多设备协同、审计日志上报与分布式数据飞轮同步协议 | [cloud_sync/README.md](cloud_sync/README.md) |
 | `contracts/` | Layer 1 | 核心执行协议、宿主交互契约与智能体工作流指南 | [contracts/README.md](contracts/README.md) |

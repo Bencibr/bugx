@@ -234,6 +234,13 @@ MAX_COMMAND_LENGTH = 8192
 MAX_ARTIFACT_PATH_LENGTH = 1024
 MAX_FINDING_FINGERPRINT_LENGTH = 256
 MAX_FINDING_FIELD_LENGTH = 4096
+# DOC-017：单次 checkpoint 的序列化总预算与单条 finding 预算。
+# 顶层字段 4096 / 条数 50 不能约束嵌套结构（evidence_bundle.recipe.params
+# 等），CLI 通道又绕过 MCP 快速校验；这里在核心摄入边界补字节闸。
+# 定值依据：历史持久化 finding 实测最大 23,052 字节，32 KiB 留 1.42× 余量；
+# 256 KiB 低于 MCP 单行 512 KiB，给 JSON-RPC 信封留出余量。
+MAX_CHECKPOINT_PAYLOAD_BYTES = 256 * 1024
+MAX_FINDING_PAYLOAD_BYTES = 32 * 1024
 MAX_JSON_DEPTH = 32
 MAX_JSON_KEYS = 5000
 # checkpoint artifact 先 stat 后流式哈希：超过 8MB 直接拒绝，防止 Worker

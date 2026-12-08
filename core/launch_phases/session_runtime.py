@@ -1446,6 +1446,84 @@ def heartbeat_runtime(now: float | None = None,
         save_runtime(state)
     return state, True
 
+
+def recover_orphaned_runtime(
+    now: float | None = None,
+    *,
+    actor: str = "session-watchdog",
+    max_recoveries: int = 3,
+) -> tuple[dict, bool]:
+    """把「孤儿裁决」误杀的 aborted runtime 救援回 running（有界、可审计）。
+
+    只接受 ``orphaned_session_reconciled`` 作为最后一个终态事件：宿主通道
+    短暂缺失/进程属主死亡导致的孤儿裁决不代表挖掘死亡。人为 ``abort``、
+    预算耗尽、生命周期终态等显式终态一律不救援（fail-closed，不掩盖真实
+    中止）。每次救援都会：
+
+    - 在最后一条 aborted life_run 上标注 ``recovered_at``/``recovered_by``，
+      保留原始中止记录（不重写历史）；
+    - 追加 ``watchdog_recovered`` 事件；
+    - 重建 segment 起点并立即写入新鲜心跳；
+    - 递增 ``sessions_recovered``/``watchdog_recoveries``，超过上限拒绝。
+
+    调用方必须先证明「仍有工作在进行」（活跃 claim、判读活动或宿主心跳），
+    本函数只负责状态机与审计留痕。
+    """
+    with runtime_lock():
+        state = load_runtime(reconcile=False)
+        if state.get("active") or state.get("state") != "aborted":
+            return runtime_summary(reconcile=False), False
+        if state.get("lifecycle_terminal"):
+            return runtime_summary(reconcile=False), False
+        events = state.get("events") or []
+        last_terminal = None
+        for event in reversed(events):
+            if not isinstance(event, dict):
+                continue
+            if event.get("event") in {
+                "orphaned_session_reconciled", "aborted", "completed",
+            }:
+                last_terminal = event
+                break
+        if not last_terminal or last_terminal.get("event") != "orphaned_session_reconciled":
+            return runtime_summary(reconcile=False), False
+        recoveries = int(state.get("watchdog_recoveries", 0) or 0)
+        if max_recoveries <= 0 or recoveries >= max_recoveries:
+            return runtime_summary(reconcile=False), False
+        current = time.time() if now is None else now
+        life_runs = state.get("life_runs")
+        if isinstance(life_runs, list):
+            for life_run in reversed(life_runs):
+                if (
+                    isinstance(life_run, dict)
+                    and life_run.get("outcome") == "aborted"
+                    and not life_run.get("recovered_at")
+                ):
+                    life_run["recovered_at"] = iso_time(current)
+                    life_run["recovered_by"] = actor
+                    break
+        state.update({
+            "state": "running",
+            "active": True,
+            "pid": None,
+            "host_pid": None,
+            "paused_at": None,
+            "segment_started_epoch": current,
+            "heartbeat_at": iso_time(current),
+            "heartbeat_epoch": current,
+            "session_state": "running",
+            "session_closed_at": None,
+            "sessions_recovered": int(state.get("sessions_recovered", 0) or 0) + 1,
+            "watchdog_recoveries": recoveries + 1,
+        })
+        append_runtime_event(
+            state, "watchdog_recovered", current,
+            f"{actor}: orphan-reconciled abort revived; prior abort retained in life_runs",
+        )
+        save_runtime(state)
+    return runtime_summary(current), True
+
+
 def print_runtime(summary: dict) -> None:
     labels = {
         "idle": "未运行", "running": "运行中", "paused": "已暂停",

@@ -242,7 +242,25 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
             "inputSchema": {"type": "object", "required": ["caller_role", "finding", "recipe"], "properties": {
                 "caller_role": {"type": "string", "enum": ["host"]},
                 "finding": {"type": "string", "minLength": 1, "maxLength": 512},
-                "recipe": {"type": "object", "description": "预先固定的 positive/negative_control argv、cwd、oracle_reference、oracle_hash 与判据。"},
+                "recipe": {
+                    "type": "object",
+                    "description": (
+                        "预先固定的核验配方：含 positive/negative_control（各为 {argv, oracle} 或配合 positive_oracle/negative_oracle）、"
+                        "cwd、oracle_reference、oracle_hash；oracle 支持 {kind:'exit_code',expected_exit_code:N} / "
+                        "{kind:'stdout_contains',text:'...'} / {kind:'json',path:'...',equals:...}。"
+                        "argv 元素禁含 ; && || ` $( > <（python3 -c 多句用 \\n 分隔）。"
+                    ),
+                    "properties": {
+                        "positive": {"type": "object", "description": "{argv: string[], oracle: {kind, ...}}"},
+                        "negative_control": {"type": "object", "description": "{argv: string[], oracle: {kind, ...}}"},
+                        "positive_oracle": {"type": "object"},
+                        "negative_oracle": {"type": "object"},
+                        "cwd": {"type": "string"},
+                        "oracle_reference": {"type": "string"},
+                        "oracle_hash": {"type": "string"},
+                        "timeout_seconds": {"type": "number"},
+                    },
+                },
                 "request_id": {"type": "string", "minLength": 1, "maxLength": 128},
                 "expected_revision": {"type": "integer", "minimum": 0},
             }},
@@ -313,11 +331,11 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
                                            "expected_revision": {"type": "integer", "minimum": 0}}},
         }),
         (_HOST_ONLY, {"name": "bugx_supervisor_admit_business", "description": "宿主显式授权高风险业务链路提前进入候选队列；不改变覆盖完成判定。", "inputSchema": {"type": "object", "required": ["caller_role", "unit_id", "risk_score", "reason"], "properties": {"caller_role": {"type": "string", "enum": ["host"]}, "unit_id": {"type": "string", "pattern": UNIT_BUSINESS_PATTERN}, "risk_score": {"type": "number", "minimum": 70, "maximum": 100}, "reason": {"type": "string", "minLength": 1, "maxLength": 512}, "expected_revision": {"type": "integer"}}}},),
-        (_WORKER_ONLY, {"name": "bugx_supervisor_claim", "description": "为一个 Worker 领取独立覆盖单元/亲和任务包、资源租约和专属 artifact_root。提交后可用 continue_worker=true 由同一身份继续领取未完成单元，也可在同一 Round 接手 expired/released worker。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id"], "properties": {"caller_role": {"type": "string", "enum": ["worker"]}, "worker_id": {"type": "string"}, "lease_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": LEASE_SECONDS_MAX}, "unit_ids": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"type": "string"}}, "allow_bundle": {"type": "boolean", "default": False}, "continue_worker": {"type": "boolean", "default": False}, "process_pid": {"type": "integer", "minimum": 1, "description": "真实 Worker/执行进程 PID；不能填 Supervisor、MCP 服务或时间戳等占位 PID，否则会被僵尸检测回收。"}, "resource_keys": string_array, "supersede_worker_id": {"type": "string", "minLength": 1}, "recover_expired": {"type": "boolean", "default": False, "description": "PE-20261005-003：同名单 worker 已终态（expired/released）时一键接手——继承 unit_ids/artifact_root 重新计时，返回 recovered_from；宿主随后走 worker_start（无 PID）+ checkpoint 代交成品。"}, "expected_revision": {"type": "integer"}, "worker_role": {"type": "string"}, "preferred_affinity": {"type": "string"}}}},),
+        (_WORKER_ONLY, {"name": "bugx_supervisor_claim", "description": "为一个 Worker 领取独立覆盖单元/亲和任务包、资源租约和专属 artifact_root。提交后可用 continue_worker=true 由同一身份继续领取未完成单元，也可在同一 Round 接手 expired/released worker。响应额外包含 test_surfaces（advisory：按 unit 文件与项目画像推导的测试面建议，不参与租约与原子性）。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id"], "properties": {"caller_role": {"type": "string", "enum": ["worker"]}, "worker_id": {"type": "string"}, "lease_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": LEASE_SECONDS_MAX}, "unit_ids": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"type": "string"}}, "allow_bundle": {"type": "boolean", "default": False}, "continue_worker": {"type": "boolean", "default": False}, "process_pid": {"type": "integer", "minimum": 1, "description": "真实 Worker/执行进程 PID；不能填 Supervisor、MCP 服务或时间戳等占位 PID，否则会被僵尸检测回收。"}, "resource_keys": string_array, "supersede_worker_id": {"type": "string", "minLength": 1}, "recover_expired": {"type": "boolean", "default": False, "description": "PE-20261005-003：同名单 worker 已终态（expired/released）时一键接手——继承 unit_ids/artifact_root 重新计时，返回 recovered_from；宿主随后走 worker_start（无 PID）+ checkpoint 代交成品。"}, "expected_revision": {"type": "integer"}, "worker_role": {"type": "string"}, "preferred_affinity": {"type": "string"}}}},),
         (_WORKER_ONLY, {"name": "bugx_supervisor_worker_start", "description": "确认 Worker 已由宿主真实启动；只有确认后才计入并发重叠。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id"], "properties": {"caller_role": {"type": "string", "enum": ["worker"]}, "worker_id": {"type": "string"}, "provider": {"type": "string", "minLength": 1, "maxLength": 128}, "execution_id": {"type": "string"}, "process_pid": {"type": "integer", "minimum": 1, "description": "真实且当前存活的 Worker/执行进程 PID；不要传 MCP 服务进程或虚构 PID。"}, "expected_revision": {"type": "integer"}}}},),
         (_WORKER_ONLY, {"name": "bugx_supervisor_tool_call", "description": "记录 Worker 已执行的一次工具调用及成本；必须回显本次 claim 的 heartbeat_nonce。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id", "heartbeat_nonce"], "properties": {"caller_role": {"type": "string", "enum": ["worker"]}, "worker_id": {"type": "string"}, "cost_units": {"type": "number", "minimum": 0}, "tool_name": {"type": "string"}, "heartbeat_nonce": {"type": "string", "minLength": 1, "maxLength": 128}, "expected_revision": {"type": "integer"}}}},),
         (_WORKER_ONLY, {"name": "bugx_supervisor_heartbeat", "description": "续租 Worker lease；不会执行工具或改变生命值。带 PID 的租约必须回显 claim 返回的 heartbeat_nonce。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id", "heartbeat_nonce"], "properties": {"caller_role": {"type": "string", "enum": ["worker"]}, "worker_id": {"type": "string"}, "lease_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": LEASE_SECONDS_MAX}, "heartbeat_nonce": {"type": "string", "minLength": 1, "maxLength": 128}, "expected_revision": {"type": "integer"}}}},),
-        (_WORKER_ONLY, {"name": "bugx_supervisor_checkpoint", "description": "提交 Worker 的发现、覆盖、证据、错误签名和断点手记；支持同任务包内最多 5 个亲和单元批量提交。coverage/evidence/notes 的 key 必须逐字来自本次 claim 的 unit_ids，禁止 summary/finding/knowledge 等自由 key；coverage 使用 covered/unverified 等覆盖状态；evidence.status 必须使用 passed/failed/error/skipped/blocked，不能填 covered。life_delta 必须是数字 0。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id", "checkpoint_id"], "properties": {"caller_role": {"type": "string", "enum": ["worker"]}, "worker_id": {"type": "string"}, "checkpoint_id": {"type": "string", "minLength": 1, "description": "同一有效载荷重试必须复用同一个 checkpoint_id"}, "findings": finding_schema, "coverage": {"type": "object", "maxProperties": 5, "additionalProperties": {"type": "string", "enum": ["pending", "covered", "blocked", "unverified", "partial", "not_applicable", "stale", "removed", "superseded", "corrupted"]}}, "evidence": evidence_schema, "signatures": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 512}}, "notes": {"type": "object", "maxProperties": 5, "description": "仅可写当前 claim 的精确 unit_id -> 单元断点手记；禁止 summary/finding/knowledge 等自由 key。", "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 2000}}, "life_delta": {"type": "number", "const": 0, "default": 0, "description": "必须为 JSON 数字 0，不能写成字符串。"}, "expected_revision": {"type": "integer"}}}},),
+        (_WORKER_ONLY, {"name": "bugx_supervisor_checkpoint", "description": "提交 Worker 的发现、覆盖、证据、错误签名和断点手记；支持同任务包内最多 5 个亲和单元批量提交。coverage/evidence/notes 的 key 必须逐字来自本次 claim 的 unit_ids，禁止 summary/finding/knowledge 等自由 key；coverage 使用 covered/unverified 等覆盖状态；evidence.status 必须使用 passed/failed/error/skipped/blocked，不能填 covered。life_delta 必须是数字 0。单条 finding 序列化 ≤32 KiB、单次 payload ≤256 KiB；超限请把大正文写入 artifact_root 并在 evidence_bundle.artifacts 用 {path, sha256} 引用（claim 提交后不能拆成多次 checkpoint）。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id", "checkpoint_id"], "properties": {"caller_role": {"type": "string", "enum": ["worker"]}, "worker_id": {"type": "string"}, "checkpoint_id": {"type": "string", "minLength": 1, "description": "同一有效载荷重试必须复用同一个 checkpoint_id"}, "findings": finding_schema, "coverage": {"type": "object", "maxProperties": 5, "additionalProperties": {"type": "string", "enum": ["pending", "covered", "blocked", "unverified", "partial", "not_applicable", "stale", "removed", "superseded", "corrupted"]}}, "evidence": evidence_schema, "signatures": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 512}}, "notes": {"type": "object", "maxProperties": 5, "description": "仅可写当前 claim 的精确 unit_id -> 单元断点手记；禁止 summary/finding/knowledge 等自由 key。", "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 2000}}, "life_delta": {"type": "number", "const": 0, "default": 0, "description": "必须为 JSON 数字 0，不能写成字符串。"}, "expected_revision": {"type": "integer"}}}},),
         (_HOST_ONLY, {"name": "bugx_supervisor_salvage_checkpoint", "description": "DOC-203 D2：宿主代交 state=expired 的 worker claim 已固化 checkpoint（PE-20261005-003 恢复闭环的落账通道）。与 worker 通道同强度校验：五元组绑定（worker_id/run_id/round_no/lease_id/target_fingerprint）+ 工件盘上 sha256 重算 + 工件 mtime 不早于本 claim 领取时刻 + findings 不得携带 confirmation 块 + 每 claim 一次性（salvaged_at）。熔断（worker_attempts_exhausted）不放宽：salvage 只落账已完成证据，不产生新 claim。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id", "checkpoint_id"], "properties": {"caller_role": {"type": "string", "enum": ["host"]}, "worker_id": {"type": "string"}, "checkpoint_id": {"type": "string", "minLength": 1}, "findings": finding_schema, "coverage": {"type": "object", "maxProperties": 5, "additionalProperties": {"type": "string", "enum": ["pending", "covered", "blocked", "unverified", "partial", "not_applicable", "stale", "removed", "superseded", "corrupted"]}}, "evidence": evidence_schema, "signatures": {"type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 512}}, "notes": {"type": "object", "maxProperties": 5, "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 2000}}, "life_delta": {"type": "number", "const": 0, "default": 0}, "expected_revision": {"type": "integer"}}}},),
         (_WORKER_ONLY, {"name": "bugx_supervisor_begin_long_call", "description": "DOC-203 D3：为一次不可分的长工具调用（如 10-20 分钟探针）声明保活窗口。租约推进到 max(当前值, min(now+expected_seconds+60, total_lease_deadline))——绝不缩短现有租约；窗口内不回收，窗口结束照常回收（活性语义保留）。每 claim 最多 5 次；调用同时刷新心跳活性。", "inputSchema": {"type": "object", "required": ["caller_role", "worker_id", "expected_seconds", "heartbeat_nonce"], "properties": {"caller_role": {"type": "string", "enum": ["worker"]}, "worker_id": {"type": "string"}, "expected_seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": 1800}, "heartbeat_nonce": {"type": "string", "minLength": 1, "maxLength": 128}, "expected_revision": {"type": "integer"}}}},),
         (_WORKER_ONLY, {
@@ -341,6 +359,44 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
                     },
                     "timeout_seconds": {"type": "number", "minimum": 0.5, "maximum": 60.0, "default": 10.0},
                     "env": {"type": "object"},
+                    "expected_revision": {"type": "integer"},
+                },
+            },
+        }),
+        (_WORKER_ONLY, {
+            "name": "bugx_blackbox_run",
+            "description": "黑盒能力复合入口：explore（有界同源探索）/ generate（计划编译用例）/ case_run（执行 bugx.case.v1）/ assert_prepare + assert_ingest（宿主语义裁决两阶段）/ traffic_capture + traffic_replay（录制回放，默认只读）/ surfaces（变更选面）/ validate（双跑校验）/ redteam（显式授权的非破坏性注入与越权差分，必须提供授权文件与 acknowledge_authorized=true）/ fuzz / fuzz_concurrency / fuzz_stateful / differential_verify / minimize。产物写入本次 claim 的 artifact_root/blackbox/ 下，执行经 Supervisor 观测收据返回 evidence；退出码 0=通过 1=发现失败 3=阻塞。",
+            "inputSchema": {
+                "type": "object",
+                "required": ["caller_role", "worker_id", "lease_id", "execution_id", "heartbeat_nonce", "capability"],
+                "properties": {
+                    "caller_role": {"type": "string", "enum": ["worker"]},
+                    "worker_id": {"type": "string", "minLength": 1},
+                    "lease_id": {"type": "string", "minLength": 1},
+                    "execution_id": {"type": "string", "minLength": 1},
+                    "heartbeat_nonce": {"type": "string", "minLength": 1, "maxLength": 128},
+                    "capability": {
+                        "type": "string",
+                        "enum": ["explore", "generate", "case_run", "assert_prepare", "assert_ingest",
+                                 "traffic_capture", "traffic_replay", "surfaces", "validate",
+                                 "redteam", "fuzz", "fuzz_concurrency", "fuzz_stateful",
+                                 "differential_verify", "minimize"],
+                    },
+                    "url": {"type": "string", "maxLength": 2048},
+                    "case_path": {"type": "string", "maxLength": 1024},
+                    "plan_path": {"type": "string", "maxLength": 1024},
+                    "authorization_path": {"type": "string", "maxLength": 1024,
+                                           "description": "仅 redteam：项目内 bugx.redteam-authorization.v1 授权文件"},
+                    "acknowledge_authorized": {"type": "boolean",
+                                               "description": "仅 redteam：必须为 true，确认已获得目标授权"},
+                    "traffic_path": {"type": "string", "maxLength": 1024},
+                    "verdicts_path": {"type": "string", "maxLength": 1024},
+                    "work_dir": {"type": "string", "maxLength": 1024,
+                                 "description": "仅 assert_ingest：指向先前 assert_prepare 生成的 artifact 目录（相对 claim artifact_root）"},
+                    "input_path": {"type": "string", "maxLength": 1024},
+                    "params": {"type": "object", "maxProperties": 24,
+                               "description": "按 capability 取值；禁止 shell 选项，命令默认 argv 执行"},
+                    "timeout_seconds": {"type": "number", "minimum": 0.5, "maximum": 60.0, "default": 60.0},
                     "expected_revision": {"type": "integer"},
                 },
             },
@@ -716,70 +772,6 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
             },
         }),
         (_WORKER_ONLY, {
-            "name": "bugx_fuzz_concurrency",
-            "description": "并发竞态与时序死锁专项扰动工具：注入微秒级上下文切换抖动并检测数据竞态或死锁。",
-            "inputSchema": {
-                "type": "object",
-                "required": ["target_cmd"],
-                "properties": {
-                    "target_cmd": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 1,
-                        "description": "要并发压测的命令 argv 数组（如 [\"python3\",\"-m\",\"unittest\",\"tests/test_x.py\"]）；不接受字符串命令",
-                    },
-                    "threads": {"type": "integer", "minimum": 1, "maximum": 32, "default": 8},
-                    "iterations": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
-                    "timeout": {"type": "number", "minimum": 0.5, "maximum": 30.0, "default": 2.0},
-                },
-            },
-        }),
-        (_WORKER_ONLY, {
-            "name": "bugx_fuzz_stateful",
-            "description": "状态机反常序突变推演工具：自动生成跳步、重入、撤销后执行变异调用序列，用于挖掘业务逻辑漏洞。",
-            "inputSchema": {
-                "type": "object",
-                "required": ["transitions"],
-                "properties": {
-                    "transitions": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "required": ["action", "from_state", "to_state"],
-                            "properties": {
-                                "action": {"type": "string"},
-                                "from_state": {"type": "string"},
-                                "to_state": {"type": "string"},
-                                "requires_auth": {"type": "boolean"},
-                            },
-                        },
-                    },
-                    "max_length": {"type": "integer", "minimum": 2, "maximum": 6, "default": 4},
-                    "max_sequences": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20},
-                },
-            },
-        }),
-        (_WORKER_ONLY, {
-            "name": "bugx_verify_differential_poc",
-            "description": "确定性沙盒双跑差分验证器：在两个独立临时沙盒中双跑 PoC 并清洗地址/临时目录噪音，裁决 CONFIRMED_DETERMINISTIC / FLAKY_JITTER / FALSE_POSITIVE。",
-            "inputSchema": {
-                "type": "object",
-                "required": ["command_template", "poc_input"],
-                "properties": {
-                    "command_template": {"type": "string", "description": "命令模板（含 {input} 占位符）"},
-                    "poc_input": {
-                        "description": "PoC 输入数据内容、项目内文件路径，或 JSON 对象/数组；结构化值按 JSON 文件传给命令",
-                        "anyOf": [
-                            {"type": "string", "minLength": 1},
-                            {"type": "object"},
-                            {"type": "array"},
-                        ],
-                    },
-                    "timeout": {"type": "number", "minimum": 1.0, "maximum": 30.0, "default": 10.0},
-                },
-            },
-        }),
-        (_WORKER_ONLY, {
             "name": "bugx_ingest_coverage",
             "description": "真实测试覆盖率报告回填工具：解析测试套件生成的 lcov/cobertura/coveragepy 报告，自动将对应物理单元与端点标记为已覆盖。",
             "inputSchema": {
@@ -801,23 +793,6 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
                     "dump_path_or_content": {"type": "string", "description": "UI 视图树 XML 或 WDA JSON 路径/文本内容"},
                     "is_ios": {"type": "boolean", "default": False},
                     "density": {"type": "number", "default": 1.0},
-                },
-            },
-        }),
-        (_WORKER_ONLY, {
-            "name": "bugx_fuzz_input",
-            "description": "目标程序变异模糊测试工具：对 CLI、解析器、端点注入变异输入序列，并检测崩溃、挂起与异常签名。",
-            "inputSchema": {
-                "type": "object",
-                "required": ["cmd"],
-                "properties": {
-                    "cmd": {"type": "string", "description": "目标执行命令（可含 {input} 占位符或作为 stdin 输入源）"},
-                    "input_content": {"type": "string", "description": "初始变异种子内容（纯文本，不再被当作文件路径）"},
-                    "input_path": {"type": "string", "description": "项目内的种子文件相对路径（必须位于项目根目录内，不含符号链接）；与 input_content 互斥"},
-                    "iterations": {"type": "integer", "minimum": 1, "maximum": 200, "default": 30},
-                    "timeout": {"type": "number", "minimum": 0.1, "maximum": 30.0, "default": 2.0},
-                    "language": {"type": "string", "enum": ["python", "go", "java", "generic"], "description": "语言异常规则调度"},
-                    "seed": {"type": "integer", "description": "随机数种子（用于确定性重放）"},
                 },
             },
         }),
@@ -1119,6 +1094,7 @@ _WORKER_CORE_TOOL_NAMES = frozenset({
     "bugx_supervisor_submit_finding",
     "bugx_supervisor_checkpoint",
     "bugx_supervisor_status",
+    "bugx_blackbox_run",
 })
 
 
@@ -1126,7 +1102,7 @@ def _tool_definitions(role: str | None = None) -> list[dict[str, object]]:
     """返回 MCP 工具定义列表，可按角色过滤。
 
     DES-08：本函数渲染 ``_TOOL_TABLE``。
-    DOC-241 A5：Worker 角色严格仅暴露 9 个核心原子工具（<= 10），
+    DOC-241 A5：Worker 角色严格仅暴露 11 个核心原子工具（<= 11），
     消除 32 个冗余工具对大模型 Context 的浪费与幻觉。
     """
     table = _get_active_tool_table()

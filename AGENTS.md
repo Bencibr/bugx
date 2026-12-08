@@ -12,6 +12,21 @@
 - GitHub 分支、标签、PR 分支、Release 资产及通过 API/MCP 进行的等效发布，都按
   GitHub 推送处理。
 
+## Public package registry boundary (PyPI / npm 禁止擅自推送)
+
+- **默认严格禁止向 PyPI（`pip` / `twine upload`）与 npm（`npm publish`）推送或发布任何包**。
+- **只有用户在当前任务中明确允许推送 pip / PyPI 或 npm 时，才允许执行或触发对应公共仓库发布**；
+  历史授权、已有凭证（`PYPI_TOKEN` / `NPM_TOKEN` / `.pypirc` / `.npmrc`）、CI 默认参数
+  或笼统的“发版/打包/发布/收口”均**不构成**推送 pip/npm 的授权。
+- **严禁间接绕过**：禁止在未获明确授权时，通过触发 Jenkins `bugx-agent-release`
+  （`SKIP_PUBLIC_PUBLISH=false`）、推送 `vX.Y.Z` tag / `master` 分支自动拉起 CI 发布，
+  或调用脚本/MCP 间接把包推上 PyPI / npm。
+- 本地只允许做离线构建与校验（如 `scripts/package_dist.py`、`python3 -m build`、`npm pack`）；
+  未获明确授权前，涉及公网包发布的动作必须停在本地打包完成并向用户请求明确授权。
+- **发版强制流程**：任何发版、版本进位、打发布 tag、打包分发或对外发布动作，**必须先读取并严格遵循
+  `bugx-release` Skill（`.agents/skills/bugx-release/SKILL.md`）** 的全量前置门禁与审批流程，
+  严禁跳过该 Skill 自行执行发布。
+
 ## 工作树安全红线（禁止破坏未提交改动）
 
 - **禁止对含未提交改动的文件执行 `git checkout <path>` / `git restore <path>`**。

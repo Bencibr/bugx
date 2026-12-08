@@ -852,6 +852,57 @@ def handle_supervisor_coverage(service: Any, arguments: Mapping[str, object]) ->
     )
 
 
+def _claim_unit_file(unit_id: str) -> str:
+    """从 claim 的 unit_id 提取文件路径（与 task_scheduler 同口径）。"""
+    try:
+        from core.planning.judge_pipeline import unit_parts
+
+        return unit_parts(unit_id)[0]
+    except Exception:
+        return ""
+
+
+def _project_profile(root: Path) -> dict[str, Any]:
+    """读取项目画像；缺失或损坏时返回空画像，由路径启发式兜底。"""
+    path = root / ".bugx" / "knowledge" / "project-profile.json"
+    try:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except (OSError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def _claim_test_surfaces(supervisor: Any, unit_id: str) -> dict[str, Any] | None:
+    """按 unit 文件推导测试面建议；只读、无全仓扫描，失败由调用方记录。"""
+    root_raw = getattr(supervisor, "workspace_root", None)
+    if root_raw is None:
+        return None
+    root = Path(str(root_raw))
+    unit_file = _claim_unit_file(unit_id)
+    if not unit_file:
+        return None
+    from core.planning.surface_selector import select_surfaces
+
+    document = select_surfaces(
+        root,
+        changed=[unit_file],
+        include_graph=False,
+        profile=_project_profile(root),
+    )
+    return {
+        "schema_version": document["schema_version"],
+        "unit_id": unit_id,
+        "unit_file": unit_file,
+        "basis": "unit-path",
+        "advisory": True,
+        "summary": document["summary"],
+        "surfaces": document["surfaces"],
+    }
+
+
 def handle_supervisor_claim(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
     name = "bugx_supervisor_claim"
     service._require_role(arguments, name, "worker")
@@ -1064,6 +1115,16 @@ def handle_supervisor_claim(service: Any, arguments: Mapping[str, object]) -> di
         )
     except audit_supervisor.SupervisorError:
         pass  # run 状态读取失败时维持旧行为：字段缺席，Worker 走 status 回退
+    # 黑盒测试面建议：按 claim 的 unit 文件 + 项目画像推导。advisory 字段，
+    # 计算失败只记录 test_surfaces_error，绝不阻断 claim 原子性。
+    try:
+        claimed_units = list(getattr(claim_obj, "unit_ids", ()) or ())
+        if claimed_units:
+            hint = _claim_test_surfaces(supervisor, str(claimed_units[0]))
+            if hint is not None:
+                result["test_surfaces"] = hint
+    except Exception as exc:  # 建议失败不得影响 claim
+        result["test_surfaces_error"] = f"{type(exc).__name__}: {exc}"[:300]
     return result
 
 
@@ -1270,8 +1331,15 @@ def handle_supervisor_checkpoint(service: Any, arguments: Mapping[str, object]) 
         # McpProtocolError.data，由 rpc_server 回包 data 携带，与 finalize CLI
         # 通道（worker_checkpoint.main 的 payload）形成对称。
         feedback = getattr(exc, "evidence_feedback", None)
-        error_data = {"evidence_feedback": feedback} if isinstance(feedback, dict) and feedback else None
-        raise McpProtocolError(str(exc), code=-32602, data=error_data) from exc
+        payload_feedback = getattr(exc, "payload_feedback", None)
+        error_data: dict[str, object] = {}
+        if isinstance(feedback, dict) and feedback:
+            error_data["evidence_feedback"] = feedback
+        if isinstance(payload_feedback, dict) and payload_feedback:
+            error_data["payload_feedback"] = payload_feedback
+        raise McpProtocolError(
+            str(exc), code=-32602, data=error_data or None,
+        ) from exc
 
 
 def handle_supervisor_salvage_checkpoint(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:
@@ -1328,7 +1396,9 @@ def handle_supervisor_salvage_checkpoint(service: Any, arguments: Mapping[str, o
         }
         return project_state(state, coverage_delta=delta, redact_worker_secrets=True)
     except audit_supervisor.SupervisorError as exc:
-        raise McpProtocolError(str(exc), code=-32602) from exc
+        payload_feedback = getattr(exc, "payload_feedback", None)
+        data = {"payload_feedback": payload_feedback} if isinstance(payload_feedback, dict) and payload_feedback else None
+        raise McpProtocolError(str(exc), code=-32602, data=data) from exc
 
 
 def handle_supervisor_begin_long_call(service: Any, arguments: Mapping[str, object]) -> dict[str, object]:

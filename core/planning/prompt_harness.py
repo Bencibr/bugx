@@ -15,6 +15,8 @@
 """
 
 from __future__ import annotations
+
+from core.probes.capability_catalog import CAPABILITIES as _CAPABILITIES, capabilities_for_form
 from collections.abc import Sequence
 
 import ast
@@ -158,7 +160,7 @@ _STAGE_TIER_MAP: dict[str, dict[str, Any]] = {
         "tier": "tier_2_deep_reasoning",
         "description": "深度推理模型 (Claude Fable 5.2 / Gemini 4 Carbon / DeepSeek-R1 / GPT-4o)，适用于并发竞态、状态推演与差分验证",
         "allowed_actions": ["fuzz", "perturb", "differential_test", "race_detect", "test_verify"],
-        "recommended_tools": ["bugx_test_verify", "bugx_test_mutate", "bugx_fuzz_input", "bugx_fuzz_concurrency", "bugx_fuzz_stateful"],
+        "recommended_tools": ["bugx_test_verify", "bugx_test_mutate", "bugx_blackbox_run"],
     },
     "repair": {
         "tier": "tier_3_precise_code",
@@ -1628,6 +1630,12 @@ PROBE_SPECIFICATIONS: dict[str, str] = {
     ),
 }
 
+if set(PROBE_SPECIFICATIONS) - set(_CAPABILITIES):
+    raise RuntimeError(
+        "PROBE_SPECIFICATIONS 引用了能力目录中不存在的探针: "
+        f"{sorted(set(PROBE_SPECIFICATIONS) - set(_CAPABILITIES))}"
+    )
+
 # ── DOC-248 五大核心行为角色 SOP ──────────────────────────────────────
 ROLE_SOP_SPECIFICATIONS: dict[str, str] = {
     "Recon-Worker": (
@@ -1728,16 +1736,11 @@ def build_domain_specialized_prompt(
     # 3. 规范化探针清单
     probes = list(active_probes or ())
     if not probes:
-        if target_form_norm == "web":
-            probes = ["web_dynamic_probe"]
-        elif target_form_norm in ("mobile_android", "android"):
-            probes = ["android_probe"]
-        elif target_form_norm in ("mobile_ios", "ios"):
-            probes = ["ios_binary"]
-        elif target_form_norm in ("miniprogram", "wechat"):
-            probes = ["miniprogram_probe"]
-        elif target_form_norm in ("binary", "embedded"):
-            probes = ["binary_probe"]
+        form = {
+            "android": "mobile_android", "ios": "mobile_ios",
+            "wechat": "miniprogram", "embedded": "binary",
+        }.get(target_form_norm, target_form_norm)
+        probes = list(capabilities_for_form(form))
 
     # 4. 构建分段
     # A. 头部基础信息

@@ -82,6 +82,9 @@ def normalized_tool_environment(environ: Mapping[str, str] | None = None) -> dic
         except OSError:
             continue
     environment["PATH"] = os.pathsep.join(entries)
+    # Semgrep writes ~/.cache/semgrep_version directly under ~/.cache outside
+    # ~/.cache/semgrep, triggering EPERM in Seatbelt/workspace-write sandboxes.
+    environment.setdefault("SEMGREP_ENABLE_VERSION_CHECK", "0")
     return environment
 
 
@@ -232,6 +235,41 @@ _BUILTIN_PROBES: tuple[ProbeDescriptor, ...] = (
         required=False,
     ),
     ProbeDescriptor(
+        name="web_dynamic",
+        script="web_probe.py",
+        domain="web",
+        accepts_root=False,
+        description="Web 黑盒动态探针（原始 HTTP 发包 + Playwright 无头浏览器）",
+        priority=63,
+        lifecycle="runtime",
+        # check 只探测 Playwright CLI/包可用性，不访问目标网络。
+        readiness_args=("check",),
+        required=False,
+    ),
+    ProbeDescriptor(
+        name="miniprogram",
+        script="miniprogram_probe.py",
+        domain="miniprogram",
+        accepts_root=True,
+        description="小程序探针（路由枚举与云函数信任边界）",
+        priority=62,
+        lifecycle="runtime",
+        readiness_args=("check",),
+        required=False,
+    ),
+    ProbeDescriptor(
+        name="ui",
+        script="ui_audit.py",
+        domain="ui",
+        accepts_root=True,
+        description="UI 审计探针（视口测量、axe 无障碍、journeys 与视觉证据）",
+        priority=68,
+        lifecycle="runtime",
+        # --check 只探测 Playwright/Pillow 可用性，不渲染页面。
+        readiness_args=("--check",),
+        required=False,
+    ),
+    ProbeDescriptor(
         name="memory",
         script="memory_probe.py",
         domain="memory",
@@ -312,6 +350,13 @@ _BUILTIN_PROBES: tuple[ProbeDescriptor, ...] = (
 )
 
 _REGISTRY: dict[str, ProbeDescriptor] = {p.name: p for p in _BUILTIN_PROBES}
+
+# 能力目录是名称单一真源：目录里声明的注册名必须在注册表中真实存在，
+# 否则导入期直接失败，避免再次出现 router/prompt 指向幽灵探针的漂移。
+from core.probes.capability_catalog import assert_registry_consistent
+
+assert_registry_consistent(_REGISTRY)
+
 _PROFILE_CACHE_SECONDS = 30.0 * 60.0
 _ENGINE_DIR = Path(__file__).resolve().parent
 
@@ -732,6 +777,11 @@ def extract_degraded_actions(report: dict[str, Any], *, probe_name: str = "") ->
         # DOC-226: 消除将未执行的浏览器动态测试规则误提取为工具安装动作
         rule_id = str(check.get("rule_id", ""))
         if name.startswith("dynamic.") or rule_id.startswith("dynamic.") or str(check.get("status", "")).upper() == "DEFERRED":
+            continue
+        # 静态合规「发现」带 rule_id + oracle + 源码定位（path/line），是审计产出而非
+        # 缺失工具；不能进入工具降级门禁，否则项目自身的合规问题会误阻断自治启动
+        # （DOC-236 C1 下 critical 项无法豁免，等于死锁）。
+        if rule_id and check.get("oracle") and (check.get("path") or isinstance(check.get("line"), int)):
             continue
         detail = str(check.get("detail") or "").strip()
         if not detail or detail == "探针未提供失败详情":

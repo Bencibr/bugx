@@ -263,6 +263,57 @@ MEASURE_UI = r"""
     else active.focus({preventScroll: true});
   }
 
+  const textBlocks = [];
+  const clippedText = [];
+  const truncation = [];
+  let textCapped = false;
+  const directText = (node) => Array.from(node.childNodes).some(
+    (child) => child.nodeType === 3 && (child.textContent || '').trim());
+  for (const node of document.body.querySelectorAll('*')) {
+    if (textBlocks.length >= 400) { textCapped = true; break; }
+    if (!directText(node) || !visible(node)) continue;
+    const s = style(node), box = rect(node);
+    textBlocks.push({node, box});
+    const clippedX = (s.overflowX === 'hidden' || s.overflowX === 'clip') &&
+      node.scrollWidth > node.clientWidth + 1;
+    const clippedY = (s.overflowY === 'hidden' || s.overflowY === 'clip') &&
+      node.scrollHeight > node.clientHeight + 1;
+    if (!clippedX && !clippedY) continue;
+    const row = {
+      selector: locator(node), text: (node.textContent || '').trim().slice(0, 80),
+      axis: clippedX ? 'x' : 'y',
+      scroll: clippedX ? node.scrollWidth : node.scrollHeight,
+      client: clippedX ? node.clientWidth : node.clientHeight,
+      ellipsis: s.textOverflow === 'ellipsis',
+      labelled: !!(node.getAttribute('title') || node.getAttribute('aria-label')),
+    };
+    if (row.ellipsis && row.labelled) continue;
+    if (row.ellipsis) truncation.push(row);
+    else clippedText.push(row);
+  }
+  const overlap = [];
+  const groups = new Map();
+  for (const row of textBlocks) {
+    const parent = row.node.parentElement;
+    if (!parent) continue;
+    if (!groups.has(parent)) groups.set(parent, []);
+    groups.get(parent).push(row);
+  }
+  const positioned = (node) => ['absolute', 'fixed', 'sticky'].includes(style(node).position);
+  for (const rows of groups.values()) {
+    for (let i = 0; i < rows.length && overlap.length < 20; i++) {
+      for (let j = i + 1; j < rows.length && overlap.length < 20; j++) {
+        const a = rows[i].box, b = rows[j].box;
+        const width = Math.min(a.right, b.right) - Math.max(a.left, b.left);
+        const height = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+        if (width <= 4 || height <= 4) continue;
+        if (positioned(rows[i].node) || positioned(rows[j].node)) continue;
+        overlap.push({a: locator(rows[i].node), b: locator(rows[j].node),
+          width: round(width), height: round(height)});
+      }
+    }
+  }
+
   const viewport = {
     width: innerWidth, height: innerHeight, dpr: devicePixelRatio,
     client_width: root.clientWidth, scroll_width: Math.max(root.scrollWidth, document.body.scrollWidth),
@@ -291,7 +342,9 @@ MEASURE_UI = r"""
     });
   });
   return {viewport, horizontal_overflow_px: horizontalOverflow, anchors, keyboard_focus: keyboardFocus,
-    text_contrast: textContrast, non_text_contrast: nonText, tokens: tokenChecks, components: componentChecks};
+    text_contrast: textContrast, non_text_contrast: nonText, tokens: tokenChecks, components: componentChecks,
+    layout: {text_nodes: textBlocks.length, capped: textCapped, clipped: clippedText,
+             truncation, overlap_suspects: overlap}};
 }
 """
 

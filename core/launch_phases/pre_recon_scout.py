@@ -275,6 +275,14 @@ def run_recon_scout(
         print("  [ReconScout] 未能检测到可调用的 AI 宿主，降级至静态基线播种")
         return []
 
+    sandbox_driver = (os.environ.get("CODEX_SANDBOX") or "").strip()
+    if active_host == "codex" and sandbox_driver:
+        print(
+            f"  [ReconScout] 当前运行在 Codex 沙箱（CODEX_SANDBOX={sandbox_driver}）内，"
+            "内核禁止嵌套启动 app-server；跳过子侦察并降级至静态基线播种"
+        )
+        return []
+
     # 修复字段名错位：project-profile.json 用 code_languages/code_modules，
     # 而 ensure_project_profile 返回的标准 profile 用 languages/frameworks。
     # 两种来源都要兼容。
@@ -440,7 +448,15 @@ def run_recon_scout(
         secure_atomic.atomic_write_text(
             tmp_prompt, content, mode=0o600, parent_mode=0o700,
         )
-        cmd = host_registry.build_recon_scout_command(active_host, root, tmp_prompt)
+        recon_model: str | None = None
+        try:
+            from core.launch_phases.session_runtime import load_runtime
+            raw_model = load_runtime(reconcile=False).get("model")
+            if isinstance(raw_model, str) and raw_model.strip():
+                recon_model = raw_model.strip()
+        except Exception:
+            recon_model = None
+        cmd = host_registry.build_recon_scout_command(active_host, root, tmp_prompt, model=recon_model)
         if not cmd:
             # 宿主未声明一次性侦察通道：显式降级，不发一条注定失败的假命令。
             print(f"  [ReconScout] {active_host} 未声明侦察通道，降级至静态播种")

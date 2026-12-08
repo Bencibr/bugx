@@ -1001,6 +1001,8 @@ def _journal(
 def record_events(
     project_root: str | Path,
     operations: Iterable[tuple[str, Mapping[str, Any] | None] | Mapping[str, Any]],
+    *,
+    _emit_cloud_outbox: bool = True,
 ) -> list[dict[str, Any]]:
     """批量事件写入：一次 load → N 次变更 → **一次** 原子落盘。
 
@@ -1042,7 +1044,74 @@ def record_events(
             result = handler(graph, body, ctx) or {}
             records.append(_journal(graph, event_type, body, result, ctx))
         _write_graph_locked(directory, graph)
+    if _emit_cloud_outbox and records:
+        try:
+            from core.cloud_sync.campaign_client import resolve_active_state_path
+            from core.cloud_sync.campaign_doc023 import enqueue_attack_graph_events
+
+            root_path = Path(project_root).expanduser().resolve()
+            sp = resolve_active_state_path(root_path)
+            if sp is not None:
+                enqueue_attack_graph_events(sp, records, repo_root=root_path)
+        except Exception:
+            pass
     return records
+
+
+def absorb_remote_events(
+    project_root: str | Path,
+    remote_events: Iterable[Mapping[str, Any]],
+) -> int:
+    """DOC-023：单调合入远端设备推送的攻击面图谱事件（严禁回声触发 Outbox 入队）。"""
+    incoming = [ev for ev in (remote_events or []) if isinstance(ev, Mapping)]
+    if not incoming:
+        return 0
+    directory = graph_dir(project_root)
+    merged_count = 0
+    with _store_lock(directory):
+        graph = load_graph(project_root)
+        if graph is None:
+            graph = _new_graph(Path(project_root).expanduser())
+        seen_ids = {str(x) for x in (graph.meta.get("remote_event_ids") or []) if x}
+        # 收集已有终态假设，防止迟到 proposed 覆盖 verified / rejected
+        terminal_hypos: set[str] = set()
+        for hid, h in (getattr(graph, "hypotheses", None) or {}).items():
+            if isinstance(h, Mapping):
+                st = str(h.get("status") or "").lower()
+                if st in {"verified", "rejected"}:
+                    terminal_hypos.add(str(hid))
+
+        for ev in incoming:
+            eid = _text(ev.get("event_id"))
+            etype = _text(ev.get("event_type"))
+            if not etype or (eid and eid in seen_ids):
+                continue
+            handler = EVENT_HANDLERS.get(etype)
+            if handler is None:
+                continue
+            body = dict(ev.get("payload") or {})
+            if etype == EVENT_HYPOTHESIS_PROPOSED:
+                hid = _hypothesis_id_of(body)
+                if hid and hid in terminal_hypos:
+                    if eid:
+                        seen_ids.add(eid)
+                    continue
+            ctx = {"cold_start": False, "round_no": graph.meta.get("last_round"), "source": "remote"}
+            result = handler(graph, body, ctx) or {}
+            rec = _journal(graph, etype, body, result, ctx)
+            rec["source"] = "remote"
+            if eid:
+                rec["remote_event_id"] = eid
+                seen_ids.add(eid)
+            if etype in {EVENT_HYPOTHESIS_VERIFIED, EVENT_HYPOTHESIS_REJECTED}:
+                hid = _hypothesis_id_of(body)
+                if hid:
+                    terminal_hypos.add(hid)
+            merged_count += 1
+        if merged_count:
+            graph.meta["remote_event_ids"] = sorted(seen_ids)[-5000:]
+            _write_graph_locked(directory, graph)
+    return merged_count
 
 
 def record_event(
@@ -1847,6 +1916,7 @@ __all__ = [
     "UNIT_ATTR",
     "absorb_evidence",
     "absorb_findings",
+    "absorb_remote_events",
     "absorb_sinks",
     "absorb_surface",
     "extract_resilient_json",

@@ -59,6 +59,7 @@ from .knowledge_handlers import (
 from .contract_handlers import CONTRACT_HANDLERS
 from .graph_handlers import GRAPH_HANDLERS
 from .mining_handlers import MINING_HANDLERS
+from .blackbox_handlers import handle_blackbox_run
 from .retrieval_handlers import RETRIEVAL_HANDLERS
 from .supervisor_handlers import SUPERVISOR_HANDLERS
 from .telemetry_handlers import TELEMETRY_HANDLERS
@@ -71,6 +72,7 @@ HANDLER_REGISTRY: dict[str, Callable[[Any, Any], dict[str, object]]] = {
     **MINING_HANDLERS,
     **RETRIEVAL_HANDLERS,
     **CONTRACT_HANDLERS,
+    "bugx_blackbox_run": handle_blackbox_run,
 }
 
 __all__ = [
@@ -99,6 +101,7 @@ __all__ = [
     "MAX_MCP_REQUEST_BYTES",
     "MAX_UNITS_PER_CLAIM",
     "MINING_HANDLERS",
+    "handle_blackbox_run",
     "McpProtocolError",
     "SUPERVISOR_HANDLERS",
     "TELEMETRY_HANDLERS",

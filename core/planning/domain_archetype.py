@@ -197,6 +197,14 @@ def load_spec_gaps(project_root: Path) -> dict[str, Any]:
         return {"schema_version": SCHEMA_VERSION, "is_complete": True, "gaps_count": 0, "gaps": []}
 
 
+def _write_synthetic_fixture(project_root: Path, filename: str, fixture: dict[str, Any]) -> None:
+    """将底座夹具写入 BugX 隔离产物目录，避免污染目标 Git 工作树。"""
+    fixtures_dir = project_root / ".bugx" / "artifacts" / "fixtures"
+    fixtures_dir.mkdir(parents=True, exist_ok=True)
+    out_file = fixtures_dir / filename
+    out_file.write_text(json.dumps(fixture, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def provide_prerequisite_fixture(domain: str, project_root: Path, write_to_disk: bool = True) -> dict[str, Any]:
     """底座测试夹具注入器：当缺少必要前置时，为测试生成可用的受信前置凭据。"""
     d = domain.lower()
@@ -210,10 +218,7 @@ def provide_prerequisite_fixture(domain: str, project_root: Path, write_to_disk:
             "guidance": "使用此测试凭据驱动登录状态与安全性校验，无需依赖外部注册接口。",
         }
         if write_to_disk:
-            fixtures_dir = project_root / "tests" / "fixtures"
-            fixtures_dir.mkdir(parents=True, exist_ok=True)
-            out_file = fixtures_dir / "auth_synthetic_fixture.json"
-            out_file.write_text(json.dumps(fixture, indent=2, ensure_ascii=False), encoding="utf-8")
+            _write_synthetic_fixture(project_root, "auth_synthetic_fixture.json", fixture)
         return fixture
     elif d in {"order", "ecommerce"}:
         fixture = {
@@ -226,10 +231,7 @@ def provide_prerequisite_fixture(domain: str, project_root: Path, write_to_disk:
             "guidance": "使用此测试订单凭据驱动订单结算与取消逻辑验证。",
         }
         if write_to_disk:
-            fixtures_dir = project_root / "tests" / "fixtures"
-            fixtures_dir.mkdir(parents=True, exist_ok=True)
-            out_file = fixtures_dir / "order_synthetic_fixture.json"
-            out_file.write_text(json.dumps(fixture, indent=2, ensure_ascii=False), encoding="utf-8")
+            _write_synthetic_fixture(project_root, "order_synthetic_fixture.json", fixture)
         return fixture
     elif d in {"wallet", "finance"}:
         fixture = {
@@ -241,10 +243,7 @@ def provide_prerequisite_fixture(domain: str, project_root: Path, write_to_disk:
             "guidance": "使用此测试账户与初始余额驱动扣款与转账安全验证。",
         }
         if write_to_disk:
-            fixtures_dir = project_root / "tests" / "fixtures"
-            fixtures_dir.mkdir(parents=True, exist_ok=True)
-            out_file = fixtures_dir / "wallet_synthetic_fixture.json"
-            out_file.write_text(json.dumps(fixture, indent=2, ensure_ascii=False), encoding="utf-8")
+            _write_synthetic_fixture(project_root, "wallet_synthetic_fixture.json", fixture)
         return fixture
     return {"fixture_injected": False, "domain": domain}
 

@@ -476,6 +476,7 @@ def apply_claim_operation(
                 for claim in state.claims.values()
                 if claim.round_no == state.round_no
                 and claim.state in {"active", "submitted"}
+                and not getattr(claim, "fenced_from_attempts", False)
                 and set(claim.unit_ids) & set(duplicate)
             })
             raise ClaimRejected(

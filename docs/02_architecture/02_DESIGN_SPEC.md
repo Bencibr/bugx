@@ -1,6 +1,6 @@
-# BugX 0.1.20 System Architecture & Design Specification
+# BugX 0.1.22 System Architecture & Design Specification
 
-> **版本**: 0.1.20 | **更新日期**: 2026-12-03 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
+> **版本**: 0.1.22 | **更新日期**: 2026-12-08 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
 > 🔒 **内部管理资产**：本文档为 BugX 系统内部底层实现契约、历史缺陷审定修复记录与自动化验证门禁总卷，仅供核心研发团队与系统维护者查阅。  
 > 最终用户请参阅面向用户的公开文档：[用户指南 (01_USER_GUIDE.md)](../../docs/01_guides/01_USER_GUIDE.md)、[命令手册 (02_COMMANDS.md)](../../docs/01_guides/02_COMMANDS.md)、[架构总览 (01_ARCHITECTURE.md)](01_ARCHITECTURE.md) 与 [核心流程 (03_BUGX_AUDIT_FLOW.md)](03_BUGX_AUDIT_FLOW.md)。  
 > 历史提案与测试执行记录只作审计留痕，不代表当前仓库仍保留对应文件；当前资产边界以本节和 `AGENTS.md` 为准。
@@ -11,6 +11,12 @@
 生成的目标项目中执行，验证完成后删除过程文件。`verification/` 下的基准、沙箱、补丁和
 验收脚本是长期证据资产，不得误删；评测目录的规范路径是 `verification/evals/`。发布构建
 唯一入口是 `scripts/package_dist.py`，Jenkins 不再复制打包逻辑。
+
+## 零前置开箱即用运行时与插件自愈契约（0.1.22，2026-12-08）
+
+- **跨平台 Python 自动补齐（`scripts/python-bootstrap.mjs`）**：被 `scripts/ensure-python.mjs`（postinstall）与 `interfaces/bin/bugx.js` 复用；解析顺序为显式 `BUGX_PYTHON` > `runtime/python-manifest.json` > `~/.bugx/python` 独立运行时（遵循 `BUGX_PYTHON_RUNTIME_DIR` > `BUGX_HOME/python` > `~/.bugx/python`）> 系统 `Python >= 3.11`。缺失时加目录原子锁 `.install.lock` 从 `scripts/runtime.lock.json` 下载并严格校验 **SHA-256** 后解压至 `~/.bugx/python`（必要时通过本机 `uv` 兜底），全流程日志走 `stderr` 以保证 stdio MCP 零污染；显式设置失效的 `BUGX_PYTHON` 时 fail-closed 报错并退出码 2。
+- **插件零手动前置自愈（DSH / AGH / ZCode / MiniMax / Kimi）**：废除要求用户先手跑 `bugx install`、自装 Python 或重启会话的阻断文案；各插件首次唤醒即由宿主静默确定 `BUGX_CMD`（`bugx` / 插件自带 `.bin/bugx` / `npx --yes --quiet bugx-cli`），完成项目级 MCP 接线并在当轮直接走 CLI 完成任务。
+- **AGH 依赖下限漂移校验闭合（`scripts/export_agh_plugin.py`）**：与 DSH 对齐，通过 `_read_bugx_baseline_version()` 生成 `dependencies["bugx-cli"] = ">=<baseline>"`，确保 `scripts/plugin_release_plan.py` 能正确识别 `0.1.22` 等主版本进位引发的依赖变更。
 
 ## 启动请求与运行状态
 
@@ -438,6 +444,7 @@ BugX Studio WebUI（可通过 `bugx console` 或访问 `http://127.0.0.1:8080/` 
 | `/` | **BugX Studio WebUI** | AtomCode/DSH 风格 AI 编程与自主审计工作台（项目树、MCP 折叠器、技能、多宿主调度与实时流式执行） |
 | `/?view=projects` 或 `/projects_hub` | **项目大厅看板 (Option A)** | 概览 Bento 统计墙（受管项目、总表面数、加权击杀率、待处理告警）、项目卡片网格、设置抽屉 |
 | `/?view=hub` 或 `/hub` | **Report Hub 双轨大厅** | 在正式商务轨与视觉沉浸轨之间无缝切换预览，即时下载双轨 PDF |
+| `/?view=live` | **过程态实时视图 (Live Run Progress)** | 运行中覆盖矩阵、claims/checkpoint 时间线、预算消耗、未会签与阻断原因；固定水印「未会签/非最终结论」；空态/终态/降级三态；只读轮询，不提供写操作 |
 | `/?view=workbench` | **Security Workbench 视窗** | 漏洞交互工作台、严重级别/生态/类别筛选与 Findings 审计 |
 | `/?view=formal` | 预渲染正式商务 HTML | 完整打印级安全审计报告、执行摘要、CVE/CWE、CVSS、PoC、补丁与整改 SLA |
 | `/?view=visual` | 预渲染视觉沉浸 HTML | 极客 Bento 指标墙、语言矩阵、红绿攻防双栏、变异击杀率与行动中心 |
@@ -456,7 +463,21 @@ BugX Studio WebUI（可通过 `bugx console` 或访问 `http://127.0.0.1:8080/` 
 | `/api/sync/status` | `GET` 同步状态流水 | 返回本地监听器健康度、云端连通性及全局同步操作流水日志数组 |
 | `/api/metrics` | `GET` `AuditMetric` JSON | 读取当前报告级质量指标供本地 UI/脚本展示 |
 | `/api/findings` | `GET` 分页 `Finding` JSON | 通过 `severity`、`status`、`ecosystem`、`category`、`search`/`q` 筛选 |
+| `/api/live` | `GET` 过程态聚合 JSON | `since_revision` 命中时返回 `changed=false`；输出 run/coverage/workers/findings/budget/blockers；无 token 401 |
+| `/api/live/coverage` | `GET` 覆盖明细分页 | 支持 `status`/`domain`/`module`/`offset`/`limit`/`sort` 与 `since_revision` 变更探针；默认 100 条，上限 500 |
 | `/api/export/pdf?report_type=formal\|visual` | `GET` 临时 PDF 下载 | 选择正式或视觉轨导出 PDF |
+
+#### 5.1 过程态实时视图（Live Run Progress）
+
+终态报告（`?view=workbench|formal|visual`）只呈现已会签结论；审计运行期间（多 Round、数小时）页面会出现全 0 / `NOT-EXERCISED`，无法区分「正在跑 / 卡死 / 无数据」。`?view=live` 是**只读过程态视图**，与终态口径严格分离：
+
+- **数据源零新增**：直接读取当前 lifecycle 的 `state/supervisor.json`、`state/supervisor.json.coverage.json`（分片 sidecar）、`state/supervisor.json.summary` 与 lifecycle `state.json`；不读取 `supervisor-perf.jsonl` 正文，不调用 `Supervisor.status()`（会 refresh/persist）。
+- **一致性**：覆盖矩阵用 `StateStore.read_primary(migrate_legacy_fence=False)` 按 revision 与 sidecar 配对合并；主快照不可读时只读回退 backup，并以固定原因码 `PRIMARY_UNREADABLE` 降级，绝不展示半份数据。
+- **内容**：Run 概览（run_id/polling/lifecycle/当前 Round/状态/revision/最近更新时间/最近工作事件）、覆盖矩阵按状态/域/模块聚合与分页明细、claims 状态分布与 checkpoint 时间线、findings 计数与 severity 分布、预算（墙钟/本轮墙钟/tool calls/cost/rounds）以及未会签/门禁/预算封板原因。
+- **增量**：`/api/live?since_revision=<rev>` 命中 `supervisor.json.summary` 的 revision 时返回 `changed=false`，不解析 MB 级 coverage sidecar；页面每 3s 链式轮询，页面隐藏时暂停，失败按 3s→30s 退避。
+- **状态语义**：`COMPLETE/FAILED/INCOMPLETE` 或 lifecycle `terminal=true` 才视为终态；`BUDGET_EXHAUSTED` 可被 `reset_budget` 恢复，页面标注「预算封板（可 reset）」而非「已结束」；无 `.bugx`/无 Supervisor 显示「当前无进行中审计」，读不到显示固定降级原因，均不渲染成全 0。
+- **认证与隐私**：`?view=live` 只返回**无数据静态壳**（与 `index.html` 同模型），shell 内 JS 从 URL 片段读取一次性 token 并 `POST /auth/bootstrap` 换 HttpOnly Cookie；`/api/live*` 无 token 一律 401。响应只含状态、计数、时间、unit 标识与固定原因码，不含源码正文、PoC、日志正文、finding 标题/描述、claim 秘密字段或绝对路径；沿用项目 `privacy=strict` 的「无正文」边界。bootstrap 允许用新 Bearer token 轮换同 host 的旧实例 Cookie，其它路由仍对歧义凭据 fail-closed。
+- **只读边界**：仅 GET；不提供确认/驳回 finding、补丁、提交或重跑入口。实测本仓 11,052 单元冷读约 0.2s，`since_revision` 命中约 1ms。
 
 **设置抽屉（Settings Drawer）交互安全契约**：
 - Open WebUI 风格侧滑抽屉，包含「基础审计 (General)」、「并发与门禁 (Concurrency & Gate)」、「同步与云端 (Sync & Cloud)」三大 Tab；
@@ -1084,13 +1105,13 @@ Codex 的完成门不能挂在 ACP 探针上，也不能因为 ACP 探针 `BLOCK
 - triage 的 `upgrade_tier=deep` 是控制标记，不是自由文本子串：只接受 notes 中独立一行的精确 token；Supervisor 与 Worker 调度共用解析器，避免说明文字误降级 coverage。
 - 正数 `--max-wall-time` 是从 `bugx autonomous` CLI 入口开始的整次单调时钟预算，覆盖宿主安装、MCP bootstrap/probe、agent、status 与 recovery；每个阻塞阶段取阶段上限与剩余总预算的较小值。预算到期不再启动下一回合，返回 `BLOCKED/autonomous_wall_time_budget` 与 `recovery_required`。`0` 继续表示无总墙钟上限。
 - 进程组终止留有约 1.5 秒有界清理宽限，因此不把截止时间描述为瞬时 OS kill。Ctrl-C 清理本次宿主进程组后以 `ABORTED/RECOVERY_REQUIRED` 返回。
-- 宿主回合存在待确认 Finding 时，`run_bounded` 每 5 秒调用只读 `confirmation_gate` 终止门；gate 未就绪且没有 active worker 可以继续推进时回收宿主进程组，返回 `BLOCKED/finding_confirmation_pending` 与 `recovery_required=true`。该门只报告外部裁决需求，不替用户确认或驳回 Finding；`stop_requested` 作为本回合证据字段保留。
+- 宿主回合中若存在待确认 Finding，控制器已移除原 5 秒 `stop_when` 轮询强杀（避免在宿主逐条 `verify_finding`/`confirm_finding` 期间提前中止）；宿主回合结束后若 `confirmation_gate` 仍阻塞，只要裁决快照 `(pending, confirmed, rejected, pending_ids)` 较上一回合有变化即附带结构化 feedback 续跑裁决，零推进则立即返回 `BLOCKED/finding_confirmation_pending` 与 `recovery_required=true`。`verify_finding` 的 `-32602` 参数校验异常在 `_error_payload` 中返回 `INVALID_PARAMS` + `FIX_ARGUMENTS_AND_RETRY`（不触发 `PROMPT_USER`）；全覆盖且清零后由宿主执行 `post --final` 收口。若触发 `COVERAGE_CONTENT_INVALIDATED`，`worker_orchestrator` 直接复用 `lease_manager.claimed_units_this_round(state)`（跳过 `fenced_from_attempts=True` 旧 claim）支持同轮重新领卡；跨小生命周期续轮时，`continue_small_lifecycle()` 与 `findings_json_stale_vs_authority()` 基于 `state/life.json` 已结算轮次证据自动归档/重建前轮 `findings.json`。
 - 宿主回合滑动超时只接受 runtime 中新鲜、带时区的 `heartbeat_at`；文件 mtime、缺失/无效、未来或过期心跳均不续期。退出码为 0 但 runtime 没有 session/lifecycle/run 身份时，返回 `BLOCKED/host_no_lifecycle_progress`，不再重试空回合。
 - OpenCode 默认 MCP Code Mode 会通过 `execute` 间接调用工具；BugX 自治协议要求具名控制工具直调，故项目级仅 `bugx-supervisor` 与 `bugx-supervisor-worker` 配置 `codemode:false`。Agent 权限必须按 `<server>_<tool>` 写 action；OpenCode 保留 `-`，因此 Host/Worker/Docs 前缀分别是 `bugx-supervisor_*`、`bugx-supervisor-worker_*`、`bugx-docs_*`，写成下划线会令权限规则不匹配并隐藏工具。文档 MCP 保持 Code Mode，避免把无关检索工具全部加入 provider 原生工具目录。安装只补正精确匹配的 BugX 管理条目，doctor 检查两路控制通道；自定义同名通道不被改写，真实 `tool_use` 与生命周期 receipt 仍是验收证据。
 - OpenCode 插件契约统一为 v2：`plugins` 注册 Ponytail，`mcp.servers` 保存项目 MCP，Markdown Agent 用 `permissions` 有序规则；主 Agent 通过原生 `subagent` 工具启动 Agent ID `bugx-worker`；自治派发显式设置 `background=false`，主会话等待子会话结果并核验 checkpoint 后才结束，活动 Worker 未结算时不得返回（审计见 `OpenCode 前台派发审计`）。Build ID 镜像刷新按 registry 重建 v2 `mcp.servers`；ACP 探活及会话隔离也只操作该嵌套 map。安装、刷新与探针拒绝旧版扁平 `mcp` 和 v1 Agent 字段，不做静默迁移；Worker 资源版本用 YAML 注释保存，避免回加 v2 不识别的 `version` 字段。缺少 v2 专用 Agent 载荷时安装失败，不回退到其他宿主共享的通用模板。
 - 自治 `pre` 遇到项目云状态 `pending` 且没有显式云策略时，持久化 `local` 并继续本地启动；未决状态不构成上传授权。显式 `sync`、已持久化 `sync` 和 `done` 继续按既有云同步契约处理，授权后同步失败仍 fail-closed，不静默改为本地。
 - OpenCode `run --format json` 的终态标记只从 assistant `text.part.text` 与已结束的 `tool_use.part.state.output` 读取；忽略工具输入、运行中输出和未知事件，保留 Codex `item.completed` 解析。自治 Host 每个宿主回合只运行一次 `pre`；任何非零退出码（含 2）都要求输出 `BLOCKED:` 并结束本回合，Supervisor 识别 JSON 事件中的标记后停止外层重试。
-- `bugx autonomous --model <provider/model>` 必须穿透到 OpenCode 的实际 `run --model` argv。自治 CLI 在 `run_host_autonomous` 期间临时设置插件已支持的 `BUGX_OPENCODE_MODEL` 覆盖，并在正常结束、Ctrl-C 或异常后恢复旧值；未显式传模型时保持进程环境和项目 `opencode.json` 的既有优先级，不改写宿主配置。
+- `bugx autonomous --model <model>` 除设置 `BUGX_OPENCODE_MODEL`（覆盖 OpenCode 插件与环境变量）外，还会经 `run_host_autonomous`、`build_recon_scout_command`、`pre_recon_scout` 全链路透传至支持 `model` 参数的宿主（如 Codex `-m <model>`）及侦察子命令；未显式传模型时保持进程环境和宿主默认配置优先级。Codex 沙箱写入白名单同步包含 `~/.cache/codebase-memory-mcp`，探针环境默认设置 `SEMGREP_ENABLE_VERSION_CHECK=0`。
 - OpenCode 自治 argv 必须带 `--standalone`，将本轮宿主会话、项目 MCP 和 shell 工作绑定到专用私有服务；普通 headless/交互调用不得隐式切换。子进程 `cwd` 与 `PWD` 必须均解析为同一请求项目根目录，实时探针发现 shell 后代越界时应终止本轮并保留运行证据；主控以前台同步命令运行 `pre` 并等待真实退出码，禁止后台启动后轮询。OpenCode v2 原生 `shell` 调用使用项目根 `workdir` 和 `timeout=300000` 毫秒；工具级超时记录为 `BLOCKED`，禁止 shell 超时包装、重跑、替代参数或将输出重定向到项目根外。
 - `pre` 启动的 OpenCode Recon Scout 是自治流程的嵌套宿主进程，必须同样带 `--standalone`、将 `BUGX_OPENCODE_MODEL` 作为无 Scout 专用模型时的回退，并把子进程 `PWD` 钉到目标根；显式 `BUGX_SCOUT_MODEL` 保持更高优先级。Scout 使用 `worker_execution.run_bounded` 以文件流和独立进程组执行，默认 180 秒超时（`BUGX_RECON_TIMEOUT` 可覆盖），超时清理完整进程组后才降级到静态播种。
 - OpenCode 主 Agent 与 Worker Agent 的 v2 ordered permissions 必须对 shell 中的绝对/父目录递归枚举保持显式 `deny`（`--auto` 不得覆盖），仅允许项目相对查找；该规则与进程边界监控配合，不能被描述为系统级文件沙箱。
@@ -1303,6 +1324,59 @@ lifecycle manifest；报告单元总数和已覆盖数不得从缺省 runtime �
 - **攻防图谱记忆化与精确汇点匹配（core/retrieval/attack_graph.py）**：在 `LivingAttackGraph.find_attack_paths` 中建立 `_paths_cache` 记忆化拓扑缓存，大幅降低多跳攻击链拓扑遍历时间复杂度；在图谱修改（`add_edge`, `add_sink`, `rollback`）时自动失效；修复汇点精确匹配，杜绝跨汇点误匹配。
 - **Phase 2 自动化闭环引擎（core/supervisor/worker_runtime.py）**：在自治 Worker 执行中接入 `differential_oracle` 进行双跑差分排查，拦截假阳性；接入 `patch_synthesizer.PatchSynthesizer` 自动合成 Unified Diff 补丁和原生工程免疫单测 `test_immunity_*.py`，随 Checkpoint 产物统一归档；并将结果闭环反馈给调度器。
 - **被测沙盒恢复与 Token ROI 弹性调控（core/runtime/daemon_runner.py）**：守护进程巡检 `BUGX_TARGET_PORT`；仅当目标进程由同一 `TargetSandboxManager` 实例启动并仍由其 `Popen` 句柄持有时才允许重启。外部占用者、未知 PID、端口归属查询失败和 daemon 重启后遗失句柄均 fail-closed，不按端口杀进程。Token Yield Velocity（算力消耗与漏洞边际产出比）连续 3 个周期超额且无有效产出时，仍可触发 `stopped-roi_exhausted` 收敛。
+
+### DOC-137 4.1 judge 两段式租约与无人值守会话看门狗（2026-12-05）
+
+- **事故证据（tokcaddy `polling-000001/lifecycle-000001`）**：10:16:47 `judge collect` 为 8 个单元建 1800s 租约；10:42:20 `settle` 内 `supervisor.status()` 心跳清扫以 `heartbeat_timeout_beyond_lease` 预占这 8 个仍有效租约的 claim，随后 settle 因无 active/submitted claim 全部跳过（`accepted=0`，旧实现仍 rc=0），8 条 clean 裁决被静默丢弃；宿主 10:45 重收 6 个单元重判，`226/215` 当时未结算。另一条链路：runtime 09:04:32 起跑，09:05:03 owner 进程退出触发 `ownership_released`，此后只有 CLI judge 波次、无 MCP 通道心跳，09:16:00 被 `orphaned_session_reconciled` 判 aborted，而审计实际持续到 10:45+，最终 post 会被 `runtime_active` 门拒绝。
+- **claim 存活契约（core/supervisor/task_scheduler.py）**：`provider=judge-*` 的簿记 claim 无进程、永不心跳，两类断流判据均豁免；只在 `lease_expires_mono` 到期时回收。`heartbeat_timeout_beyond_lease` 的旧阈值（silence > 剩余租约 + 450s，1800s 租约约 18.75 分钟）会把长判读波次误杀。
+- **诚实收口（core/launch_phases/judge_phase.py）**：settle 区分 `settle_skipped`（单元未 covered 且无 claim → rc 1）与 `settle_duplicate`（已 covered 的重复裁决 → 幂等 rc 0）；`collect`/`settle` 阶段边界续 runtime 心跳。
+- **会话看门狗（core/runtime/session_watchdog.py）**：`pre --autonomous` 自动拉起单实例进程（per-lifecycle 文件锁）；仅以 Supervisor revision、judge 产物、host 通道心跳、有效租约 claim 为进展证据续 runtime 心跳；只救援 `orphaned_session_reconciled` 误杀的 runtime（Supervisor 仍 `RUNNING` / `CHECKPOINT`，最多 3 次），人为 abort、预算耗尽或终态一律不救援；无证据超窗、终态、lifecycle 切换或 4h 墙钟退出。`recover_orphaned_runtime` 保留原 aborted life_run 并标注 `recovered_by`，不重写历史。
+- **边界**：看门狗不自动确认 Finding、不替代 host 修复；confirmed Finding 仍由 post 的 `open_findings` 门阻塞。判读超过租约时 claim 正常到期，settle 以非零提示宿主重收/重判。
+- **输入健壮性（core/launch_phases/finding_confirm_phase.py）**：`findings-confirm --from-verdicts` 同时接受单个 JSON 文件与包含 `*.json` 的目录（按文件序合并）；空目录显式 rc 2，不再把目录当文件读取抛 `IsADirectoryError`（tokcaddy 09:07 实测 `core_command_crashed`）。派生视图不存在而权威态已有 Finding 时，确认后先按 `auto_build_findings_json` 同一口径物化再从权威态整体重建（2026-12-07 联调实测：`judge --settle` 后直接确认的 manual 判读回路此前整轮新增发现记 0，结算成 `no-findings`）。
+
+### DOC-021 云端判读中继、源码出网同意门与回执记账（2026-12-06）
+
+- **判读来源二选一（`core/launch_phases/judge_phase.py` → `core/launch_phases/judge_relay.py`）**：宿主原生 judge 子代理之外，`bugx engine judge --relay` 把 `collect` 产出的判读包经服务端 `POST /api/v1/agent/judge/relay` 交给服务端配置的第三方模型。提示词仍由 `package_prompt` 生成，裁决由设备端 `parse_verdict(strict=True)` 解析；服务端不解析、不执行、不保存判读包正文。全部有裁决返回 0，存在未裁决返回 2，出网被拒返回 3；结算仍走 `judge --settle`。
+- **出网视图**：剥离 `_claim`；按真实路径把指向证据根、项目根、用户目录的路径换成 `<evidence-root>`、`<project-root>`、`<home>`（macOS 上 `/var` 与 `/private/var` 是同一目录的两种写法，按前缀替换会漏）；再做敏感扫描（既有三规则加 `core/governance/secret_redactor.py` 的真凭据形状），命中即拒绝该包；发出前对提示词做一次残留路径的物理校验。
+- **源码出网同意门（`core/cloud_sync/consent.py`）**：独立三态 `judge.source_egress`，未表态即拒绝；设备级硬禁止优先（环境变量 `BUGX_JUDGE_SOURCE_EGRESS_BLOCKED`、托管策略文件 `/etc/bugx/managed-policy.json` 或 `BUGX_MANAGED_POLICY`）。首次开启须经 `bugx config set judge.source_egress true --acknowledge-source-egress`。它与 `telemetry.data_sharing` 互不外溢。
+- **模型校准门**：`bugx engine judge --calibrate --model <provider/model>` 用历史判读包重放候选模型，与宿主原生裁决比对；默认一致率不低于 90% 且漏报率不高于 5%，且可比对样本不少于 20、历史 bug 样本不少于 5，否则判未验证而不是通过。只有已校准模型（用户级 `~/.bugx/judge-calibration.json`）的回执才结算；`--revoke-calibration` 移出。
+- **回执记账（`core/supervisor/worker_lifecycle.py` 的 `record_external_cost`）**：回执 token 按 1 token = 1 cost unit 计入 Supervisor 成本预算，逐笔回执写入 `state/judge/relay-receipts.jsonl`；入账失败时流水保持未入账并在下一次中继补记。节省账本只记检索节省，不承载这项支出。
+- **未验收**：客户端与真实服务端进程（PostgreSQL/Redis `PRE-3`）联调未做；客户端独立 loopback CLI E2E 及真实 Codex headless（`gpt-5.6-luna`）原生判读/红队闭环已于 Build 4 通过（见 `docs/08_internal/audits/RELEASE_0.1.21_CLOSURE_2026-12-06.md`）。设计依据见 `docs/08_internal/04_proposals/DOC-021_NETWORKED_MULTI_DEVICE_MINING.md`。
+
+### DOC-021 P1 多设备协同并发与接力挖掘协调层（2026-12-07）
+
+- **默认单机零变更、显式双键开启**：`cloud.campaign_enabled` 默认 `false`（经 `bugx config set cloud.campaign_enabled true` 开启）；多设备协调仅在同时满足认证登录、`cloud.campaign_enabled=true` 且工作区 git 满足 5 项 join gate 条件（存在非浅克隆 `origin` 远端、`HEAD` 为精确 commit 且非 detach/rebase、工作树无 tracked 脏改与无关 untracked 残留、仅可忽略 `.agents` 与 `.bugx`、且 `origin/<branch>` 非领先于本地）时进入协调路径。
+- **确定性拓扑单元认领与续跑复用**：协调器按 `(repo_origin_norm, branch, head_commit, tree_oid, scope_key)` 幂等加入/获取战役，客户端对候选静态/动态单元执行确定性排序并向服务端 `POST /api/v1/agent/campaigns/:campaign_id/claim`（`device_id`、`candidates`、`limit`、`lease_id`）租约认领；同设备重启优先按 `campaign-binding.json` 续用自身未完结租约。
+- **严格子集静态覆盖与 Finding 账本外发**：`pre` 期把认领的 `allocated_units` 注入 `coverage-plan.json` / `run-state.json`；`coverage_discovery.py`、`coverage_validate.py`、`coverage_cli.py` 与 `coverage_backfill.py` 仅校验当前设备被分配到的子集单元；Supervisor 落盘的 Finding 通过锁外 FIFO `campaign-outbox.json`（失败进 `campaign-dead-letter.json`）异步推送到 `POST /api/v1/agent/campaigns/:campaign_id/reports`，`bugx campaign status/sync/release` 提供运维控制，`core/report_engine` live progress 仅在存在 `campaign-binding.json` 时渲染协同进度卡片。
+- **服务端按普通/VIP 账号动态配置设备上限**：服务端 `sys_settings` / `RuntimeSettings` 维护 `cloud.device_limit.enabled`（默认 `true`）、`cloud.device_limit.normal`（默认 `5`）与 `cloud.device_limit.vip`（默认 `20`），并按 `WebUser.VIPActive(now)` 动态区分；已绑定/已入场老设备在达到限额后仍可重登刷新与续租，超出配额的新设备在设备码授权、`/api/v1/agent/devices` 及 `/api/v1/agent/campaigns/:campaign_id/claim` 均返回 `403 device_limit_reached`（客户端 `cloud_client.py` 收到后立即中止轮询并提示用户下线旧设备或升级 VIP）。
+
+### DOC-023 多端并发与跨天接力增强层（2026-12-07）
+
+- **复合身份与 Epoch 栅栏（破坏性升级 V2）**：`participant_id = f"{device_id}:{lifecycle_id}"` 实现同机多 worktree 隔离与跨天续扫区分；所有认领分配授予单调递增 `lease_epoch`，`campaign-binding.json` 升级为 `schema_version=2`（旧版 V1 binding 直接失效重写），服务端对过时 Epoch 的 `revert` / 非终态覆盖报告返回 `409 lease_fenced`。
+- **六项增强协同能力（`core/cloud_sync/campaign_doc023.py` & `bugx-server/server/internal/modules/campaign/*_doc023.*`）**：
+  1. **Finding 验证仲裁与跳过缓存**：`claim-verify` 互斥租约 + `finding-outbox.json` 脱敏确认/撤回（复用 `redact_diagnostics_payload`）+ `UnitPriorityScheduler.refresh_campaign_context()` 轮次边界加载 `remote_skip_fingerprints` + `dedup_reference`（`credited=False`）非计分凭证。
+  2. **Attack Graph 增量联邦**：`attack_graph_store.record_events` 锁外入队有界队列（`MAX_GRAPH_OUTBOX_ITEMS=2000`），`push_attack_graph_events`（>512B 自动 gzip）/ `pull_attack_graph_events`（`If-None-Match` 304），`absorb_remote_events` 强制无回声入队与终态单调保护（迟到 `proposed` 不降级 `verified`/`rejected`）。（L-3 默认开启 `opt-out`，受 `telemetry.data_sharing=false` 硬约束与 `cloud.attack_graph_sync=false`/`BUGX_CAMPAIGN_GRAPH_SYNC=0` 开关控制）。
+  3. **跨 Commit 增量覆盖继承**：`pre` 期计算保守 Tree Diff（超时 `<=3s`/浅克隆/全局依赖变更超过门限或 >40% 单元变动一律 fail-closed），`inherit-query` 首端封口后写入 `inherited-coverage-proofs.json`，`reconcile_checkpoint_coverage` 拆分继承单元与本轮实跑单元；`FindingWorkflow.invalidate_coverage` 严格 purge-first 先清本地继承凭证再上报云端。
+  4. **脱敏静态骨架缓存**：`pre_phase._prepare_project_profile` 对只含路径摘要与 SHA-256 校验的静态骨架通过 `PUT/GET /profiles/skeleton` 按 `(project_key, tree_oid, manifest_digest, analyzer_schema_version)` 复享（L-3 默认开启 `opt-out`，`cloud.skeleton_cache=false`/`BUGX_CAMPAIGN_SKELETON_CACHE=0` 关闭）。
+  5. **共享靶场协调（`TargetEnvCoordinator`）**：自动放行未显式声明 `env_id` 的本地回环目标；共享远端靶场强制竞争 `role_slot` 租约（409 `ENV_SLOT_BUSY` 带退避 jitter）、基于 `granted_rps/window_seconds` 的本地令牌桶限速、规范化 Fuzz 签名批量去重及 OAST token 参与者归属校验。
+  6. **SSE + HTTP 轮询兜底跨端审批中继**：`/control/stream` 服务端 `ControlBroker` 实时推送 + `wait_for_remote_or_local_approval` HTTP 兜底（严格校验 `approval_nonce` 与 `action_digest`），并在 `autonomous_mode=True` 下绝对跳过挂起阻塞。
+- **不涉范围边界**：明确不管理或调度用户个人 LLM API Key / AI Gateway / 模型路由配额；不支持跨设备 Fix-mode 源码 worktree 合并队列。
+- **验证与诚实边界**：`bugx-server` Campaign 模块 5 包 `go test ./internal/modules/campaign/...`、基于真实 `httptest.Server`（SQLite 及真实 `dev` PostgreSQL `10.66.0.3:5432/bugx_dev` `00064`–`00066` 迁移）驱动真实 `bug-hunter` Python 客户端的 8 链路跨仓 HTTP/gzip/ETag/SSE 协议闭环均已通过；当前生产/开发仅部署 PostgreSQL（MySQL 方言迁移脚本暂不纳入部署验证），真实多物理机并发与真实宿主 ACP 全回合尚未运行（`UNVERIFIED`）。
+
+### DOC-137 4.2 按语言分派的电池与编译证据（2026-12-05）
+
+- **事故证据（tokcaddy `polling-000001/lifecycle-000001`，404 单元 / 62 波判读）**：判读日志 `settle_ok` 共 357 条（356 条 clean），账本却是 357 个 `unverified`；41 个 `covered` 全部来自 collect 的 `auto_clean`。7 个 Python 单元的 import 探针 exit=0，clean 之后照样 `unverified`。
+- **根因（core/launch_phases/judge_phase.py）**：`_battery_evidence_for` 从 claim 的 `artifact_root` 重读 `probe-*.json` 时没有带回 `evidence_kind`，而 `judge_pipeline._is_coverage_evidence`（`5a3943e2`，2026-11-29 引入）首行要求它等于 `behavioral`，于是重读证据全部不合格，clean 裁决进入 `unverified` 分支。该缺陷与语言无关；用真实产物调仓库函数可复现，补回字段后同一裁决落 `covered`。
+- **回传契约**：重读证据原样回传 `evidence_kind`，缺字段回 `None` → fail-closed（不迁移旧产物，重跑 collect 重新取证）。同单元多条可晋升证据取信息量最大者（真实执行 > 编译/类型检查 > 资产完整性，见 `_evidence_strength`）；单单元 claim 的兜底只认本单元证据（含 `unit_id` 为空的复现产物），不得借同批其他单元的证据关单。
+- **语言分派（core/planning/judge_pipeline.py）**：`run_battery` 只对 `.py` 生成 importlib 探针；其余文件只跑 `asset-integrity`（tokcaddy 实测 1211 条产物里 799 条是注定失败的 importlib 伪影）。`static_profile` 的 `language` 口径：`python` 走 AST 且解析失败报 `syntax-error`；`asset` 只把 AST 当平凡性启发式；其余语言不做 AST 分析（旧实现把 358 个非 Python 单元误标成 `dangerous`）。
+- **compile 证据（core/planning/language_battery.py）**：每个工具链对项目只跑一次检查——`tsc --noEmit --listFiles -p <tsconfig>`（项目本地 typescript 优先）、`cargo check --workspace --message-format=json --offline --locked`（按 cargo metadata 归并工作区）——以后台脚本执行，结果原子落盘到 `.bugx/state/lang-check/<族>/<键>/result.json`，键 = sha256(目标指纹 | 检查配置 | 源文件戳)。电池按文件取状态落一条 `evidence_kind=compile` 的证据记录（形状与 importlib 探针一致，带 execution_receipt）。
+- **诚实边界的唯一实现处（`_evaluate`）**：`pass` 要求文件无 error 且被编译器处理过——cargo 以 `compiler-artifact` 的 crate 源目录界定，tsc 以 `--listFiles` 的程序文件清单界定且无 `TS1xxx` 语法错误；其余记 `unknown`、不产证据。工具未进入编译阶段（`--locked` 失败、离线缺依赖、异常退出）记 `blocked`，超时杀进程组记 `timeout`。
+- **安全边界**：后台任务执行前复核 spec（结果目录在受审项目内，`spec.json` 可能被改写）——工具链、参数形态、工作目录、`CARGO_TARGET_DIR` 位置全部白名单，检查目录必须位于声明的项目根下；子进程环境只透传 `PATH/HOME/TMPDIR/LANG*/CARGO_HOME/RUSTUP_*`；cargo 构建产物落 `~/.bugx/cache/lang-check/cargo-target/<项目键>/`，不联网、不改 `Cargo.lock`、不写受审工作区。
+- **collect 的语言编译检查门（`_defer_unchecked_lang_units`）**：首次遇到某语言族时拉起后台检查，原地最多等 `--lang-wait` 秒（默认 25，上限 110）；未完成的单元本波顺延，不 claim、不派判读——避免判读员缺编译诊断定案，也避免更弱的 `asset-integrity` 证据抢先把单元关成 covered。调度出错不阻断判读。
+- **业务链路组合关单**：旧实现对非 Python 参与单元仍跑零导入脚本（exit=0）并把链路记 covered。现要求：Python 参与文件可导入，且 TS/Rust 参与文件各有 `pass` 的 compile 证据；两种证据路径都不存在时不 claim、不关单并打印原因。
+- **判读包契约**：判读包携带 `language`。非 Python 单元的 `reproduction` 是人类可读的复现配方，实证由宿主用 argv recipe 完成；Python 单元的 `reproduction` 只接受 `python3 -c <单行代码> [参数…]`（按 argv 直接交给解释器，不经 shell）或 `python3 <项目内脚本> [参数…]`（脚本必须是项目 root 内已存在的文件），其余形态返回 None 且不产证据；`probe_requests` 仍只接受纯 python 观测代码。
+- **验证**：仓库外临时回归 61/61（含真实 cargo、真实 tsc 5.9.3、真实 Supervisor 协议闭环）。真实靶场只读验证：Rust 184 文件归属 `src-tauri` 一个工作区，TS 140 文件因 worktree 未安装 typescript 记 blocked；真实 `cargo check --workspace --offline --locked` 冷编译 131.9s 完成，184/184 个 Rust 文件记 `pass`，受审工作区零写入（`git status` 与 `Cargo.lock` 均未变，未生成 `target/`）。
+- **遗留**：真实宿主完整回合未验证；tokcaddy 旧生命周期未做恢复（未改动其审计状态）；`#[cfg]` 未启用的模块随 crate 记 pass；工具链版本不参与缓存键。
 
 ### DOC-137 3.0 无人值守自主挖掘引擎与自治闭环（v0.20.0）
 
@@ -2858,7 +2932,7 @@ sequenceDiagram
    - 如实界定安全能力边界：收据提供**已提交状态绑定（Committed-State Binding）+ 账本可复算交叉检验 + 漂移检测（Drift Detection）**，防范未提交状态单字节篡改、空门禁证据通过与状态矛盾；显式披露结构性限度（具备提交权限的本地协同伪造需后续依赖外部 PKI 签名设施）；
    - 提供 `verify_acceptance_receipt()` 校验器，实现零人工的证据链一键核验。
    - 严格 CLI 核验必须对标准工件哈希键缺失或值为 `null` fail-closed；非严格诊断保留兼容读取能力。
-   - **来源绑定（DOC-013）**：`receipt_version` 升至 `1.1`，新增 `source_binding`，记录起点/终点 HEAD、start/end dirty 路径、`new_dirty_paths`、`.bugx` 运行态过滤、`head_drift`、`commit_policy/status`、有界 `worktree_digest` 与 `bound|dirty_declared|partial|unknown`。COMPLETE 只接受 `bound`（零新增 dirty）或 `dirty_declared`（`manual`/`not_applicable`/提交 pending 的显式未提交改动，附路径与 digest）；`partial|unknown` fail-closed。校验器新增可选 `expected_head`，用于声明「当前工作树已验证」；历史收据不传。
+   - **来源绑定（DOC-013）**：`receipt_version` 升至 `1.1`，新增 `source_binding`，记录起点/终点 HEAD、start/end dirty 路径、`new_dirty_paths`、`.bugx` 运行态过滤、`head_drift`、`commit_policy/status`、有界 `worktree_digest` 与 `bound|dirty_declared|partial|unknown`。COMPLETE 只接受 `bound`（零新增 dirty）或 `dirty_declared`（`manual`/`not_applicable`/提交 pending 的显式未提交改动，附路径与 digest）；`partial|unknown` fail-closed。校验器新增可选 `expected_head`，用于声明「当前工作树已验证」；历史收据不传。起点快照在会话首次启动时采集——全新项目的首个会话不再被记成续接而缺起点；有启动记录后补采的旧会话标 `resumed`。
 
 5. **宪法级 8 类故障注入矩阵与确定终态闭环**：
    - 涵盖超时故障、MCP 协议故障、Checkpoint 校验拒绝、Heartbeat 丢失与租约超时回收、Provider 429 限流故障、墙钟/轮次预算耗尽、Open Finding 留痕收敛、宿主输出截断；
@@ -4865,7 +4939,7 @@ sequenceDiagram
 1. **绝对高危一票置顶 + 暴露面动态加权**：废除圈复杂度乘数打分；对 `pickle.loads`、`shell=True`、`raw_query` 等高危特征锁定基准分 80+，结合路由公网暴露加权破百置顶；诱饵注释经 Token 掩码过滤，零误报伪 Sink；防御负对照（`shell=False`、参数化绑定、白名单）执行风险抵扣。
 2. **AST 作用域局部污点折叠**：跨 1~3 行局部赋值与插值展开追踪，彻底解决拆行 SQL 拼接与路径遍历漏检。
 3. **技术栈作用域严格隔离**：仅前端文件或模板关联单元注入 `web-standards`；纯后端单元彻底剥离 Web 规范污染。
-4. **全生态 Worker 工具精益分层**：Worker 工具精简至 9 个核心原子能力（`claim`, `heartbeat`, `begin_long_call`, `inspect_source`, `run_sandboxed_probe`, `test_verify`, `submit_finding`, `checkpoint`, `status`），原子化合并认领与启动，Epoch 租约代数防脑裂。`run_sandboxed_probe` 仅接受有界 argv 并以 `shell=False` 从项目根启动，捕获输出并在超时后清理独立进程组；它不是 OS 文件系统沙箱，被执行程序仍可访问项目外路径，`artifact_root` 约束由 Worker 协议和提示要求，不能当成 OS 级写入限制。
+4. **全生态 Worker 工具精益分层**：Worker 工具精简至 11 个核心原子能力（`claim`, `worker_start`, `heartbeat`, `begin_long_call`, `inspect_source`, `run_sandboxed_probe`, `test_verify`, `submit_finding`, `checkpoint`, `status`, `blackbox_run`），原子化合并认领与启动，Epoch 租约代数防脑裂。`run_sandboxed_probe` 仅接受有界 argv 并以 `shell=False` 从项目根启动，捕获输出并在超时后清理独立进程组；它不是 OS 文件系统沙箱，被执行程序仍可访问项目外路径，`artifact_root` 约束由 Worker 协议和提示要求，不能当成 OS 级写入限制。
 5. **全宿主自适应 AI 语义侦察（Recon Scout）**：支持 OpenCode / Claude Code / Codex / Cline 原生无头拉起，内置反递归环境变量矩阵检测，有界推理超时与完整进程组回收后静态播种回退，带滑窗（$\pm 5$ 行）模糊代码锚定门禁与容错 JSON 提取器。工具清单取证按宿主事实读取：项目级 MCP 配置路径与其容器键统一来自 `host_registry.host_project_mcp_containers()`（OpenCode `mcp.servers`、Codex TOML `mcp_servers`，解析失败即跳过该文件），Skills 递归匹配 `<category>/<name>/SKILL.md`；汇点切片只接受解析后仍位于项目根内的相对路径，绝对路径、`..` 越界与符号链接一律丢弃；单条假说的脏 `line` 只跳过该条，不清空整批已锚定假说。
 6. **全生态宿主 LRU 自动修剪**：全局配置严格限制最多保留 3 个最近活跃项目，物理存在性校验自动清理孤儿条目，杜绝 IDE 启动雪崩与项目间覆盖踩踏。
 7. **硬编码凭据与静态汇点双轨闭环**：`scan_high_entropy_secrets` 提取高熵凭据/密钥与 `code_analyzer` 汇点检测并轨，为敏感配置注入 `hardcoded_secret` 汇点切片；`audit_test_strategy.py` 将硬编码凭据锁定基准分 80+ 并自动激活 `exploit-synthesis`，与 `safe_config` 负对照（环境变量动态读取）形成 81.0 vs 11.0 显著风险级差。
@@ -5150,6 +5224,32 @@ sequenceDiagram
     E->>E: Verify run and artifacts, then recompute statuses
 ```
 
+#### 7.2.2 UI 设计异常审计 v2（DOC-019）
+
+`core/probes/ui_audit.py` 继续作为编排器，新增模块：`ui_layout.py`（WCAG 1.4.12 文本间距、
+1.4.4 文本放大、forced-colors、reduced-motion 隔离探针）、`ui_discovery.py`（运行时
+`@media` 断点与同源有界路由）、`ui_baseline.py`（PNG + ARIA 快照基线）、`ui_static.py`
+（CSS 设计系统度量）、`ui_fuzz.py`（种子化 UI monkey）、`ui_signals.py`（CLS/LCP/long
+task）。`ui_evidence.py` 的 manifest schema 升至 `bugx.ui-audit.v4`，
+`web_conformance.py` 的动态规则从 5 项扩到 10 项。
+
+| 检查面 | 输入/机制 | 失败与未验证边界 | 进入总状态 |
+|---|---|---|---|
+| `target-size` | 显式启用 axe `target-size`（2.5.8） | 小目标间距例外由 axe 判定；`incomplete` 为 `UNVERIFIED` | 是 |
+| `text-spacing` / `text-resize` | 隔离页注入 1.5 行高/0.12em 字距/2em 段距或 2× 字号，测量后还原 | 只把相对基线新增的硬裁切/横向溢出计 `FAIL`；样本上限为 `UNVERIFIED` | 是 |
+| `forced-colors` | `emulate_media(forced_colors="active")` 后复测声明 `reflow` 节点 | 未声明 `reflow` 或模拟未生效为 `UNVERIFIED/BLOCKED` | 是 |
+| `layout-integrity` | 全量可见文本节点扫描 `overflow: hidden/clip` 硬裁切 | 省略号截断只记 `truncation`；重叠只记 `overlap_suspects` | 是 |
+| 断点 | 读取已加载样式表的 `min/max-width`，生成 `bp-<w-1>/bp-<w>` | CORS 读取失败 `partial=true`；总视口 ≤8 | 是 |
+| 基线 | `--baseline-dir` 保存 PNG/ARIA；元数据绑定浏览器/主题/契约 SHA | 元数据不符或基线缺失 `UNVERIFIED`；仅 ARIA 变化 `UNVERIFIED` | 是（启用时） |
+| crawl | 同源、同路径前缀、deny list、≤10 页 | 页面错误/溢出/token 漂移 `FAIL`；页面阻断 `UNVERIFIED` | 是（启用时） |
+| fuzz | 种子化点击/填值/Tab/滚动，跳过密码/提交/删除类控件 | 未捕获错误/origin 变化/溢出增长/DOM 超限 `FAIL` | 是（启用时） |
+| 静态 lint | 有界扫描 CSS，统计颜色/字号/`!important`/逻辑属性 | 默认超预算 `UNVERIFIED`；`enforce` 才 `FAIL` | 仅 `enforce` |
+| signals/motion | `--ux-signals` 与 `prefers-reduced-motion` | 只做 `ADVISORY/UNVERIFIED`，不改变设计合规总状态 | 否 |
+
+动画与过渡在 axe/截图前暂停，避免动画中间帧伪造对比度差异；文本放大只缩放“父级无直接
+文本”的文本块，避免嵌套元素重复放大。跨浏览器由 `--browser` 切换；Chromium 保留
+200%/400% 原生缩放，WebKit/Firefox 的 zoom 证据明确记 `UNVERIFIED`。
+
 #### 7.3 对抗审计五项硬门禁（AUDIT-01 ~ AUDIT-05）代码落地
 - **AUDIT-01 (复合漏洞升阶机制)**: `DomainSpecializedRouter.escalate_cross_domain`，单领域 Worker 发现跨领域复合缺陷线索时，自动升阶至全能力 `Exploit-Worker` 并绑定全套探针，杜绝复合利用链漏报；
 - **AUDIT-02 (并发池与资源隔离锁)**: `WebDynamicProbe` 采用 `threading.Semaphore(2)` 限制宿主 Playwright 浏览器并发实例数 `<= 2`；`AndroidProbe` 采用 `_DEVICE_LOCKS` 对每个 device_id 实施物理互斥锁；动态端口分配在 `20000~65000` 互斥区间；
@@ -5227,7 +5327,7 @@ flowchart TD
 
 #### 9.3 领域专精 JIT 装配与黑盒工具穿透
 - **JIT 装配集成 (DOC-248)**：在 N3.1 领取 Claim 时，`DomainRouter` 纳秒级完成角色、形态、探针与语言切片装配，输出不超过 2200T 硬预算的精要 SOP 与底座测试夹具；
-- **黑盒工具穿透 (DOC-242 / VULN-L3-06 消解)**：根据被测单元敏感攻击面（`surfaces`），在定向上下文自动注入专属黑盒变异推荐（输入面推荐 `bugx_fuzz_input`、并发面推荐 `bugx_fuzz_concurrency`、状态面推荐 `bugx_fuzz_stateful`、利用面推荐 `bugx_verify_differential_poc`）。
+- **黑盒工具穿透 (DOC-242 / VULN-L3-06 消解，DOC-018 升级，DOC-019 红队)**：根据被测单元敏感攻击面（`surfaces`），在定向上下文注入统一入口 `bugx_blackbox_run` 的 capability 推荐（输入面 `fuzz`、并发面 `fuzz_concurrency`、状态面 `fuzz_stateful`、利用面 `differential_verify`；Web/UI 另用 `explore`/`case_run`/`traffic_capture`；项目已提供人工授权时，注入/越权面可用 `redteam`，必须带授权文件与 `acknowledge_authorized=true`）。原四个不可达 worker-only 工具已删除，能力并入复合工具。
 
 #### 9.4 六大完成门验证与验收边界声明
 - **定向断言轨**：`tests/gates/test_l3_unit_assertions.py` 19 项单元测试 100% 通过（涵盖并发/证据/代交/黑盒工具推荐/经验错题闭环）；
@@ -5853,13 +5953,13 @@ Worker 子代理把确定性操作（探针执行、sha256、receipt 构造、ch
 |------|--------|------|------|
 | collect | 宿主（确定性） | core 批量 claim（同文件互斥跳过补位、全量候选池）→ 边界电池实跑 → artifact/sha256/execution_receipt 落盘 → 判读包生成 | ~1s/单元 |
 | judge | bugx-judge 子代理（推理） | 读判读包（源码切片+电池实测），一回合输出裁决 JSON（clean/bug/insufficient_data + findings） | ~10-50s，并行 |
-| settle | 宿主（确定性） | 解析裁决 → 实跑每条 finding 的 reproduction 命令生成防伪造收据（仅允许 python3 前缀）→ 构造 checkpoint payload（只取显式 behavioral 且 passed+exit0 的探针；失败复现须绑定 Finding）→ 提交 Supervisor | ~0.4s/单元 |
+| settle | 宿主（确定性） | 解析裁决 → 实跑每条 finding 的 reproduction 命令生成防伪造收据（仅允许 `python3 -c <代码>` 或项目内脚本；零退出的复现收据先向 Supervisor 登记再入 checkpoint）→ 构造 checkpoint payload（只取显式 behavioral 且 passed+exit0 的探针；失败复现须绑定 Finding）→ 提交 Supervisor | ~0.4s/单元 |
 
 关键不变量：
 - 判读包 self-contained（源码 ≤6000 字符、观测各 ≤900 字符），judge 无需任何工具或协议；
 - reproduction 收据由宿主真跑产生，judge 声明不构成执行证据；
 - 电池全 error 的单元记 `unverified`，不得以 error 探针冒充 covered；
-- 证据语义与进程退出码正交：`inspect <symbol>`、`module members` 显式标记为 `introspection`，即使 passed+exit0 也永不晋升 `covered`；缺 `evidence_kind` 同样 fail-closed；
+- 证据语义与进程退出码正交：`inspect <symbol>`、`module members` 显式标记为 `introspection`，即使 passed+exit0 也永不晋升 `covered`；缺 `evidence_kind` 同样 fail-closed；`compile`（编译/类型检查）证据自 2026-12-05 起同样可晋升，见 DOC-137 4.2；
 - 失败的 behavioral reproduction 只在存在 Finding 时覆盖主单元，其他单元必须各自提供 behavioral 证据；
 - 业务单元门禁不变（内部 100% 后解锁）；findings 确认协议不变。
 
@@ -6643,7 +6743,7 @@ flowchart LR
 - consumer：`fetch` / `axios.*` / `$.get|post` / `requests.*` / `httpx.*` / `urlopen` / `http.Get|Post|Head` 的静态字面量；模板字符串、拼接、变量、外链跳过；
 - 归一化：method 大写，query/fragment 丢弃，路径参数 `:id`/`{id}`/`<int:id>`/`*` → `{}`，路径段必须 URL 安全；
 - 输出 `matched / dangling_consumers / orphan_providers / candidates / complete / skipped_files`；候选 `confidence=0.55`、`external_api_possible=true`，**不是 Finding**；
-- 暴露面：`bugx_contract_scan` 为 Host 规划期工具；Worker 通道受 DOC-241 A5 的 10 工具暴露白名单约束，不暴露该工具。
+- 暴露面：`bugx_contract_scan` 为 Host 规划期工具；Worker 通道受 DOC-241 A5 的 11 工具暴露白名单约束，不暴露该工具。
 
 ### D. 节省账本（`core/retrieval/savings_ledger.py`）
 
@@ -6727,3 +6827,132 @@ wheel/sdist/tgz/SBOM 生成 sidecar 与 CycloneDX 1.5 SBOM；`sync_external_rele
 验证：真实 alpha 打包产出 wheel/sdist/tgz/SBOM + 4 份 sidecar；合成 wheel 覆盖
 无依赖、普通依赖、extra 依赖、篡改、缺 sidecar 五类；release gate 覆盖通过、缺 SBOM、
 sidecar 篡改、wheel 版本不匹配四类；manifest 扩展为 6 资产且缺 sidecar fail-closed。
+
+## DOC-018 黑盒能力 v2：探索 / 语义断言 / 流量基线 / 选面（2026-12-04，AUDITED_OK）
+
+### 设计来源与边界
+
+借鉴 Playwright Test Agents 的 planner→generator→healer 结构、Midscene 的
+「描述即 oracle」语义断言、Keploy 的录制→回放产品思路、shortest 的用例 DSL
+形态、browser-use 的可恢复会话、Skyvern 的独立 validate 阶段（AGPL 仅读设计）
+与 Hercules 的多面报告结构；全部由本仓独立实现，未复制任何上游代码/文档表达。
+台账：`docs/08_internal/01_standards/05_UPSTREAM_INSPIRATION_INVENTORY.md` 第 7 行。
+
+### 架构
+
+```
+core/blackbox/
+  contracts.py  plan.py  generate.py  heal.py  browser.py  runner.py
+  semantic.py   traffic.py  case_dsl.py  session.py
+  validate.py   report.py   cli.py
+core/probes/capability_catalog.py     # 能力名/注册名/脚本/形态单一真源
+core/planning/surface_selector.py     # 变更 + 行为图 → 测试面排序
+bugx_blackbox_run (worker MCP)        # 唯一复合入口，委托 run_sandboxed_probe
+```
+
+### 关键契约
+
+- **渲染稳定**：`browser.py` 先等 `networkidle`，超时退化为 DOM 稳定探测；
+  仍未稳定如实返回 `timeout`，调用方不得伪装成失败或通过。
+- **探索计划** `bugx.exploration-plan.v1`：同源、≤10 页、深度≤2、≤45s；
+  导航-only，401/403 或零页面即 `BLOCKED`。
+- **用例** `bugx.case.v1`：动作白名单 + 确定性断言；自愈只允许声明的
+  `fallbacks`，断言结果不可被治愈。
+- **语义裁决** `bugx.semantic-verdict.v1`：请求绑定 request/screenshot/DOM
+  三哈希；缺失、伪造、`undetermined` → `UNVERIFIED`；provenance 恒为
+  `agent-generated`，只能产生候选 Finding。
+- **流量** `bugx.traffic.v1` / `bugx.traffic-report.v1`：落盘前脱敏；
+  默认只回放 GET/HEAD；写方法需显式允许；401/403 回放按 `BLOCKED`；
+  oracle tier=`invariant`、provenance=`runtime-invariant`。
+- **双跑校验** `bugx.validation.v1`：仅 `CONFIRMED_DETERMINISTIC / FLAKY /
+  NOT_REPRODUCIBLE / BLOCKED`，不宣称 Finding confirmed。
+- **报告** `bugx.blackbox-report.v1`：只聚合既有 verdict，证据 SHA 盘上重算。
+- **选面派发**：claim 响应携带 advisory `test_surfaces`（unit 文件 + 项目画像，
+  `include_graph=False` 无全仓扫描）；不参与租约/claim 原子性，失败仅记
+  `test_surfaces_error`。
+
+### 失败路径与降级
+
+- Playwright 不可用：CLI/工具显式 `BLOCKED`，不得把静态结果伪装成动态通过。
+- 探索超出边界/跨源/401/403：`BLOCKED`。
+- 语义裁决缺失或哈希不符：`UNVERIFIED`，不升级为 PASS。
+- 流量回放鉴权失效：`BLOCKED`；响应漂移且双跑稳定：`FAIL`。
+- 会话尾部损坏：截断到最后有效记录，恢复前校验目标指纹。
+
+### 验证矩阵（2026-12-04）
+
+- 纯函数 14 项、浏览器 E2E 22 项、CLI 全链路、探针就绪（web/ui/android/
+  ios READY，miniprogram DEGRADED）、Worker 工具面 11 项与死工具移除。
+- 真实宿主完整回合未跑：交付状态标记 `INCOMPLETE/UNVERIFIED`。
+
+## DOC-019 授权红队主动验证（2026-12-05，AUDITED_OK）
+
+### 目标与硬边界
+
+在 DOC-018 的只读黑盒基线上增加一条**显式授权、非破坏性**的主动验证通道，
+默认关闭。硬边界由契约表达，而不是运行时开关：
+
+- 载荷目录固定，无 `raw_payload` 字段；DROP/DELETE/写文件/反弹 shell/持久化载荷
+  不可表达；
+- 方法枚举仅 `GET/HEAD/POST`，POST 必须逐目标显式允许；PUT/PATCH/DELETE 不可表达；
+- `environment_label` 只允许 `local/staging/test`，`production` 直接拒绝；
+- 授权文件必须 `acknowledged=true`，CLI 还必须同时给 `--execute --acknowledged`；
+  Worker 还必须 `acknowledge_authorized=true`，授权文件不得位于 claim
+  `artifact_root` 内且 mtime 不得晚于 `claim.claimed_at + 5s`；
+- 作用域按 scheme+host+port 精确匹配，路径按段前缀匹配；不跟随重定向；
+- 凭据只写 `headers_env` 引用，运行时从环境变量解析；落盘前做精确值擦除 +
+  `redact_headers/redact_url/redact_body`；
+- 预算 ≤20 checks、≤200 请求、≤10 rps、≤60s；顺序执行；
+- 结论只有 `CANDIDATE/NEGATIVE/BLOCKED/UNVERIFIED`，确认仍走
+  `bugx_supervisor_verify_finding` + `bugx_supervisor_confirm_finding`。
+
+### 工件与模块
+
+```
+core/blackbox/
+  authorization.py   # 授权解析、作用域、env 凭据、预算/限速
+  redteam.py         # 固定载荷目录、越权差分、裁决、报告
+  oast.py            # 本地回环监听 + 用户回调 JSONL 导入
+  contracts.py       # bugx.redteam-{authorization,plan,report,oracle}.v1 校验
+```
+
+- `bugx.redteam-authorization.v1`：`environment_label/targets/identities/
+  allowed_checks/callback/max_requests/rate_per_second/expires_at` 等严格字段。
+- `bugx.redteam-plan.v1`：`authz_diff`（expect 矩阵）、`injection`（param/location/
+  classes）、`oast_ssrf`（param/wait_s）三类检查；计划类别必须是授权类别的子集。
+- `bugx.redteam-report.v1`：每检查的 `verdict/oracle/observations/finding`；报告与
+  独立 `bugx.redteam-oracle.v1` 都落盘，`oracle.reference` 指向真实文件 + `#check-id`。
+- `cmdi_echo` 只允许 `echo <唯一标记>`，且默认不在授权类别中，必须显式列出。
+
+### 裁决语义
+
+- 报错注入：payload 响应命中数据库报错签名且基线/对照不命中 → `CANDIDATE`；
+  仅 500 无签名按 AUDIT-05 不判漏洞。
+- 时间盲注：基线 3 次中位数、payload 2 次；两次差值均 ≥2.5s 才 `CANDIDATE`；
+  基线抖动过大或仅一次命中 → `UNVERIFIED`。
+- SSTI/穿越/命令标记：只匹配唯一算术乘积、系统文件签名或本次随机 token；基线
+  已命中或全部网络失败分别记 `UNVERIFIED/BLOCKED`。
+- 越权：`expect=deny` 观测到 2xx 才 `CANDIDATE`；`expect=allow` 失配、3xx 登录页、
+  认证页正文或部分网络失败 → `UNVERIFIED`，不升格为漏洞。
+- OAST：本地监听 token 单次消费；用户回调只读 JSONL 精确 token；无命中 →
+  `UNVERIFIED`，不解释为安全。
+
+### 失败路径
+
+- 无授权/过期/未 ack/production/越界/方法不允许 → `BLOCKED` 或契约错误；
+- 预算或截止期耗尽 → 剩余检查 `UNVERIFIED`，不静默跳过；
+- 网络失败 → 单条 observation `status=0`，全失败检查 `BLOCKED`；
+- OAST 回调文件缺失/无命中 → `UNVERIFIED`；
+- Worker 授权文件晚于 claim 或位于 artifact_root → `McpProtocolError`，不执行。
+
+### 验证矩阵（2026-12-05，仓库外临时目录，已清理）
+
+- 功能：dry-run 0 请求；authz 正/负例、报错/时间盲注、SSTI、路径穿越、cmdi、
+  OAST 回连全部按预期；负对照 `NEGATIVE`。
+- 反例：production、PUT、未知字段、过期、未 ack、execute 缺 ack、越界 target、
+  cmdi 未授权全部 fail-closed；重定向不跟随；预算耗尽剩余检查 `UNVERIFIED`。
+- CLI：dry-run exit 0、execute exit 1、缺 ack exit 2、破坏性 class exit 2；
+  `bugx blackbox report` 可聚合 `security` 面。
+- Worker 契约级：`CAPABILITIES`/工具 schema 含 redteam；argv 含
+  `--execute --acknowledged`；缺 ack/晚授权被拒。
+- 真实宿主完整回合未跑：交付状态 `INCOMPLETE/UNVERIFIED`。

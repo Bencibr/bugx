@@ -1,6 +1,6 @@
 # BugX Supervisor (并发协调与智能体调度仲裁中心)
 
-> **版本契约**: `0.1.20` | **所属分层**: `Layer 3: 并发协调、智能体编排与账本`
+> **版本契约**: `0.1.22` | **所属分层**: `Layer 3: 并发协调、智能体编排与账本`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 物理条目索引覆盖)
 
@@ -128,6 +128,7 @@ flowchart TD
 | `cli.py` | Supervisor 专用命令行调试入口，支持状态诊断与手动故障注入 | `main` |
 | `context_sync.py` | 共享会话上下文同步器，分发全局配置与环境指纹给所有 Worker | `ContextSynchronizer` |
 | `coverage_sync.py` | 代码覆盖度实时同步引擎，收集并合并 AST 探针命中率 | `CoverageSynchronizer` |
+| `cross_round.py` | 跨轮 coverage 聚合：只读扫描项目内全部 polling lifecycle 的 Supervisor 快照，按新 lifecycle 覆盖旧值合并出项目级去重口径 | `aggregate` |
 | `finding_commit.py` | Finding 提交前守门员，校验反事实测试用例与漏洞证明完整性 | `FindingCommitGate` |
 | `finding_sync.py` | Finding 发现同步中心，按文件与攻击类型执行跨 Worker 智能去重 | `FindingSynchronizer` |
 | `finding_workflow.py` | 缺陷完整生命周期状态机管理器（OPEN $\rightarrow$ VERIFYING $\rightarrow$ ACCEPTED $\rightarrow$ REJECTED） | `FindingWorkflowEngine` |
@@ -137,12 +138,15 @@ flowchart TD
 | `INTERFACE.md` | Supervisor 外部集成与宿主 RPC 接口契约说明文档 | 契约签名与事件总线说明 |
 | `lease_manager.py` | Worker 动态租约管理器，支持毫秒级心跳检测、租约回收与失联摘除 | `LeaseManager` |
 | `lifecycle_blocks.py` | 生命周期阶段强阻断器，确保必须通过前置阶段才能流转 | `LifecycleBlocker` |
+| `lifecycle_history.py` | 跨 Session 与 Round 的只读历史视图：只读取 lifecycle 目录下的小文件，不读取可能很大的 Supervisor 快照 | `collect_lifecycle_history` |
+| `lifecycle_state.py` | 生命周期目录下 state.json 的终态权威读写：封存并校验每个 Round 的终结结果，已终结的 lifecycle 不得再次启动 | `LifecycleStateError`, `read`, `is_terminal`, `seal` |
 | `next_round_sync.py` | 轮次迭代递进同步器，重置临时租约并计算下一轮探索种子 | `NextRoundSynchronizer` |
 | `observability.py` | Supervisor 全链路可观测性打点，记录任务耗时、心跳与异常度量 | `SupervisorObservability` |
 | `recovery_sync.py` | 进程崩溃或强杀后的状态自愈与现场恢复同步器 | `RecoverySynchronizer` |
 | `rejection_remedies.py` | 被拒 Finding 的补救与二次验证启发式策略生成器 | `RejectionRemedyPlanner` |
 | `round_governor.py` | 攻防多轮迭代控制机，基于收益衰减曲线与探索增量动态决策轮数 | `RoundGovernor` |
 | `serial_authorization.py` | 串行关键区（如写文件、跑测试）许可授权管理器，防止竞态冲突 | `SerialAuthorizer` |
+| `settlement_sync.py` | 结算栅栏：多宿主共享 Round 的单一结算权威，挖掘层保持多写者并行，进入排干后由栅栏串行推进结算 | `barrier_active`, `settlement_snapshot`, `request_settlement`, `release_settlement`, `mark_settled` |
 | `shared_coverage.py` | 多宿主/跨 Lifecycle 实时共享覆盖进度存储，防覆盖割裂与重复派发 | `record_shared_coverage`, `load_valid_shared_coverage` |
 | `SPEC.md` | Supervisor 核心机制详细技术设计规范 | 状态机模型与租约数学模型 |
 | `start_sync.py` | Worker 启动同步器，建立子进程环境与通信管道连接 | `StartSynchronizer` |

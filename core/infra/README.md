@@ -1,6 +1,6 @@
 # BugX Core Infrastructure & Primitives (核心基础设施与底层操作系统原语子系统)
 
-> **版本契约**: `0.1.20` | **所属分层**: `Layer 0: 基础设施与操作系统抽象`
+> **版本契约**: `0.1.22` | **所属分层**: `Layer 0: 基础设施与操作系统抽象`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md) 与 [`docs/02_architecture/06_MODULE_GOVERNANCE_SPEC.md`](../../docs/02_architecture/06_MODULE_GOVERNANCE_SPEC.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 物理条目索引覆盖)
 
@@ -32,6 +32,7 @@ core/infra/
 | `json_utils.py` | JSON 容器校验 | 构建并校验无重复键的 JSON 对象，供协议解析器复用 | `unique_json_object` |
 | `python_runtime.py` | 隔离解释器 | 探测、校验并驱动独立的受控 Python 解释器环境执行隔离代码 | `transparent_reexec_if_needed`, `resolve_python` |
 | `safe_xml.py` | 安全 XML 解析 | 防御 XXE (XML 外部实体注入)、DTD 实体膨胀与超深 XML 递归的安全解析适配器 | `parse_xml`, `parse_xml_file`, `XmlSecurityError` |
+| `sarif_common.py` | SARIF 构建原语 | SARIF 2.1.0 统一构建原语、CWE 归一化与 codeFlows 序列化的单一真源 | `normalize_cwe`, `sarif_level`, `security_severity_score`, `build_code_flows` |
 
 ---
 

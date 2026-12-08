@@ -20,6 +20,7 @@ from core.planning import unit_kind
 from core.coverage.coverage_business import PassContext
 from core.coverage.coverage_discovery import (
     auto_business_cap,
+    coverage_unit_id,
     evidence_manifest_errors,
     participant_ids,
     scope_path,
@@ -86,7 +87,8 @@ def validate_rows(rows: list[ModuleRow], root: Path = REPO_ROOT,
                  require_plan_fields: bool = True,
                  allow_business_partial: bool = False,
                  context: PassContext | None = None,
-                 explicit_scope: bool = False) -> list[str]:
+                 explicit_scope: bool = False,
+                 allocated_units: set[str] | None = None) -> list[str]:
     # 同一轮校验共享一个上下文：证据文件事实与全仓枚举结果只计算一次。
     ctx = context if context is not None else PassContext(root)
     errors: list[str] = []
@@ -128,7 +130,9 @@ def validate_rows(rows: list[ModuleRow], root: Path = REPO_ROOT,
                 raise ValueError
         except ValueError:
             errors.append(f"{label}: 发现数必须是非负整数")
-        if require_plan_fields:
+        if require_plan_fields and (
+            allocated_units is None or coverage_unit_id(row) in allocated_units
+        ):
             errors.extend(plan_field_errors(row, label, ctx.probe))
     listed = {
         scope_path(row.path) for row in rows
@@ -213,8 +217,16 @@ def validate_rows(rows: list[ModuleRow], root: Path = REPO_ROOT,
                     + ", ".join(sorted(required_ids))
                 )
 
-    internals = [row for row in rows if row.phase == "内部"]
-    business = [row for row in rows if row.phase == "业务"]
+    internals = [
+        row for row in rows
+        if row.phase == "内部"
+        and (allocated_units is None or coverage_unit_id(row) in allocated_units)
+    ]
+    business = [
+        row for row in rows
+        if row.phase == "业务"
+        and (allocated_units is None or coverage_unit_id(row) in allocated_units)
+    ]
     unfinished_internal = [row for row in internals if row.status != "已覆盖"]
     started_business = [row for row in business if row.status != "未覆盖"]
     if unfinished_internal and started_business and not allow_business_partial:
@@ -222,16 +234,22 @@ def validate_rows(rows: list[ModuleRow], root: Path = REPO_ROOT,
             "阶段顺序错误：内部最小单元未全部覆盖前，不得开始模块间业务逻辑审计"
         )
 
-    parent_modules = {row.parent for row in internals if row.parent not in {"", "ROOT", "-"}}
+    all_internals = [row for row in rows if row.phase == "内部"]
+    all_business = [row for row in rows if row.phase == "业务"]
+    parent_modules = {row.parent for row in all_internals if row.parent not in {"", "ROOT", "-"}}
     # F-RSI-20261118-007：flows 为空（关系图 complete 且机器结论 0 条跨模块
     # 调用）时，多父模块无业务行是**合法形态**——纯样本/独立模块仓库本就
     # 没有可建链路的调用关系；此时要求建清单与 discover-flows 的机器结论
     # 互相矛盾（移动靶场 post 死锁实证）。只有「机器发现了流但清单漏建」
     # 才是缺口。本检查位于 require_graph 分支内，flows 为该分支已排序变量。
-    if len(parent_modules) >= 2 and not business and flows:
+    if len(parent_modules) >= 2 and not all_business and flows:
         errors.append("存在多个父模块，但未建立模块间业务逻辑链路清单")
     if final:
-        uncovered = [r for r in rows if r.status != "已覆盖"]
+        uncovered = [
+            r for r in rows
+            if r.status != "已覆盖"
+            and (allocated_units is None or coverage_unit_id(r) in allocated_units)
+        ]
         if uncovered:
             errors.append(
                 "最终覆盖门禁失败: "
@@ -239,5 +257,6 @@ def validate_rows(rows: list[ModuleRow], root: Path = REPO_ROOT,
             )
     errors.extend(evidence_manifest_errors(
         rows, root, evidence_manifest, final=final, require=require_evidence,
+        allocated_units=allocated_units,
     ))
     return errors

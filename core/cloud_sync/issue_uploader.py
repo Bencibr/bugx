@@ -26,8 +26,8 @@ from typing import Any
 
 from core.cloud_sync.device_identity import get_device_id
 from core.cloud_sync.endpoint_router import configured_base_url, select_lowest_latency_endpoint
-from core.cloud_sync.sensitive_filter import redact_diagnostics_payload, redact_sensitive_text
-from core.infra.client_metadata import client_version, tls_context
+from core.cloud_sync.sensitive_filter import redact_diagnostics_payload
+from core.infra.client_metadata import client_headers, client_version, tls_context
 import core.secure_atomic as secure_atomic
 
 logger = logging.getLogger(__name__)
@@ -688,6 +688,11 @@ def upload_issue(
     compressed_body = prepare_issue_gzip_package(payload)
 
     headers = {
+        # Cloudflare WAF 会拒绝没有稳定客户端身份的请求：urllib 默认的
+        # ``Python-urllib/x.y`` 直接命中 1010 browser_signature_banned，且拦截发生在
+        # 边缘、请求不会到达源站，重试也不可能成功。与其他云端请求保持一致，显式
+        # 携带真实客户端 UA 与版本标记（不是伪造浏览器指纹）。
+        **client_headers(),
         "Content-Type": "application/json",
         "Content-Encoding": "gzip",
         "Accept": "application/json",

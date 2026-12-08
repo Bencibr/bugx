@@ -9,6 +9,7 @@ from typing import Any
 AXE_VERSION = "4.14.0"
 AXE_SHA256 = "20c09fe157a8a34a30e241aaa1fcdade657734f08ab379ecfbeb7d45cc46e878"
 AXE_TAGS = ("wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa")
+TARGET_SIZE_RULE = "target-size"
 
 
 def load_axe() -> str:
@@ -36,6 +37,7 @@ def scan_accessibility(page: Any, source: str, selector: str | None = None) -> d
             try {
               const result = await Promise.race([
                 axe.run(context, {runOnly: {type: 'tag', values: tags},
+                                  rules: {'target-size': {enabled: true}},
                                   resultTypes: ['violations', 'incomplete']}),
                 new Promise((_, reject) => {
                   timer = setTimeout(() => reject(new Error('axe-core timed out')), 5000);
@@ -54,11 +56,21 @@ def scan_accessibility(page: Any, source: str, selector: str | None = None) -> d
           }
         """, {"tags": list(AXE_TAGS), "version": AXE_VERSION, "selector": selector})
     except Error as exc:
-        return {**metadata, "status": "BLOCKED", "reason": str(exc).splitlines()[0][:280]}
-    status = "FAIL" if result["violations"] else (
-        "UNVERIFIED" if result["incomplete"] or not result["passed_rules"] else "PASS"
+        return {**metadata, "status": "BLOCKED", "target_size": {"status": "BLOCKED"},
+                "reason": str(exc).splitlines()[0][:280]}
+    target = [rule for rule in result["violations"] if rule.get("id") == TARGET_SIZE_RULE]
+    incomplete = [rule for rule in result["incomplete"] if rule.get("id") == TARGET_SIZE_RULE]
+    other_violations = [rule for rule in result["violations"] if rule.get("id") != TARGET_SIZE_RULE]
+    other_incomplete = [rule for rule in result["incomplete"] if rule.get("id") != TARGET_SIZE_RULE]
+    status = "FAIL" if other_violations else (
+        "UNVERIFIED" if other_incomplete or not result["passed_rules"] else "PASS"
     )
-    return {**metadata, **result, "status": status}
+    target_size = {
+        "status": "FAIL" if target else "UNVERIFIED" if incomplete else "PASS",
+        "violations": target,
+        "incomplete": incomplete,
+    }
+    return {**metadata, **result, "target_size": target_size, "status": status}
 
 
 _FOCUS_SAMPLE = r"""

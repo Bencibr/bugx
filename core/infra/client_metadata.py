@@ -70,6 +70,22 @@ def client_version(metadata_path: str | Path | None = None) -> str:
         return "unknown"
 
 
+def current_build_id(metadata_path: str | Path | None = None) -> int:
+    """读取当前客户端与引擎打包的单调 Build ID（整数，未知返回 0）。"""
+    metadata = _read_metadata(metadata_path)
+    raw = metadata.get("build_id") or metadata.get("bugx_build_id")
+    if raw is not None and str(raw).strip().isdigit():
+        return int(str(raw).strip())
+    try:
+        import interfaces.cli.bugx_cli as cli_pkg
+        bid = getattr(cli_pkg, "__build_id__", None)
+        if isinstance(bid, int) and bid >= 0:
+            return bid
+    except ImportError:
+        pass
+    return 0
+
+
 def release_channel(metadata_path: str | Path | None = None) -> str:
     metadata = _read_metadata(metadata_path)
     value = _valid(os.environ.get("BUGX_RELEASE_CHANNEL") or metadata.get("bugx_channel"),

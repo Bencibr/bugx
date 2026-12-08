@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import inspect
 import os
 from pathlib import Path
 import shutil
@@ -547,7 +548,13 @@ def _prepare_scout_isolated_data(host: str, root: Path) -> Path:
     return scout_dir
 
 
-def build_recon_scout_command(host_name: str, root: Path, prompt_file: Path) -> list[str]:
+def build_recon_scout_command(
+    host_name: str,
+    root: Path,
+    prompt_file: Path,
+    *,
+    model: str | None = None,
+) -> list[str]:
     """为不同活跃宿主构建无头 Recon Scout 侦察指令 (DOC-241 A3)。
 
     **插件声明优先**：宿主在 ``EngineRunFacet.recon_scout_argv`` 里声明自己的
@@ -584,6 +591,9 @@ def build_recon_scout_command(host_name: str, root: Path, prompt_file: Path) -> 
         kwargs: dict[str, object] = {}
         if bool(getattr(engine_run, "recon_scout_isolated_data", False)):
             kwargs["data_dir"] = _prepare_scout_isolated_data(host, root)
+        resolved_model = (str(model).strip() if model else "") or os.environ.get("BUGX_HOST_MODEL", "").strip()
+        if resolved_model and "model" in inspect.signature(scout_argv).parameters:
+            kwargs["model"] = resolved_model
         argv = list(
             scout_argv(Path(root), prompt_text, Path(prompt_file), inventory, **kwargs)
         )

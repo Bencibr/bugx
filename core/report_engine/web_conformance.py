@@ -60,6 +60,11 @@ DYNAMIC_RULES: tuple[tuple[str, str], ...] = (
     ("contrast", "最终渲染样式满足文字、非文本和焦点指示器对比度要求"),
     ("reflow-zoom", "200% 放大、400% 重排/320 CSS px 和方向变化后仍可操作"),
     ("state-feedback", "loading/error/empty/disabled 状态有可感知且语义正确的反馈"),
+    ("target-size", "WCAG 2.5.8 点击目标尺寸与间距例外"),
+    ("text-spacing", "WCAG 1.4.12 文本间距调整后无新增裁切或溢出"),
+    ("text-resize", "WCAG 1.4.4 文本放大 200% 后无新增内容丢失"),
+    ("forced-colors", "强制色彩模式下声明节点仍可见且页面不溢出"),
+    ("layout-integrity", "可见文本未被 hidden/clip 溢出硬裁切"),
 )
 
 

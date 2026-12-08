@@ -11,6 +11,10 @@
     宿主确定性完成：解析裁决 → 实跑每条 finding 的复现命令取证 →
     构造 checkpoint payload → 提交 supervisor。全程零模型回合。
 
+``bugx engine judge --relay`` / ``--calibrate --model <provider/model>``
+    云端判读中继与模型校准（``judge_relay``）：判读包经出网视图交给服务端
+    配置的第三方模型，裁决回本地，结算仍走 ``--settle``。
+
 判读包与裁决持久化在 lifecycle ``state/judge/`` 下，中断可恢复；
 claim 由宿主 core 通道预占，judge 子代理不持有任何租约。
 """
@@ -46,12 +50,39 @@ from core.supervisor import audit_supervisor
 from core.planning import judge_pipeline, unit_kind
 
 
+_RELAY_ENTRY_FLAGS = frozenset({"--relay", "--calibrate", "--list-calibration", "--revoke-calibration"})
+
+
 def _judge_dir() -> Path:
     root = resolve_project_root()
     state = supervisor_state_path().parent
     judge = state / "judge"
     judge.mkdir(parents=True, exist_ok=True)
     return judge
+
+
+def _heartbeat_session_runtime() -> None:
+    """judge collect/settle 是无人值守的两段式长驻 CLI 阶段：续一次会话心跳。
+
+    runtime 心跳过去只由 MCP 通道与编排阶段维护；宿主用 CLI 连续跑 judge
+    波次时（tokcaddy 2026-12-05 实测：09:04 后 11 分钟无 MCP 通道），runtime
+    在 600s 心跳超时后被孤儿裁决成 aborted，而审计实际仍在推进，最终 post
+    会被 runtime_active 门拒绝。这里在每个 judge CLI 阶段边界续一次心跳；
+    没有 MCP 通道的长判读空窗由 session-watchdog 以 judge claim 租约作为
+    活性证据续约。无项目布局或 runtime 已终止时静默跳过，绝不阻断 judge。
+    """
+    try:
+        from core import bugx_paths
+        from core.launch_phases import session_runtime
+
+        scope = bugx_paths.require(resolve_project_root())
+    except (ImportError, OSError, ValueError, RuntimeError):
+        return
+    try:
+        with session_runtime._pinned_runtime_paths(scope.runtime, scope.runtime_lock):
+            session_runtime.heartbeat_runtime()
+    except (OSError, ValueError, RuntimeError):
+        return
 
 
 def _pending_internal_units(supervisor: Any, limit: int) -> list[str]:
@@ -167,12 +198,88 @@ def _register_battery_receipts(
     return registered
 
 
+_DEFAULT_LANG_WAIT_SECONDS = 25.0
+_LANG_WAIT_MAX_SECONDS = 110.0
+
+
+def _language_battery() -> Any:
+    from core.planning import language_battery
+
+    return language_battery
+
+
+def _report_lang_checks(states: list[Any]) -> None:
+    """非 ok 的语言检查每波提示一行（ok 不刷屏）。"""
+    for state in states:
+        if state.state in ("done", "running"):
+            continue
+        print(f"[judge] 语言编译检查不可用（单元按无编译证据派发）：{state.detail}")
+        _judge_log("lang_check_unavailable", family=state.spec.family,
+                   state=state.state, detail=state.detail)
+    for state in states:
+        result = state.result or {}
+        if state.state != "done" or result.get("status") == "ok":
+            continue
+        summary = result.get("summary") or {}
+        print(
+            f"[judge] 语言编译检查 {state.spec.display} → {result.get('status')}"
+            f"（通过 {summary.get('pass', 0)} / 有诊断 {summary.get('failed', 0)} /"
+            f" 未判定 {summary.get('unknown', 0)}）{str(result.get('detail') or '')[:160]}"
+        )
+        _judge_log("lang_check_result", family=state.spec.family,
+                   status=result.get("status"), summary=summary)
+
+
+def _defer_unchecked_lang_units(
+    root: Path, units: list[str], fingerprint: str, lang_wait: float | None,
+) -> dict[str, str]:
+    """语言编译检查门：编译类单元（TS/JS、Rust）只在其语言检查有终态结果后才派发。
+
+    首次遇到某语言族时在后台拉起一次项目级编译/类型检查（结果按文件缓存）；
+    这里最多原地等 ``lang_wait`` 秒，仍未完成的语言族对应的单元本波顺延——
+    不 claim、不派判读，避免判读员在缺编译诊断的情况下定案，也避免更弱的
+    asset 证据抢先把单元关成 covered。检查调度自身出错时不得阻断判读：
+    返回空字典，单元照常派发（没有编译证据）。
+
+    返回 {unit_id: 等待原因}。
+    """
+    lb = _language_battery()
+    files = [judge_pipeline.unit_parts(unit)[0] for unit in units]
+    compile_files = [f for f in files if lb.probe_family(f) in lb.COMPILE_FAMILIES]
+    if not compile_files:
+        return {}
+    try:
+        states = lb.ensure_checks(root, compile_files, fingerprint)
+        lb.wait_for_checks(
+            states,
+            _DEFAULT_LANG_WAIT_SECONDS if lang_wait is None else lang_wait,
+        )
+    except (OSError, ValueError, RuntimeError, KeyError) as exc:
+        print(f"[judge] ⚠ 语言编译检查调度失败，单元按无编译证据派发：{str(exc)[:120]}")
+        _judge_log("lang_check_error", detail=str(exc)[:200])
+        return {}
+    _report_lang_checks(states)
+    waiting = {
+        state.spec.family: state.detail
+        for state in states if state.state == "running"
+    }
+    if not waiting:
+        return {}
+    return {
+        unit: waiting[lb.probe_family(file)]
+        for unit, file in zip(units, files)
+        if file and lb.probe_family(file) in waiting
+    }
+
+
 def _claim_business_flows(supervisor: Any, root: Path, rules: dict[str, Any]) -> int:
     """业务链路组合关单（DOC-257 续）：参与单元全 covered + 图边证据在案。
 
     judge v1 没有流程图探针；但自动业务链路是 project_graph 实测的调用边，
     两端单元若都已 covered，流本身可用"双端冒烟探针"（各自模块可导入）
     产出真实 passed 收据后机器关单，不再消耗判读回合。
+    非 Python 参与单元的冒烟 = 复核各参与文件的编译证据全部通过；两种证据
+    路径都不存在时不得关单。
     """
     from core.coverage import module_coverage
     state = supervisor.status()
@@ -206,6 +313,22 @@ def _claim_business_flows(supervisor: Any, root: Path, rules: dict[str, Any]) ->
         if not participants or any(coverage.get(u) != "covered" for u in participants):
             continue
         files = sorted({judge_pipeline.unit_parts(u)[0] for u in participants})
+        fingerprint = state.target_fingerprint or supervisor.target_fingerprint
+        py_files = [f for f in files if f.endswith(".py")]
+        lang_files = [
+            f for f in files
+            if _language_battery().probe_family(f) in _language_battery().COMPILE_FAMILIES
+        ]
+        if not py_files and not lang_files:
+            # 旧实现对非 Python 参与单元仍会跑「零导入」冒烟脚本（exit=0），把
+            # 业务链路伪记成 covered；没有可执行的链路冒烟就不得关单。
+            print(f"[judge] 业务链路 {unit} 暂不关单：参与单元没有可执行的链路冒烟 {files}")
+            continue
+        if lang_files:
+            ready, missing = _language_battery().flow_compile_ready(root, lang_files, fingerprint)
+            if not ready:
+                print(f"[judge] 业务链路 {unit} 暂不关单：参与文件缺少通过的编译证据 {missing}")
+                continue
         worker_id = f"worker-judge-flow-{number.lower()}"
         claim = None
         try:
@@ -224,16 +347,32 @@ def _claim_business_flows(supervisor: Any, root: Path, rules: dict[str, Any]) ->
             claim = holder
         if getattr(claim, "execution_state", "running") == "claimed":
             supervisor.start_worker(worker_id, provider="judge-flow")
-        modules = [judge_pipeline._module_name(f) for f in files if f.endswith(".py")]
-        code = ("import importlib\n"
-                + "\n".join(f"importlib.import_module({m!r})" for m in modules)
-                + f"\nprint('flow_smoke_ok modules={len(modules)}')")
-        ev = judge_pipeline.run_battery_probe(
-            root, unit, root / claim.artifact_root, claim.lease_id, claim.execution_id,
-            worker_id, state.run_id, state.target_fingerprint or supervisor.target_fingerprint,
-            code, round_no=state.round_no, desc=f"flow-smoke {unit}",
-        )
-        if ev is None or ev.get("exit_code") != 0:
+        ev = None
+        if py_files:
+            modules = [judge_pipeline._module_name(f) for f in py_files]
+            code = ("import importlib\n"
+                    + "\n".join(f"importlib.import_module({m!r})" for m in modules)
+                    + f"\nprint('flow_smoke_ok modules={len(modules)}')")
+            py_ev = judge_pipeline.run_battery_probe(
+                root, unit, root / claim.artifact_root, claim.lease_id, claim.execution_id,
+                worker_id, state.run_id, fingerprint,
+                code, round_no=state.round_no, desc=f"flow-smoke {unit}",
+            )
+            if py_ev is None or py_ev.get("exit_code") != 0:
+                continue
+            ev = py_ev
+        if lang_files:
+            lang_ev = _language_battery().flow_compile_evidence(
+                root=root, unit_id=unit, participant_files=lang_files,
+                artifact_root=root / claim.artifact_root, lease_id=claim.lease_id,
+                execution_id=claim.execution_id, worker_id=worker_id,
+                run_id=state.run_id, target_fingerprint=fingerprint,
+                round_no=state.round_no,
+            )
+            if lang_ev is None:
+                continue
+            ev = lang_ev
+        if ev is None:
             continue
         _register_battery_receipts(
             supervisor, worker_id, claim, [ev],
@@ -349,13 +488,16 @@ def _claim_and_start_judge(
     }, None
 
 
-def collect(count: int = 8, claim_all: bool = False) -> int:
+def collect(
+    count: int = 8, claim_all: bool = False, lang_wait: float | None = None,
+) -> int:
     """批量预占 + 电池取证 + 输出判读包。
 
     ``claim_all=True``（--all）：按文件分组的全部 pending 单元一次领完，
     宿主可一轮并发派发全部判读员，批次碎片化归零。
     """
     root = resolve_project_root()
+    _heartbeat_session_runtime()
     supervisor = audit_supervisor.Supervisor(root, state_path=supervisor_state_path())
     state = supervisor.status()
     reclaimed = _release_interrupted_judge_claims(supervisor, state)
@@ -375,6 +517,21 @@ def collect(count: int = 8, claim_all: bool = False) -> int:
         else:
             print("[judge] 无可领取内部单元（业务链路需内部 100% 或参与单元未覆盖）")
         return 0
+    fingerprint = state.target_fingerprint or supervisor.target_fingerprint
+    deferred = _defer_unchecked_lang_units(root, units, fingerprint, lang_wait)
+    if deferred:
+        units = [unit for unit in units if unit not in deferred]
+        if not units:
+            print(
+                f"[judge] {len(deferred)} 个单元等待语言编译检查（后台进行中），本波顺延："
+                + "；".join(sorted(set(deferred.values())))
+                + "\n  → 稍后重跑 collect；要原地等待可加 --lang-wait <秒>（上限 110）"
+            )
+            return 0
+        print(
+            f"[judge] {len(deferred)} 个单元等待语言编译检查，本波顺延"
+            f"（其余 {len(units)} 个照常派发）"
+        )
     by_file: dict[str, list[str]] = {}
     order: list[str] = []
     for unit in units:
@@ -394,13 +551,16 @@ def collect(count: int = 8, claim_all: bool = False) -> int:
             file_source = ""
         trivial_group: list[str] = []
         risky_group: list[str] = []
+        profile_language = _language_battery().profile_language(file_path)
         for unit in by_file[file_path]:
             _, sym = judge_pipeline.unit_parts(unit)
             unit_slice = judge_pipeline.symbol_source(file_source, sym) if sym else file_source
             # 三级分级（单一真相源 risk_grade）：dangerous 命中风险 token 标签
             # （含反哺）或执行语料——AI 兜底必审级；unknown 仅是非白名单调用，
             # 可机器关单。旧实现把两者混为一谈，兜底会退化为全量送审。
-            grade = judge_pipeline.risk_grade(unit_slice, rules=rules)
+            grade = judge_pipeline.risk_grade(
+                unit_slice, rules=rules, language=profile_language,
+            )
             if grade == "dangerous":
                 dangerous_units.add(unit)
             (trivial_group if grade == "trivial" else risky_group).append(unit)
@@ -498,7 +658,10 @@ def collect(count: int = 8, claim_all: bool = False) -> int:
             _, sym = judge_pipeline.unit_parts(one_unit)
             unit_slice = judge_pipeline.symbol_source(file_source, sym) if sym else file_source
             ev_unit = [e for e in evidence if e.get("_unit_id") == one_unit] or evidence
-            pre_u = judge_pipeline.classify_unit(unit_slice, ev_unit, rules)
+            pre_u = judge_pipeline.classify_unit(
+                unit_slice, ev_unit, rules,
+                language=_language_battery().profile_language(file_path),
+            )
             # 组级信号并集聚合（2026-11-08 复盘修复）：last-write-wins 会被
             # 组内最后一个无信号单元（如 circle_area）把前面单元命中的风险
             # 标签（如 run_formula 的 code-exec）整组冲掉，judge 失去风险
@@ -605,6 +768,9 @@ def collect(count: int = 8, claim_all: bool = False) -> int:
         packages.append(package)
         if len(packages) >= max(1, count):
             break
+    # 电池取证可能连续跑 90-110s+：写包前再续一次，避免长批次把会话心跳
+    # 推到 600s 超时边缘（判读空窗的保活由 session-watchdog 负责）。
+    _heartbeat_session_runtime()
     out = _judge_dir() / f"packages-{int(time.time())}.json"
     out.write_text(json.dumps(packages, ensure_ascii=False, indent=1), encoding="utf-8")
     battery_ms = round((time.time() - started) * 1000)
@@ -741,6 +907,7 @@ def _roundup_package(slug: str, judge_dir: Path) -> dict[str, Any] | None:
 def settle(verdicts_path: Path) -> int:
     """裁决收口：复现实跑取证 + 机械 checkpoint。"""
     root = resolve_project_root()
+    _heartbeat_session_runtime()
     supervisor = audit_supervisor.Supervisor(root, state_path=supervisor_state_path())
     raw = json.loads(Path(verdicts_path).read_text(encoding="utf-8"))
     verdicts = raw if isinstance(raw, list) else [raw]
@@ -750,7 +917,7 @@ def settle(verdicts_path: Path) -> int:
     )
     state = supervisor.status()
     fingerprint = state.target_fingerprint or supervisor.target_fingerprint
-    accepted = rejected = 0
+    accepted = rejected = skipped = duplicates = 0
     # F-RSI-20261112-079：无合法 verdict 条目时旧实现返回 rc=0（accepted=0
     # rejected=0 的「假成功」）——输入垃圾文件与全部成功不可区分，宿主会
     # 把结账失败当完成。诚实 rc：零合法条目=结账未发生=rc 1。
@@ -781,7 +948,26 @@ def settle(verdicts_path: Path) -> int:
                 None,
             )
         if claim_state is None:
-            print(f"[judge] 跳过 {unit_id}：无活动 judge claim（可能已过期）")
+            # 2026-12-05 tokcaddy W28：无 active/submitted claim 的裁决不能
+            # 静默丢弃。旧实现只打印一行 skip，settle 仍返回 rc=0，宿主看到
+            # 「8 条 clean 裁决 + 成功退出」就误以为已结算（实际 accepted=0，
+            # 单元仍 pending）。这里区分两种场景：
+            #   - 单元已 covered/verified/passed：重复裁决（幂等 no-op）；
+            #   - 其余：裁决确实未落账 → 记 settle_skipped 并让 rc=1，宿主
+            #     必须重收/重判，绝不能把丢单当成功。
+            coverage_status = str((state.coverage or {}).get(unit_id) or "pending")
+            if coverage_status in {"covered", "verified", "passed"}:
+                duplicates += 1
+                print(f"[judge] ↺ {unit_id} 已覆盖（{coverage_status}），重复裁决按幂等跳过")
+                _judge_log("settle_duplicate", unit=unit_id, coverage=coverage_status)
+            else:
+                skipped += 1
+                print(
+                    f"[judge] ✗ {unit_id} 裁决未结算：无 active/submitted judge claim"
+                    f"（单元状态 {coverage_status}，claim 可能已被预占/过期）"
+                )
+                _judge_log("settle_skipped", unit=unit_id,
+                           reason="no_active_claim", coverage=coverage_status)
             continue
         worker_id = claim_state.worker_id
         battery_evidence = _battery_evidence_for(root, claim_state)
@@ -843,6 +1029,12 @@ def settle(verdicts_path: Path) -> int:
                 )
                 if reproduction is not None:
                     break
+        if reproduction is not None:
+            # 复现证据与电池证据同源登记：checkpoint 校验要求 passed 证据的
+            # execution receipt 必须先由当前 claim 在当前目标下登记。复现以 0
+            # 退出（靠输出而非断言示证）时是 passed 证据，此前漏登记，整条
+            # 裁决在结算处被拒（2026-12-06 云端判读联调实测）。
+            _register_battery_receipts(supervisor, worker_id, claim_state, [reproduction], fingerprint)
         payload = judge_pipeline.checkpoint_payload_from_verdict(
             {"worker_id": worker_id, "unit_ids": list(claim_state.unit_ids),
              "primary_unit": unit_id},
@@ -892,7 +1084,10 @@ def settle(verdicts_path: Path) -> int:
         except audit_supervisor.SupervisorError as exc:
             print(f"[judge] ✗ {unit_id}: {exc}")
             rejected += 1
-    print(f"[judge] 收口完成：accepted={accepted} rejected={rejected}")
+    print(
+        f"[judge] 收口完成：accepted={accepted} rejected={rejected} "
+        f"skipped={skipped} duplicates={duplicates}"
+    )
     print(
         "[judge] 规则反哺：risk_tokens+" + str(feedback.get("risk_tokens", 0))
         + " safe_calls候选+" + str(feedback.get("safe_calls_new", 0))
@@ -901,12 +1096,19 @@ def settle(verdicts_path: Path) -> int:
         + " 拒收=" + str(feedback.get("rejected", 0))
     )
     _judge_log("settle_summary", accepted=accepted, rejected=rejected,
-               feedback=feedback)
-    return 0 if rejected == 0 else 1
+               skipped=skipped, duplicates=duplicates, feedback=feedback)
+    # 未落账的裁决必须让宿主看见失败：rc=0 只代表「所有合法裁决都已结算」。
+    return 0 if rejected == 0 and skipped == 0 else 1
 
 
 def _battery_evidence_for(root: Path, claim: Any) -> list[dict[str, Any]]:
-    """从 claim 的 artifact_root 重读电池 evidence（中断恢复用）。"""
+    """从 claim 的 artifact_root 重读电池 evidence（settle 收口用）。
+
+    每条证据的 ``evidence_kind`` 必须原样带回：``_is_coverage_evidence`` 只认
+    behavioral/compile。2026-11-29（5a3943e2）给晋升闸门加了 evidence_kind
+    判定却没同步本函数，此后判读路径的 clean 裁决一律落 unverified（tokcaddy
+    实测 356 条 clean 全部如此）。缺字段的旧产物回 None → fail-closed。
+    """
     evidence: list[dict[str, Any]] = []
     artifact_root = root / claim.artifact_root
     for path in sorted(artifact_root.glob("probe-*.json")):
@@ -920,6 +1122,7 @@ def _battery_evidence_for(root: Path, claim: Any) -> list[dict[str, Any]]:
         status = "passed" if record.get("exit_code") == 0 else "error"
         evidence.append({
             "_unit_id": str(record.get("unit_id") or ""),
+            "evidence_kind": str(record.get("evidence_kind") or "") or None,
             "command": record.get("command") or " ".join(record.get("argv") or []),
             "exit_code": int(record.get("exit_code") or 0),
             "artifact_path": rel,
@@ -1008,6 +1211,12 @@ def settle_dir(path: Path) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv and argv[0] in _RELAY_ENTRY_FLAGS:
+        # 云端判读中继与模型校准（DOC-021 设计项 10/13）自成模块；入口仍在这里，
+        # 外层 round_orchestrator 对 judge 之后的参数原样透传。
+        from core.launch_phases import judge_relay
+
+        return judge_relay.main(argv)
     if "--settle-dir" in argv:
         index = argv.index("--settle-dir")
         if index + 1 >= len(argv):
@@ -1021,11 +1230,23 @@ def main(argv: list[str]) -> int:
             print("用法：bugx engine judge --settle <verdicts.json>")
             return 2
         return settle(Path(argv[index + 1]))
+    lang_wait: float | None = None
+    if "--lang-wait" in argv:
+        index = argv.index("--lang-wait")
+        if index + 1 >= len(argv):
+            print("用法：bugx engine judge --lang-wait <秒数>")
+            return 2
+        try:
+            lang_wait = max(0.0, min(_LANG_WAIT_MAX_SECONDS, float(argv[index + 1])))
+        except ValueError:
+            print(f"用法：bugx engine judge --lang-wait <秒数>（收到 {argv[index + 1]!r}）")
+            return 2
+        argv = argv[:index] + argv[index + 2:]
     count = 8
     for item in argv:
         if str(item).isdigit():
             count = int(item)
-    return collect(count, claim_all=claim_all)
+    return collect(count, claim_all=claim_all, lang_wait=lang_wait)
 
 
 if __name__ == "__main__":  # pragma: no cover

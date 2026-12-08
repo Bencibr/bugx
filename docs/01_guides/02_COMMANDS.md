@@ -3,7 +3,7 @@ title: BugX CLI 命令参考
 audience: Public users
 status: DOCUMENTATION_UNVERIFIED
 source-of-truth: interfaces/cli/bugx_cli/cli.py build_parser and forwarded engine parser
-last-verified: 2026-11-10
+last-verified: 2026-12-08
 ---
 
 # BugX CLI 命令参考
@@ -124,7 +124,7 @@ help 接受可变数量的 COMMAND 词；completion 的值只有 bash、zsh、fi
               [--accept-data-sharing] [--privacy {standard,strict}]
 
 - --root 默认当前目录。
-- 初始化成功时输出项目标准 Skill 路径 `.agents/skills/bugx/SKILL.md`（DOC-004 极简 RAG 架构）。重复初始化保留已有普通文件，`--force` 更新不同内容前备份。路径含符号链接等重解析点，或安装包缺模板时返回错误。
+- 初始化成功时输出项目标准 Skill 路径 `.agents/skills/bugx/SKILL.md`（极简 RAG 架构）。重复初始化保留已有普通文件，`--force` 更新不同内容前备份。路径含符号链接等重解析点，或安装包缺模板时返回错误。
 - 非 TTY 必须显式给出云同步策略，除非 preset 已提供。面向云端使用时，先确认账号和范围。`init --cloud-sync sync` 可能同步 global + project。按全量范围获得授权后再执行。
 - `--force` 刷新静态安装资产。不同内容的项目用户 Skill 会先备份。
 - 初始化可能清理旧项目级 .bugx/core 可执行布局；先确认目标目录。
@@ -328,10 +328,29 @@ Web UI 审计使用同一 Python 环境安装 `bugx-cli[ui]`，再执行 `python
 或缺证据的机器检查返回 2。
 
 `--vision-model <本地模型标签>` 把截图和设计文档正文交给本机 Ollama，返回带截图哈希的设计点评。
+模型可给出归一化 `bbox` 与 `confidence`；低于 `--vision-min-confidence`（默认 0.5）或 bbox
+不覆盖声明 `reflow` 节点时降为 `uncertain`，仍只作 `ADVISORY`。
 `--reference-url <参考地址>` 启用视觉对照，`--visual-mask <CSS 选择器>` 可重复，默认容许
 0.1% 像素差异，可通过 `--visual-max-diff <比例>` 调整。对照结果可随 CSS 修复一同复测。
 `--repair-css tokens.css` 生成 token 补丁预览，附加 `--apply` 后对回环地址执行真实复测并按收据
 保留或回滚。规则、适用边界和样例见 [Web UI 审计卡](../../core/report_engine/web-conformance.md#项目-ui-规则)。
+
+默认还会执行 `target-size`、`text-spacing`、`text-resize`、`forced-colors` 和
+`layout-integrity`；`--breakpoints auto` 从已加载样式表推导真实断点边界，`--browser`
+可切换 Chromium/WebKit/Firefox。持久基线使用 `--baseline-dir <目录>`，首次配合
+`--update-baseline` 写入，之后按 `--baseline-max-diff` 比较。`--crawl --max-pages`
+做有界同源跨页一致性检查，`--fuzz-steps/--fuzz-seed` 做种子化 UI monkey，
+`--ux-signals` 采集 CLS/LCP，`--pseudo-locale` 做文本膨胀溢出，`--no-static` 关闭
+静态 CSS 设计 lint。
+
+    bugx probe ui --root . --url http://127.0.0.1:8080 --journeys \
+      --baseline-dir .bugx-ui-baseline --update-baseline
+    bugx probe ui --root . --url http://127.0.0.1:8080 --journeys \
+      --baseline-dir .bugx-ui-baseline --baseline-max-diff 0.001
+    bugx probe ui --root . --url http://127.0.0.1:8080 --crawl --max-pages 5 \
+      --fuzz-steps 20 --fuzz-seed 7 --ux-signals
+    bugx probe ui --root . --url http://127.0.0.1:8080 --browser webkit \
+      --breakpoints auto --no-static
 
     bugx probe ui --storybook http://127.0.0.1:6006 --list-stories
     bugx probe ui --storybook http://127.0.0.1:6006 --story button--default --journeys --strict
@@ -361,6 +380,29 @@ skill_action 为 list、status、validate、rollback、import、pull；--skill �
     bugx self-audit [--root ROOT] [self_audit_args ...]
 
 其余参数透传自审计入口；不要把 parser 接受参数当成自审计已经完成。
+
+### `bugx blackbox` 黑盒能力
+
+    bugx blackbox <explore|generate|case-run|assert-prepare|assert-ingest|traffic-capture|traffic-replay|surfaces|validate|redteam|report|session-show>
+
+所有写操作必须显式 `--out`。退出码：0 通过、1 发现失败、2 参数/契约错误、3 阻塞或未验证。
+
+    bugx blackbox explore --url http://127.0.0.1:8000/ --observe 0.8 --out .bugx/blackbox/explore --json
+    bugx blackbox generate --plan .bugx/blackbox/explore/plan.json --out .bugx/blackbox/cases
+    bugx blackbox case-run --case .bugx/blackbox/cases/cases/case-001.json --out .bugx/blackbox/run
+    bugx blackbox traffic-capture --url http://127.0.0.1:8000/ --observe 2.0 --out .bugx/blackbox/traffic
+    bugx blackbox traffic-replay --traffic .bugx/blackbox/traffic/traffic.json --out .bugx/blackbox/replay
+    bugx blackbox surfaces --root . --changed src/web/page.tsx --out .bugx/blackbox/surfaces
+    bugx blackbox redteam --plan .bugx/redteam/plan.json --authorization .bugx/redteam/authorization.json --out .bugx/blackbox/redteam
+    bugx blackbox redteam --plan .bugx/redteam/plan.json --authorization .bugx/redteam/authorization.json --execute --acknowledged --out .bugx/blackbox/redteam
+
+边界：探索同源、≤10 页、深度≤2、≤45s；流量回放默认只读（写方法需 `--allow-mutating`）；
+语义断言需宿主回填绑定哈希的裁决（`assert-prepare` → 宿主 → `assert-ingest`）。
+红队默认 dry-run，只有显式 `--execute --acknowledged` 才发包；授权文件必须声明
+`local/staging/test` 环境、目标 origin、GET/HEAD/POST 白名单、身份 env 引用与检查类别；
+破坏性载荷、PUT/PATCH/DELETE、production 环境在契约层拒绝，结论只到候选。
+浏览器取证可用 `--observe` 设置最小观测窗口（explore 0–5s/默认 0.8s；
+traffic-capture 0.5–5s/默认 2s），兜住晚发 XHR 与纯计时器渲染。
 
 ## 7. engine 转发命令
 
@@ -524,7 +566,7 @@ status 在未初始化项目上可以执行有限的只读检查；其他动作�
 |---|---|---|
 | `fix-review` | `fix-review [--ci-detect] [--input JSON] [--duration-seconds N] [--round N] [--signature S] [--summary S] [--context S] [--before S] [--after S] [--diff-ref REF] [--commit-ref REF] [--decision D] [--lifecycle-id ID] [--pattern-id ID] [--finding-fingerprint FP] [--json]` | `--ci-detect` 单独使用时是只读 CI 诊断；普通路径会写入 lesson/incident/runtime 记录。 |
 | `judge` | `judge [COUNT] [--all] [--settle DIR] [--settle-dir DIR]`；数字 `COUNT` 默认 `8` | 进入裁决/结算处理；`--all`、`--settle` 会扩大待处理范围或写入结算结果。 |
-| `findings-confirm` | `findings-confirm [RECIPE] [--recipe RECIPE] [--all-pending] [--reject FP:CLASS:REASON ...] [--defer FP:REASON ...] [--from-verdicts]` | 进入 Finding 确认；`--reject`/`--defer` 可重复；`--defer` 把未终态候选顺延到下一轮（不计命、不阻塞当轮结算，默认 7 天失效，终态候选拒绝顺延）；不是“打印候选”或“模型判断”即完成。 |
+| `findings-confirm` | `findings-confirm [RECIPE] [--recipe RECIPE] [--all-pending] [--reject FP:CLASS:REASON ...] [--defer FP:REASON ...] [--from-verdicts]` | 进入 Finding 确认；`--reject`/`--defer` 可重复；`--defer` 把未终态候选顺延到下一轮（不计命、不阻塞当轮结算，默认 7 天失效，终态候选拒绝顺延）；`--from-verdicts` 接受单个 JSON 或包含 `*.json` 的目录（目录按文件序合并，空目录 rc 2）；不是“打印候选”或“模型判断”即完成。 |
 | `revalidate-candidates` | `revalidate-candidates [--root DIR] [--dry-run] [--json] [--auto-install-deps] [--deps-lock PATH]` | 只生成候选重新验证提案，不自动确认 Finding；非 `--dry-run` 可能写入 `.bugx/state/revalidation-report.json`；依赖安装必须有明确授权和 lock。 |
 | `prompt` | `prompt [--stage {l0,gate,explore,mutate,repair}]` | 只生成阶段提示；没有工具调用、checkpoint 或 receipt，不得当成审计执行。 |
 | `daemon` | `daemon start [--root DIR] [--foreground] [--max-wall-time SEC] [--interval SEC]`; `daemon stop [--root DIR] [--force]`; `daemon status [--root DIR] [--json]`; `daemon attach [--root DIR]` | engine 转发的 `daemon attach` 不接受顶层 `bugx daemon attach` 的 `--lines/-n`；两者不能混用。start/stop 会改变守护进程状态。 |
@@ -636,6 +678,13 @@ BUGX_TELEMETRY_ENABLED=0 bugx telemetry flush  # 只影响当前进程
 | cloud.sensitive_policy | block / redact / allow |
 | cloud.sync_scope_default | all / project / global |
 | cloud.docs_remote_enabled | true / false |
+| cloud.campaign_enabled | true / false（多设备协同挖掘开关，默认 `false`） |
+
+`bugx campaign` 用于多设备协同战役运维：
+
+    bugx campaign status [--root ROOT] [--json]
+    bugx campaign sync [--root ROOT] [--json]
+    bugx campaign release [--root ROOT] [--unit-id ID | --all] [--json]
 
 这些配置写入用户级 cloud config；telemetry.data_sharing=false 还会清理本地 flywheel outbox，并阻断 cloud push/pull。
 
@@ -917,6 +966,14 @@ export 的 parser 默认值为：--cve CVE-2026-9001、--package target-package�
     bugx report serve [common options] [--host HOST] [--port PORT] [--once]
 
 report 裸命令接受 common report args；subcommand 为 formal、visual、both 或 serve。serve 的 host 默认 127.0.0.1、port 默认 8080；--once 只处理一次请求。source=project 读取项目 Supervisor state；source=eval 读取 eval receipt；source=auto 的回退受项目阻塞和 eval 存在条件限制。
+
+serve 的只读视图与过程态接口：
+
+    /?view=projects | workbench | visual | formal | sync | live
+    GET /api/live?since_revision=N&timeline=20
+    GET /api/live/coverage?status=&domain=&module=&offset=0&limit=100&sort=status
+
+`?view=live` 展示运行中 Round、覆盖矩阵、claims/checkpoint 时间线、预算与未会签/阻断原因；固定标注「过程态/未会签」，每 3 秒按 revision 增量轮询，无运行态时显示空态。`since_revision` 等于当前 revision 时返回 `changed=false`。所有 `/api/live*` 与 `?view=live` 数据请求都需要 Bearer / `X-BugX-Token` / HttpOnly Cookie；query token 不接受。过程态只读，不提供 Finding 裁决、补丁或重跑入口。
 
 报告公共选项可写在动作前后。子命令缺省值不会覆盖显式选项，重复指定 `--root` 会报错。
 

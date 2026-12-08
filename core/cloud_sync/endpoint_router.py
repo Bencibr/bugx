@@ -93,6 +93,9 @@ def load_cloud_config(path: str | Path | None = None) -> dict[str, Any]:
     dre = data.get("docs_remote_enabled")
     if isinstance(dre, bool):
         result["docs_remote_enabled"] = dre
+    ce = data.get("campaign_enabled")
+    if isinstance(ce, bool):
+        result["campaign_enabled"] = ce
     # DOC-211：同步内容策略三键；非法值 fail-closed（绝不静默回退默认）。
     for key, vocab in SYNC_POLICY_VOCABS.items():
         raw = data.get(key)
@@ -335,9 +338,12 @@ def set_cloud_base_url(base_url: str, path: str | Path | None = None) -> str:
         dre = raw.get("docs_remote_enabled")
         if isinstance(dre, bool):
             existing["docs_remote_enabled"] = dre
+        ce = raw.get("campaign_enabled")
+        if isinstance(ce, bool):
+            existing["campaign_enabled"] = ce
     payload = {"schema_version": 1, "base_url": normalized}
     for key, value in existing.items():
-        if key in SYNC_POLICY_VOCABS or key in {"disable_version_check", "docs_remote_enabled"}:
+        if key in SYNC_POLICY_VOCABS or key in {"disable_version_check", "docs_remote_enabled", "campaign_enabled"}:
             payload[key] = value
     atomic_write_nofollow(
         p, json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8"),
@@ -359,7 +365,7 @@ def update_cloud_config(updates: dict[str, Any]) -> dict[str, Any]:
     """DOC-211 / DOC-006：raw-read 改写云端配置键（保留未知键，坏值状态可自修复）。"""
     normalized_updates: dict[str, Any] = {}
     for key, value in updates.items():
-        if key == "docs_remote_enabled":
+        if key in {"docs_remote_enabled", "campaign_enabled"}:
             if isinstance(value, bool):
                 normalized_updates[key] = value
             elif isinstance(value, str) and value.strip().lower() in {"true", "false"}:
@@ -370,7 +376,7 @@ def update_cloud_config(updates: dict[str, Any]) -> dict[str, Any]:
         vocab = SYNC_POLICY_VOCABS.get(key)
         if vocab is None:
             raise ValueError(
-                f"不支持的云端配置键: {key}（支持: {'、'.join(sorted(SYNC_POLICY_VOCABS) + ['docs_remote_enabled'])}）")
+                f"不支持的云端配置键: {key}（支持: {'、'.join(sorted(SYNC_POLICY_VOCABS) + ['docs_remote_enabled', 'campaign_enabled'])}）")
         if value not in vocab:
             raise ValueError(f"云端配置 {key} 非法: {value!r}（允许值: {'/'.join(vocab)}）")
         normalized_updates[key] = value

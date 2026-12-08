@@ -1015,62 +1015,62 @@ def save_baseline(findings: list[dict[str, Any]], baseline_path: Path) -> None:
 
 
 def export_to_sarif(scan_res: dict[str, Any]) -> dict[str, Any]:
-    """将扫描结果导出为标准 OASIS SARIF v2.1.0 格式"""
-    results = []
+    """将扫描结果导出为标准 OASIS SARIF v2.1.0 格式（复用 sarif_common SSOT）"""
+    from core.infra import sarif_common
+
+    results: list[dict[str, Any]] = []
     rules_map: dict[str, dict[str, Any]] = {}
 
     for f in scan_res.get("findings", []):
-        rule_id = f.get("rule_id", "BUGX-RULE")
+        rule_id = str(f.get("rule_id") or "BUGX-RULE")
+        norm_cwe = sarif_common.normalize_cwe(f.get("cwe"))
         if rule_id not in rules_map:
-            rules_map[rule_id] = {
-                "id": rule_id,
-                "name": f.get("name", rule_id),
-                "shortDescription": {"text": f.get("name", rule_id)},
-                "fullDescription": {"text": f.get("message", "")},
-                "help": {"text": f.get("remediation", f.get("recommendation", ""))},
-                "properties": {
-                    "cwe": f.get("cwe", "CWE-Unknown"),
-                    "category": f.get("category", "security"),
-                }
-            }
+            rules_map[rule_id] = sarif_common.build_rule_entry(
+                rule_id,
+                name=str(f.get("name") or rule_id),
+                short_description=str(f.get("name") or rule_id),
+                full_description=str(f.get("message") or ""),
+                help_text=str(f.get("remediation") or f.get("recommendation") or ""),
+                cwe=norm_cwe,
+                category=str(f.get("category") or "security"),
+                severity=f.get("severity", "medium"),
+            )
 
-        level = "warning"
-        sev = f.get("severity", "medium").lower()
-        if sev in {"critical", "high"}:
-            level = "error"
-        elif sev == "low":
-            level = "note"
-
-        results.append({
+        raw_line = f.get("line", 1)
+        line_val = raw_line if isinstance(raw_line, int) and not isinstance(raw_line, bool) and raw_line >= 1 else 1
+        raw_col = f.get("col", 0)
+        col_val = (
+            max(1, raw_col + 1)
+            if isinstance(raw_col, int) and not isinstance(raw_col, bool) and raw_col >= 0
+            else 1
+        )
+        phys = sarif_common.build_physical_location(
+            f.get("file", ""),
+            line=line_val,
+            col=col_val,
+            snippet=f.get("evidence", ""),
+        )
+        result_entry: dict[str, Any] = {
             "ruleId": rule_id,
-            "level": level,
-            "message": {"text": f.get("message", "")},
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {"uri": f.get("file", "")},
-                    "region": {
-                        "startLine": f.get("line", 1),
-                        "startColumn": f.get("col", 1) + 1,
-                        "snippet": {"text": f.get("evidence", "")}
-                    }
-                }
-            }]
-        })
+            "level": sarif_common.sarif_level(f.get("severity", "medium")),
+            "message": {"text": str(f.get("message") or "")},
+            "locations": [{"physicalLocation": phys}],
+        }
+        if norm_cwe:
+            result_entry["properties"] = {"cwe": norm_cwe}
+        flow_steps = f.get("flow_steps") or f.get("code_flows")
+        if isinstance(flow_steps, list) and flow_steps:
+            code_flows = sarif_common.build_code_flows(flow_steps, min_steps=1)
+            if code_flows:
+                result_entry["codeFlows"] = code_flows
+        results.append(result_entry)
 
-    return {
-        "$schema": "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "BugX-SAST",
-                    "informationUri": "https://bugx.dev",
-                    "rules": list(rules_map.values()),
-                }
-            },
-            "results": results,
-        }]
-    }
+    return sarif_common.build_sarif_document(
+        tool_name="BugX-SAST",
+        information_uri="https://bugx.dev",
+        rules=list(rules_map.values()),
+        results=results,
+    )
 
 
 def _cwe_head(value: Any) -> str:

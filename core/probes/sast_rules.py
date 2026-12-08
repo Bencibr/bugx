@@ -761,6 +761,14 @@ def _first_positional_arg(text: str) -> str:
     return _split_top_level(text, ",")[0].strip()
 
 
+def _sql_positional_arg(text: str, *, callee: str = "", lang: str = "") -> str:
+    """提取 SQL 文本所在的实参：PHP ``mysqli_query($link, $query)`` 在第 2 参，其余在第 1 参。"""
+    parts = _split_top_level(text, ",")
+    if lang == "php" and callee.endswith("mysqli_query") and len(parts) >= 2:
+        return parts[1].strip()
+    return parts[0].strip()
+
+
 _BARE_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -1050,8 +1058,12 @@ class SASTRuleMatcher:
                 # 都不是注入——判据作用在整段实参文本上会把参数化查询报成
                 # critical SQL 注入（实测仓库自身 4 条）。
                 if rule.category == "sql-injection":
-                    analysis_raw = _first_positional_arg(call.args_raw or "")
-                    analysis_resolved = _first_positional_arg(resolved_args or "")
+                    analysis_raw = _sql_positional_arg(
+                        call.args_raw or "", callee=normalized_callee, lang=lang,
+                    )
+                    analysis_resolved = _sql_positional_arg(
+                        resolved_args or "", callee=normalized_callee, lang=lang,
+                    )
                     concat = _sql_text_dynamic(analysis_raw, analysis_resolved)
                 else:
                     analysis_raw = call.args_raw or ""

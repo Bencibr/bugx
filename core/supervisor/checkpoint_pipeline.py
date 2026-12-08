@@ -33,6 +33,8 @@ from .supervisor_models import (
     MAX_FINDING_FIELD_LENGTH,
     MAX_FINDING_FINGERPRINT_LENGTH,
     MAX_FINDINGS_PER_CHECKPOINT,
+    MAX_CHECKPOINT_PAYLOAD_BYTES,
+    MAX_FINDING_PAYLOAD_BYTES,
     MAX_ARTIFACT_BYTES,
     ARTIFACT_HASH_CHUNK_BYTES,
     MAX_SIGNATURE_LENGTH,
@@ -365,6 +367,137 @@ def _reconcile_staged_evidence(target: Path) -> None:
         candidate.unlink()
 
 
+def checkpoint_payload_document(
+    *,
+    findings: Sequence[Mapping[str, object]],
+    coverage: Mapping[str, str],
+    evidence: Mapping[str, Mapping[str, object]],
+    notes: Mapping[str, str],
+    signatures: Sequence[str],
+    suggested_modules: Sequence[str],
+    life_delta: float,
+) -> dict[str, object]:
+    """DOC-017：checkpoint 摘要与字节预算共用的唯一序列化文档。"""
+    return {
+        "findings": [dict(item) for item in findings],
+        "coverage": dict(coverage),
+        "evidence": {key: dict(value) for key, value in evidence.items()},
+        "notes": dict(notes),
+        "signatures": list(signatures),
+        "suggested_modules": list(suggested_modules),
+        "life_delta": float(life_delta),
+    }
+
+
+def checkpoint_payload_byte_size(
+    *,
+    findings: Sequence[Mapping[str, object]],
+    coverage: Mapping[str, str],
+    evidence: Mapping[str, Mapping[str, object]],
+    notes: Mapping[str, str],
+    signatures: Sequence[str],
+    suggested_modules: Sequence[str],
+    life_delta: float,
+) -> int:
+    """返回与 digest 同源的 canonical JSON 字节数（UTF-8）。"""
+    document = checkpoint_payload_document(
+        findings=findings,
+        coverage=coverage,
+        evidence=evidence,
+        notes=notes,
+        signatures=signatures,
+        suggested_modules=suggested_modules,
+        life_delta=life_delta,
+    )
+    return len(canonical_json(document))
+
+
+_PAYLOAD_REMEDIATION = (
+    "把长正文/大数组写入 claim.artifact_root 下的证据文件，并在 "
+    "evidence_bundle.artifacts 用 {path, sha256} 引用；或压缩 finding 字段。"
+    "worker 侧的 confirmation 大块可以移除——宿主 verify_finding 会用两条独立"
+    "正例 + 负对照重建权威确认。claim 提交后不能再提交第二个 checkpoint，"
+    "不要尝试拆包。"
+)
+
+
+def assert_checkpoint_payload_within_limits(
+    *,
+    findings: Sequence[Mapping[str, object]],
+    coverage: Mapping[str, str],
+    evidence: Mapping[str, Mapping[str, object]],
+    notes: Mapping[str, str],
+    signatures: Sequence[str],
+    suggested_modules: Sequence[str],
+    life_delta: float,
+) -> int:
+    """DOC-017：在核心摄入边界执行单条 finding 与整包字节预算。
+
+    返回整包 canonical JSON 字节数（供 checkpoint_submitted 事件观测）。
+    失败时抛 InvalidCheckpoint，并挂 payload_feedback 供 MCP 结构化回传。
+    """
+    largest_key: str | None = None
+    largest_bytes = 0
+    try:
+        for item in findings:
+            raw = canonical_json(dict(item))
+            if len(raw) > largest_bytes:
+                largest_bytes = len(raw)
+                largest_key = str(
+                    item.get("fingerprint") or item.get("id") or "<unnamed>"
+                )
+        total_bytes = checkpoint_payload_byte_size(
+            findings=findings,
+            coverage=coverage,
+            evidence=evidence,
+            notes=notes,
+            signatures=signatures,
+            suggested_modules=suggested_modules,
+            life_delta=life_delta,
+        )
+    except (TypeError, ValueError) as exc:
+        error = InvalidCheckpoint(
+            f"checkpoint payload 不可序列化: {type(exc).__name__}"
+        )
+        error.payload_feedback = {
+            "limit_bytes": MAX_CHECKPOINT_PAYLOAD_BYTES,
+            "actual_bytes": None,
+            "largest_finding": None,
+            "next_action": "RETRY_WITH_SMALLER_PAYLOAD_AND_FRESH_REVISION",
+            "remediation": "payload 含不可序列化的值/NaN；请改用 JSON 兼容类型后重试。",
+        }
+        raise error from None
+
+    if largest_bytes > MAX_FINDING_PAYLOAD_BYTES:
+        error = InvalidCheckpoint(
+            f"findings[{largest_key}] 序列化 {largest_bytes} 字节 > "
+            f"{MAX_FINDING_PAYLOAD_BYTES} 字节上限"
+        )
+        error.payload_feedback = {
+            "limit_bytes": MAX_FINDING_PAYLOAD_BYTES,
+            "actual_bytes": largest_bytes,
+            "largest_finding": largest_key,
+            "next_action": "RETRY_WITH_SMALLER_PAYLOAD_AND_FRESH_REVISION",
+            "remediation": _PAYLOAD_REMEDIATION,
+        }
+        raise error
+
+    if total_bytes > MAX_CHECKPOINT_PAYLOAD_BYTES:
+        error = InvalidCheckpoint(
+            f"checkpoint payload 序列化 {total_bytes} 字节 > "
+            f"{MAX_CHECKPOINT_PAYLOAD_BYTES} 字节上限"
+        )
+        error.payload_feedback = {
+            "limit_bytes": MAX_CHECKPOINT_PAYLOAD_BYTES,
+            "actual_bytes": total_bytes,
+            "largest_finding": largest_key,
+            "next_action": "RETRY_WITH_SMALLER_PAYLOAD_AND_FRESH_REVISION",
+            "remediation": _PAYLOAD_REMEDIATION,
+        }
+        raise error
+    return total_bytes
+
+
 def checkpoint_payload_digest(
     *,
     findings: Sequence[Mapping[str, object]],
@@ -376,15 +509,15 @@ def checkpoint_payload_digest(
     life_delta: float,
 ) -> str:
     """Digest the normalized checkpoint payload for retry/fencing checks."""
-    payload = {
-        "findings": [dict(item) for item in findings],
-        "coverage": dict(coverage),
-        "evidence": {key: dict(value) for key, value in evidence.items()},
-        "notes": dict(notes),
-        "signatures": list(signatures),
-        "suggested_modules": list(suggested_modules),
-        "life_delta": float(life_delta),
-    }
+    payload = checkpoint_payload_document(
+        findings=findings,
+        coverage=coverage,
+        evidence=evidence,
+        notes=notes,
+        signatures=signatures,
+        suggested_modules=suggested_modules,
+        life_delta=life_delta,
+    )
     return hashlib.sha256(canonical_json(payload)).hexdigest()
 
 

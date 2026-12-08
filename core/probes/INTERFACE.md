@@ -46,9 +46,14 @@ The CLI registry exposes `bugx probe ui` through `ui_audit.py:main`. Rules are l
 `ui_contract.py`. `ui_accessibility.py` runs axe-core and keyboard steps,
 `ui_evidence.py` verifies receipts, and `ui_visual_diff.py` compares reference captures.
 `ui_storybook.py` resolves a deployed index and preview, and `ui_tokens.py` loads mapped
-CSS values from project token JSON.
+CSS values from project token JSON. `ui_discovery.py` derives boundary viewports from the
+loaded stylesheets and bounds same-origin routes; `ui_baseline.py` persists screenshot and
+ARIA baselines; `ui_static.py` reports CSS design-system drift; `ui_fuzz.py` runs a seeded
+monkey session; `ui_signals.py` collects CLS/LCP/long-task signals.
 Browser measurements, model review and token repair remain internal to the CLI
-implementation. Input, receipt and exit contracts are specified in
+implementation. The manifest schema is `bugx.ui-audit.v4`; dynamic evidence adds
+`target-size`, `text-spacing`, `text-resize`, `forced-colors` and `layout-integrity`.
+Input, receipt and exit contracts are specified in
 `core/report_engine/web-conformance.md`.
 
 Refer to `SPEC.md` for architectural context, event topologies, and failure domain mappings.

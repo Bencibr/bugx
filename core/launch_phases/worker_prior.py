@@ -222,6 +222,15 @@ def prior_runtime_scan(root: Path, revision: str) -> dict[str, Any]:
 _PRIOR_READ_CACHE: dict[tuple[str, str, str], dict[str, Any]] = {}
 
 
+def prior_ref(unit: str) -> str:
+    """DOC-017：完整先验包的唯一项目相对路径。
+
+    任务包与页脚都引用本函数，禁止在调用方重复拼接 sha256 片段。
+    """
+    digest = hashlib.sha256(str(unit).encode("utf-8")).hexdigest()[:16]
+    return f".bugx/state/priors/{digest}.json"
+
+
 def cached_unit_prior(
     project_root: Path, unit: str, revision: str,
 ) -> dict[str, Any] | None:
@@ -239,8 +248,7 @@ def cached_unit_prior(
     hit = _PRIOR_READ_CACHE.get(cache_key)
     if hit is not None:
         return hit
-    digest = hashlib.sha256(str(unit).encode("utf-8")).hexdigest()[:16]
-    path = project_root / ".bugx" / "state" / "priors" / f"{digest}.json"
+    path = project_root / prior_ref(unit)
     if not path.is_file():
         return None
     try:
@@ -453,8 +461,7 @@ def build_unit_prior(unit: str, root: Path | None = None) -> dict[str, Any]:
     payload["items"].append({"source": "knowledge", "status": "on-demand", "items": []})
     try:
         import core.secure_atomic as secure_atomic
-        digest = hashlib.sha256(str(unit).encode("utf-8")).hexdigest()[:16]
-        prior_path = project_root / ".bugx" / "state" / "priors" / f"{digest}.json"
+        prior_path = project_root / prior_ref(unit)
         secure_atomic.atomic_write_json(prior_path, payload, mode=0o600, parent_mode=0o700)
     except (OSError, TypeError, ValueError):
         pass
@@ -505,7 +512,7 @@ def recommend_blackbox_tools(unit: str, *, targeted_ctx: str = "", tier: str | N
     )
     if any(n in normalized for n in input_needles):
         recommendations.append(
-            "- 推荐黑盒工具：命中输入解析面，建议调用 MCP bugx_fuzz_input(cmd=\"...\", input_content=\"...\", iterations=30) 实施变异模糊测试"
+            "- 推荐黑盒工具：命中输入解析面，建议调用 MCP bugx_blackbox_run(capability=\"fuzz\", params={\"cmd\": \"...{input}\", \"input_content\": \"...\", \"count\": 30}) 实施变异模糊测试"
         )
 
     # 2. 并发时序、数据竞态与死锁扰动
@@ -515,7 +522,7 @@ def recommend_blackbox_tools(unit: str, *, targeted_ctx: str = "", tier: str | N
     )
     if any(n in normalized for n in concurrency_needles):
         recommendations.append(
-            "- 推荐黑盒工具：命中并发时序面，建议调用 MCP bugx_fuzz_concurrency(target_cmd=[\"...\"], threads=8) 实施微秒级时序抖动压测"
+            "- 推荐黑盒工具：命中并发时序面，建议调用 MCP bugx_blackbox_run(capability=\"fuzz_concurrency\", params={\"cmd\": \"...\", \"threads\": 8}) 实施微秒级时序抖动压测"
         )
 
     # 3. 状态机流转与越权反常序
@@ -525,7 +532,7 @@ def recommend_blackbox_tools(unit: str, *, targeted_ctx: str = "", tier: str | N
     )
     if any(n in normalized for n in state_needles):
         recommendations.append(
-            "- 推荐黑盒工具：命中状态流转面，建议调用 MCP bugx_fuzz_stateful(transitions=[...]) 推演跳步/重入逻辑漏洞"
+            "- 推荐黑盒工具：命中状态流转面，建议调用 MCP bugx_blackbox_run(capability=\"fuzz_stateful\", params={\"transitions\": [...]}) 推演跳步/重入逻辑漏洞"
         )
 
     selected = recommendations[:2]
@@ -533,30 +540,96 @@ def recommend_blackbox_tools(unit: str, *, targeted_ctx: str = "", tier: str | N
     # 4. 深度复验或未命中前述特征时，补充确定性双跑裁决指引
     if tier == "deep" or not selected:
         selected.append(
-            "- 推荐裁决工具：提交 Finding 前建议调用 MCP bugx_verify_differential_poc(command_template=\"...\", poc_input=\"...\") 验证确定性双跑"
+            "- 推荐裁决工具：提交 Finding 前建议调用 MCP bugx_blackbox_run(capability=\"differential_verify\", params={\"command_template\": \"...\", \"poc_input\": \"...\"}) 验证确定性双跑"
         )
 
     return selected[:2]
 
 
-def render_unit_prior(payload: dict[str, Any]) -> str:
-    lines = [
+def render_unit_prior(
+    payload: dict[str, Any],
+    *,
+    ref: str | None = None,
+) -> str:
+    """Render a bounded prior package with an auditable omission footer.
+
+    DOC-017：按整行装预算，页脚必须给出省略计数与完整包引用；不再只写
+    ``[先验已截断]``。调用方可用 ``ref=""`` 表示落盘失败（输出 unavailable）。
+    """
+    unit_id = str(payload.get("unit_id") or "")
+    if ref is None and unit_id:
+        ref = prior_ref(unit_id)
+    ref_text = ref or "unavailable"
+
+    header = [
         "【机器先验（待核实，非结论）】",
         f"schema={payload.get('prior_schema_version')} revision={payload.get('source_revision')} unit={payload.get('unit_id')}",
     ]
-    for group in payload.get("items", []):
+    instruction = "处置每条先验：verified / refuted / not-tested；证伪也要记录，禁止直接确认。"
+
+    # (text, group_index, row_index, row_text_was_truncated)
+    entries: list[tuple[str, int, int | None, bool]] = []
+    group_rows_total: dict[int, int] = {}
+    total_rows = 0
+    for group_index, group in enumerate(payload.get("items", [])):
         if not isinstance(group, dict):
             continue
         source = str(group.get("source") or "unknown")
         status = str(group.get("status") or "empty")
         rows = group.get("items") if isinstance(group.get("items"), list) else []
-        lines.append(f"- {source}: {status}")
-        for row in rows[:3]:
-            text = re.sub(r"[\x00-\x1f\x7f]+", " ", json.dumps(row, ensure_ascii=False, sort_keys=True, default=str))
-            lines.append(f"  {text[:420]}")
-    lines.append("处置每条先验：verified / refuted / not-tested；证伪也要记录，禁止直接确认。")
-    text = "\n".join(lines)
-    return text[:_PRIOR_CHAR_BUDGET] + ("\n[先验已截断]" if len(text) > _PRIOR_CHAR_BUDGET else "")
+        group_rows_total[group_index] = len(rows)
+        total_rows += len(rows)
+        entries.append((f"- {source}: {status}", group_index, None, False))
+        for row_index, row in enumerate(rows[:3]):
+            text = re.sub(
+                r"[\x00-\x1f\x7f]+", " ",
+                json.dumps(row, ensure_ascii=False, sort_keys=True, default=str),
+            )
+            entries.append(
+                (f"  {text[:420]}", group_index, row_index, len(text) > 420)
+            )
+
+    header_text = "\n".join(header)
+    # 预留省略页脚（计数 + full_ref），保证整段仍落在 PRIOR_CHAR_BUDGET 内。
+    budget = (
+        _PRIOR_CHAR_BUDGET
+        - len(header_text)
+        - len(instruction)
+        - 160
+        - 2
+    )
+    budget = max(200, budget)
+    kept: list[str] = []
+    kept_rows: set[tuple[int, int]] = set()
+    truncated_rows = 0
+    used = 0
+    for text, group_index, row_index, row_truncated in entries:
+        extra = len(text) + (1 if kept else 0)
+        if used + extra > budget:
+            break
+        kept.append(text)
+        used += extra
+        if row_index is not None:
+            kept_rows.add((group_index, row_index))
+            if row_truncated:
+                truncated_rows += 1
+
+    omitted_rows = total_rows - len(kept_rows)
+    kept_group_ids = {group_index for group_index, _ in kept_rows}
+    omitted_groups = sum(
+        1 for group_index, count in group_rows_total.items()
+        if count > 0 and group_index not in kept_group_ids
+    )
+    lines = header + kept + [instruction]
+    if omitted_rows or omitted_groups or truncated_rows:
+        lines.append(
+            f"[先验已截断：保留 {len(kept_rows)}/{total_rows} 行；"
+            f"省略 {omitted_groups} 组/{omitted_rows} 行；"
+            f"行内截断 {truncated_rows} 行；完整包见 {ref_text}]"
+        )
+    else:
+        lines.append(f"完整包：{ref_text}")
+    return "\n".join(lines)
 
 
 def knowledge_route_hint(unit: str) -> tuple[str, str]:

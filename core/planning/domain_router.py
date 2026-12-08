@@ -15,6 +15,8 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Sequence
 
+from core.probes.capability_catalog import capabilities_for_form
+
 
 class DomainSpecializedRouter:
     """DOC-248: 领域专精路由器，在本地内存 <0.1ms 完成确定性分派。"""
@@ -109,35 +111,35 @@ class DomainSpecializedRouter:
         # 1. 优先按文件路径特征精确匹配 (Path-first specificity)
         # A. 微信/支付宝小程序
         if any(kw in lowered for kw in ("miniprogram", ".wxml", ".wxss", "app.json", "cloudfunctions")):
-            return "miniprogram", ("miniprogram_probe",)
+            return "miniprogram", capabilities_for_form("miniprogram")
 
         # B. 移动端 (Android vs iOS)
         if any(kw in lowered for kw in ("android", "apk", "manifest.xml", ".kt", "gradle")):
-            return "mobile_android", ("android_probe",)
+            return "mobile_android", capabilities_for_form("mobile_android")
         if any(kw in lowered for kw in ("ios", ".swift", "info.plist", "macho", "xcode")):
             # 路由到 probe_registry 真实注册名 ios_binary（ios_binary_probe.py），
             # 不再产出幽灵名 ios_probe（该名在任何注册表/CLI 中均不存在）。
-            return "mobile_ios", ("ios_binary",)
+            return "mobile_ios", capabilities_for_form("mobile_ios")
 
         # C. Web 动态端点与前端页面
         if any(kw in lowered for kw in ("web", "front", "html", "page", "route", "view")):
-            return "web", ("web_dynamic_probe",)
+            return "web", capabilities_for_form("web")
 
         # D. 嵌入式 / 二进制 / CLI
         if any(ext in lowered for kw in ("binary", "embedded") for ext in (".c", ".cpp", ".cc", ".rs", ".h")) or any(ext in lowered for ext in (".c", ".cpp", ".cc", ".rs", ".h")):
-            return "binary", ("binary_probe",)
+            return "binary", capabilities_for_form("binary")
 
         # 2. 文件路径未命中具体形态时，回退至项目级 Profile 特征
         if "miniprogram" in frameworks:
-            return "miniprogram", ("miniprogram_probe",)
+            return "miniprogram", capabilities_for_form("miniprogram")
         if "android" in frameworks or "mobile" in forms:
-            return "mobile_android", ("android_probe",)
+            return "mobile_android", capabilities_for_form("mobile_android")
         if "ios" in frameworks:
-            return "mobile_ios", ("ios_binary",)
+            return "mobile_ios", capabilities_for_form("mobile_ios")
         if "web" in forms or "ui" in surfaces:
-            return "web", ("web_dynamic_probe",)
+            return "web", capabilities_for_form("web")
         if "embedded" in forms:
-            return "binary", ("binary_probe",)
+            return "binary", capabilities_for_form("binary")
 
         # 3. 默认后端纯逻辑
         return "backend", ()

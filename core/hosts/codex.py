@@ -127,6 +127,7 @@ def _writable_state_dirs() -> list[Path]:
     candidates = (
         home / ".bugx" / "mcp-runtime",
         home / ".bugx" / "logs",
+        home / ".cache" / "codebase-memory-mcp",
         home / ".semgrep",
         home / ".cache" / "semgrep",
     )
@@ -228,15 +229,20 @@ def _disable_mcp_options(servers: object) -> list[str]:
 
 
 def recon_scout_command(
-    root: Path, prompt: str, inventory: object | None = None,
+    root: Path,
+    prompt: str,
+    inventory: object | None = None,
+    model: str | None = None,
 ) -> list[str]:
     """Context-only Scout; no global config writes, model/effort remain intact.
 
     ``inventory`` 由引擎按 ``_scout_inventory_command`` 读取后传入；未提供时
     （例如清单查询失败）不追加禁用项，侦察仍在 read-only 沙箱内执行。
     """
+    model_args = ["-m", model] if model else []
     return [
         "codex", "exec", "--json", "--ephemeral", "--sandbox", "read-only",
+        *model_args,
         *_SCOUT_FEATURE_OPTIONS, *_disable_mcp_options(inventory), "-C", str(root),
         ("This is a semantic-review subroutine called by the active audit Agent, not a request to launch that Agent. "
          "The caller owns every user gate, lifecycle transition and Worker dispatch. "
@@ -260,8 +266,8 @@ def _autonomous_mcp_options() -> list[str]:
             "-c", f'{prefix}.args=["mcp","serve","--root",".","--role","{role}"]',
         ])
     options.extend([
-        "-c", 'mcp_servers.bugx-docs.command="bugx"',
-        "-c", 'mcp_servers.bugx-docs.args=["mcp","docs","serve","--root",".","--db",".bugx/knowledge/docs.sqlite3"]',
+        "-c", 'mcp_servers.bugx-cloud.command="bugx"',
+        "-c", 'mcp_servers.bugx-cloud.args=["mcp","docs","serve","--root",".","--db",".bugx/knowledge/docs.sqlite3"]',
     ])
     return options
 
@@ -517,7 +523,7 @@ def ensure_project_trust(root: Path) -> dict[str, object]:
 #: 全局 MCP 条目（用户级 ``$CODEX_HOME/config.toml``）：``--root .`` 相对绑定
 #: ——Codex 以项目 cwd 派发 stdio MCP，任意项目内启动即绑定该项目；引擎侧
 #: root 自愈（``_resolve_serve_root``）兜底 cwd 非 BugX 项目的场景（结构化
-#: INITIALIZATION_REQUIRED，提示按需安装）。``bugx-docs`` 的 ``--db`` 同理按
+#: INITIALIZATION_REQUIRED，提示按需安装）。``bugx-cloud`` 的 ``--db`` 同理按
 #: 项目相对路径解析。
 _GLOBAL_MCP_SERVERS: dict[str, dict[str, object]] = {
     "bugx-supervisor": {
@@ -919,8 +925,8 @@ PLUGIN = HostPlugin(
         mcp_health=_mcp_health,
         host_surface="tui",
         # Recon Scout：一次性只读语义复核（见 ``recon_scout_command``）。
-        recon_scout_argv=lambda root, prompt_text, _prompt_file, inventory=None: (
-            recon_scout_command(root, prompt_text, inventory)
+        recon_scout_argv=lambda root, prompt_text, _prompt_file, inventory=None, model=None: (
+            recon_scout_command(root, prompt_text, inventory, model=model)
         ),
         # 侦察前先向 CLI 查有效 MCP 清单，逐个 -c enabled=false；执行留在引擎侧
         # （插件不得 import subprocess），这里只声明命令与结果键。

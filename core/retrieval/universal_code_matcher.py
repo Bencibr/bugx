@@ -99,6 +99,7 @@ _CONCAT_PATTERNS = (
     r"\bString\.format\b",  # Java / Python
     r"`[^`]*\$\{",          # JS/TS 模板字面量插值
     r'(?:^|[^\w])[fF]["\']',  # Python f-string 前缀（折叠后保留）
+    r'"(?:\\.|[^"\\\n])*\$[A-Za-z_{]',  # PHP/Shell 双引号变量插值
 )
 
 _STRING_LITERAL_RE = re.compile(
@@ -108,20 +109,22 @@ _STRING_LITERAL_RE = re.compile(
     r"|'(?:\\.|[^'\\\n])*'"
     r"|`(?:\\.|[^`\\])*`"
 )
+_PHP_DOT_CONCAT_RE = re.compile(r'""\s*\.\s*[A-Za-z_$]|[A-Za-z_$\]]\s*\.\s*""')
 
 
 def detect_string_concat(text: str) -> bool:
     """判断一段实参文本是否包含字符串动态构造。
 
-    先剥离字符串字面量再找 ``+``：SQL 语句里 ``attempts = attempts + 1`` 这类
-    **字面量内部的算术加号**不是拼接，把它算进去会让每一条参数化查询都变成
-    SQL 注入（实测仓库自身因此产出 30+ 条 critical 假阳性）。
+    先剥离字符串字面量再找 ``+`` 或 PHP ``.`` 字面量拼接：SQL 语句里
+    ``attempts = attempts + 1`` 这类**字面量内部的算术加号**以及对象属性访问
+    ``obj.prop`` 都不是拼接，把它算进去会产生假阳性。
     """
     if not text:
         return False
     if any(re.search(pat, text) for pat in _CONCAT_PATTERNS):
         return True
-    return "+" in _STRING_LITERAL_RE.sub('""', text)
+    stripped = _STRING_LITERAL_RE.sub('""', text)
+    return "+" in stripped or bool(_PHP_DOT_CONCAT_RE.search(stripped))
 
 
 @dataclass

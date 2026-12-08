@@ -1,6 +1,6 @@
 # BugX Planning & Slicing Engine (能力规划、领域路由、代码切片与仲裁流水线)
 
-> **版本契约**: `0.1.20` | **所属分层**: `Layer 2: 分析、切片与探测引擎`
+> **版本契约**: `0.1.22` | **所属分层**: `Layer 2: 分析、切片与探测引擎`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 物理条目索引覆盖)
 
@@ -33,6 +33,7 @@ core/planning/
 ├── 4. 仲裁流水线、沙箱与单元契约 (Adjudication & Sandboxes)
 │   ├── intent_adjudicator.py    # 业务正当设计 vs 真实缺陷意图裁决器，生成反事实断言
 │   ├── judge_pipeline.py        # 漏洞判定仲裁流水线，多维电池证据定案
+│   ├── language_battery.py      # 按语言分派的编译证据电池（TS/JS、Rust 的 compile 证据）
 │   ├── target_sandbox_manager.py # 被测目标受控执行沙箱与快照管理器
 │   └── unit_kind.py             # 逻辑单元类型分类枚举与单一来源契约
 │
@@ -68,6 +69,7 @@ flowchart TD
     subgraph Adjudication["4. 仲裁流水线与执行靶场"]
         IA["intent_adjudicator.py<br/>业务正当设计 vs 真实缺陷意图裁决"]
         JP["judge_pipeline.py<br/>多维判读电池与缺陷成立性定案流水线"]
+        LB["language_battery.py<br/>按语言分派的编译证据电池（compile 证据）"]
         TSM["target_sandbox_manager.py<br/>被测目标受控执行沙箱与快照回滚"]
         UK["unit_kind.py<br/>逻辑单元类型分类枚举与单一来源契约"]
     end
@@ -92,9 +94,11 @@ flowchart TD
 | `impact_pruner.py` | 影响面剪枝 | 结合 Git Diff 剪枝无关模块与调用链，实现精准最小覆盖分析 |
 | `intent_adjudicator.py` | 意图裁决器 | 裁决代码异常是正当业务设计还是真实安全缺陷，提供反事实断言 |
 | `judge_pipeline.py` | 裁决流水线 | 漏洞判定仲裁流水线，综合多维电池证据判定缺陷成立性 |
+| `language_battery.py` | 编译证据电池 | 按语言分派：每个工具链一次项目级 `tsc --noEmit` / `cargo check --offline --locked`，按诊断归属扇出 compile 证据；未被编译器处理的文件不产证据 |
 | `logic_analysis.py` | 业务逻辑分析 | 分析业务状态机流转与执行拓扑，推导越权、未授权与逻辑绕过缺陷 |
 | `prompt_harness.py` | 提示词脚手架 | 动态组合审计目标、代码切片与攻防规则的 Prompt 2.0 组装器 |
 | `source_inspector.py` | 源码探针 | 轻量级源码结构化探测与上下文精准切片提取器 |
+| `surface_selector.py` | 测试选面 | 按变更路径与行为图推导 UI/API/安全等测试面优先级（DOC-018） |
 | `spec_harvester.py` | 规格采集 | 自动分析代码与注释，提取业务设计规格与隐式契约 |
 | `target_sandbox_manager.py` | 沙箱管理 | 为被测目标创建并隔离受控执行工作树沙箱与快照管理器 |
 | `suite_capability_verifier.py` | 能力验证器 | 验证当前测试套件对核心业务特性的语义变异与覆盖完备性 |
@@ -155,5 +159,5 @@ else:
 
 1. **零冗余别名 (No Legacy Aliases)**：遵循 `AGENTS.md` 规范，不保留向后兼容别名；所有调用方必须统一重定向至 `core.planning`。
 2. **单一事实来源 (Single Source of Truth)**：`unit_kind.py` 为全系统内部/业务单元前缀判定提供唯一来源，杜绝字面量硬编码。
-3. **确定性证据定案 (Deterministic Verdict)**：`judge_pipeline.py` 与 `intent_adjudicator.py` 必须以机器实测证据或反事实断言为准，禁止口头自证与假性放行。judge artifact/checkpoint evidence 显式区分 `behavioral` 与 `introspection`；只有 behavioral 通过证据或绑定 Finding 的 behavioral 失败复现可晋升 `covered`，符号审视与缺分类证据保持 `unverified`。
+3. **确定性证据定案 (Deterministic Verdict)**：`judge_pipeline.py` 与 `intent_adjudicator.py` 必须以机器实测证据或反事实断言为准，禁止口头自证与假性放行。judge artifact/checkpoint evidence 显式区分 `behavioral`、`compile` 与 `introspection`；只有 behavioral/compile 通过证据或绑定 Finding 的 behavioral 失败复现可晋升 `covered`，符号审视与缺分类证据保持 `unverified`。
 4. **单向依赖规约**：Planning 属于 Layer 2 分析层，严禁反向引入 Layer 5 宿主交互或 WebUI 代码。

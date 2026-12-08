@@ -3,7 +3,7 @@ title: BugX 用户使用指南
 audience: Public users
 status: DOCUMENTATION_UNVERIFIED
 source-of-truth: Current CLI parser and implementation
-last-verified: 2026-11-10
+last-verified: 2026-12-08
 ---
 
 # BugX 用户使用指南
@@ -14,15 +14,15 @@ BugX 是面向 AI 辅助开发的证据驱动代码审计与缺陷挖掘工具�
 
 ## 0. 使用总览与流程图
 
-1. 安装 CLI，在目标仓库确认项目根和要接入的 AI 宿主。
+1. 安装 CLI（或直接从各宿主官方插件市场安装插件后由 `npx bugx-cli` 与独立 Python 自动自愈），确认项目根与目标 AI 宿主。
 2. 登录 BugX 云账号，确认分享范围和敏感数据策略，初始化项目并验证首次同步。
 3. 安装宿主入口并重启会话，检查 MCP 和模型凭据，然后发起代码审查。
 4. 跟踪覆盖率、发现项和验证证据，按授权修复并复验，再查看收尾报告。
 5. 同步本轮产生或更新的错题和经验，检查同步状态。下一轮按模块、框架或故障症状检索相关知识。
 
-![BugX 生命周期与证据闭环图](../06_diagrams/03_bugx-lifecycle-evidence.svg)
+`BugX 生命周期与证据闭环图` (`docs/06_diagrams/03_bugx-lifecycle-evidence.svg`)
 
-[生命周期与证据闭环 Mermaid 源文件](../06_diagrams/03_bugx-lifecycle-evidence.mmd)
+`生命周期与证据闭环 Mermaid 源文件` (`docs/06_diagrams/03_bugx-lifecycle-evidence.mmd`)
 
 遇到命令、项目、宿主、Worker、同步或报告问题时，进入[故障排查与恢复手册](03_TROUBLESHOOTING.md)，按症状路由图收集证据后再执行恢复动作。
 
@@ -127,7 +127,7 @@ bugx auth status --root . --verify --json
 4. 准备全局 engine、CLI 入口和项目所需的静态材料；
 5. 创建本地知识、索引、日志和备份目录；
 6. 把可执行 engine 放在全局 BugX engine 根。
-7. 把标准 Skill 安装到项目的 `.agents/skills/bugx/SKILL.md`（DOC-004 极简 RAG 架构）。在支持该路径的宿主里调用 `/bugx` 或运行 `bugx guide "<关键词>"`，可以按需获取步骤并推进审计。重复初始化会保留已有 Skill。显式传 `--force` 更新不同内容时，原文件备份到 `.bugx/backups/bugx/`，终端会打印备份路径。
+7. 把标准 Skill 安装到项目的 `.agents/skills/bugx/SKILL.md`（极简 RAG 架构）。在支持该路径的宿主里调用 `/bugx` 或运行 `bugx guide "<关键词>"`，可以按需获取步骤并推进审计。重复初始化会保留已有 Skill。显式传 `--force` 更新不同内容时，原文件备份到 `.bugx/backups/bugx/`，终端会打印备份路径。
 
 非交互 shell 中，`bugx init` 必须显式指定云同步策略，除非已有 preset 提供。仅在用户明确要求离线时才选 `--cloud-sync local`。`local` 不会把全局数据分享同意改成撤销；它表示这次初始化采用本地同步模式。要撤销用户级数据分享并阻断知识推拉，使用：
 
@@ -443,6 +443,14 @@ bugx report serve --root . --host 127.0.0.1 --port 8080 --once
 
 `bugx report --source project` 读取项目的 Supervisor state，是项目实际 Finding 的权威来源；`--source eval` 读取 eval receipt；`--source auto` 只有在项目来源被阻塞且存在可用 eval 时才回退。没有足够 state 时，报告应显示 not attested，而不是生成看似完整的结论。
 
+`bugx report serve` 启动后，除终态报告外还提供过程态视图：
+
+```
+http://127.0.0.1:8080/?view=live
+```
+
+它直接读取当前 lifecycle 的 Supervisor 运行态，展示当前 Round、覆盖矩阵（按状态/域/模块）、claims 与 checkpoint 时间线、预算消耗，以及「未会签 / 门禁未就绪 / 预算封板」原因。页面固定标注「过程态 · 未会签 · 非最终结论」，每 3 秒按 revision 增量刷新；无进行中审计时显示空态，运行态暂时不可读时显示固定原因码。首次打开请使用 CLI 输出的带 `#bugx_token=` 片段的链接完成 Cookie 认证；页面只读，不提供 Finding 裁决或修复入口。
+
 ## 8. 从 Pre 到 Post 的完整生命周期
 
 下表是 Host/Worker 协作的最小闭环。每一步都应有结构化结果或持久化产物。
@@ -543,8 +551,10 @@ candidate → verify → confirmed/rejected → report/post
 - `.bugx/pollings/<polling-id>/lifecycles/<lifecycle-id>/conclusion.json`
 - `.bugx/pollings/<polling-id>/lifecycles/<lifecycle-id>/report.md`
 - `.bugx/pollings/<polling-id>/lifecycles/<lifecycle-id>/integrity.json`
-- `.bugx/state/supervisor.json`
-- `.bugx/state/coverage-evidence.json`
+- `.bugx/pollings/<polling-id>/lifecycles/<lifecycle-id>/state/supervisor.json`
+- `.bugx/pollings/<polling-id>/lifecycles/<lifecycle-id>/state/supervisor.json.coverage.json`
+- `.bugx/pollings/<polling-id>/lifecycles/<lifecycle-id>/state/supervisor.json.summary`
+- `.bugx/pollings/<polling-id>/lifecycles/<lifecycle-id>/state/coverage-evidence.json`
 - `.bugx/logs/bugx.jsonl`
 - `.bugx/artifacts/`
 
@@ -556,6 +566,8 @@ BUGX_AESTHETIC_VISUAL_DELIVERY_REPORT.html|md|pdf
 ```
 
 `report serve` 默认只绑定 `127.0.0.1:8080`；公开绑定、反向代理、跨设备访问不属于当前默认安全边界。报告中的 attestation 可能是 `COUNTERSIGNED` 或 `NOT ATTESTED`，必须展示真实值。
+
+过程态视图（`?view=live`）只展示运行态计数、时间、unit 标识与固定原因码，不输出源码正文、PoC、日志正文或凭据；它与终态报告并行存在，不会改变 Supervisor 状态机、Finding 裁决或终态报告口径。
 
 ## 12. Cloud 同步和数据上传
 

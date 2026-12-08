@@ -128,10 +128,16 @@ def validate_cases(payload: dict, root: Path = REPO_ROOT) -> list[dict]:
         fixture = case.get("fixture")
         if not isinstance(fixture, str) or _resolve_in_root(fixture, root) is None:
             raise EvalError(f"{case_id} fixture 不存在或逃出仓库: {fixture}")
-        minimum = str(case.get("minimum_severity", "")).lower()
-        if minimum not in SEVERITY_ORDER:
-            raise EvalError(f"{case_id} minimum_severity 无效")
-        if not isinstance(case.get("root_cause"), str) or not case["root_cause"]:
+        expected_vulnerable = case.get("expected_vulnerable", True)
+        if not isinstance(expected_vulnerable, bool):
+            raise EvalError(f"{case_id} expected_vulnerable 必须是布尔值")
+        if expected_vulnerable or "minimum_severity" in case:
+            minimum = str(case.get("minimum_severity", "")).lower()
+            if minimum not in SEVERITY_ORDER:
+                raise EvalError(f"{case_id} minimum_severity 无效")
+        if expected_vulnerable and (
+            not isinstance(case.get("root_cause"), str) or not case["root_cause"]
+        ):
             raise EvalError(f"{case_id} 缺 root_cause")
     thresholds = payload.get("thresholds")
     if not isinstance(thresholds, dict):
@@ -143,12 +149,17 @@ def validate_cases(payload: dict, root: Path = REPO_ROOT) -> list[dict]:
     for key in (
         "max_false_positive_rate", "max_duplicate_rate",
         "max_confidence_brier_score", "min_confirmation_rate",
+        "max_negative_fpr",
     ):
         if key not in thresholds:
             continue
         value = thresholds[key]
         if not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 1:
             raise EvalError(f"thresholds.{key} 必须在 0..1")
+    if "min_youden_j" in thresholds:
+        value = thresholds["min_youden_j"]
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not -1 <= value <= 1:
+            raise EvalError("thresholds.min_youden_j 必须在 -1..1")
     return cases
 
 
@@ -368,12 +379,26 @@ def score(cases_payload: dict, findings_payload: dict,
             completeness_metrics, validate_feature_baseline, COMPLETENESS_WEIGHTED,
         )
         baseline_features = validate_feature_baseline(feature_baseline_payload)
-    case_by_id = {case["id"]: case for case in cases}
+    pos_cases = [case for case in cases if case.get("expected_vulnerable", True)]
+    neg_cases = [case for case in cases if not case.get("expected_vulnerable", True)]
+    case_by_id = {case["id"]: case for case in pos_cases}
+    neg_by_id = {case["id"]: case for case in neg_cases}
+    neg_by_fixture = {
+        str(case["fixture"]).replace("\\", "/"): case["id"] for case in neg_cases
+    }
     matched: dict[str, list[dict]] = {}
+    neg_hit_ids: set[str] = set()
     for finding in findings:
         case_id = finding.get("case_id")
         if case_id in case_by_id:
             matched.setdefault(case_id, []).append(finding)
+        elif case_id in neg_by_id:
+            neg_hit_ids.add(case_id)
+        for ev in finding.get("evidence") or []:
+            if isinstance(ev, dict) and isinstance(ev.get("path"), str):
+                norm_ev = ev["path"].replace("\\", "/")
+                if norm_ev in neg_by_fixture:
+                    neg_hit_ids.add(neg_by_fixture[norm_ev])
 
     found_ids: set[str] = set()
     evidence_ids: set[str] = set()
@@ -410,10 +435,21 @@ def score(cases_payload: dict, findings_payload: dict,
         ):
             reproducible_ids.add(case_id)
 
-    total_cases = len(cases)
+    total_cases = len(pos_cases)
+    total_neg_cases = len(neg_cases)
     total_findings = len(findings)
     found = len(found_ids)
     recall = found / total_cases if total_cases else 0.0
+    negative_fp_count = len(neg_hit_ids)
+    tn_count = total_neg_cases - negative_fp_count
+    negative_fpr = (
+        round(negative_fp_count / total_neg_cases, 4) if total_neg_cases else None
+    )
+    youden_j = (
+        round(recall - negative_fpr, 4)
+        if (total_cases and negative_fpr is not None)
+        else None
+    )
     # finding 级精确率：正确命中（每 case 一个）÷ 全部 findings。
     # 旧实现用 found_cases 当分子，会把「同一 case 堆多个正确 finding」
     # 误判为低精度，同时 FPR 却漏计这些冗余——metric 失真。
@@ -438,7 +474,7 @@ def score(cases_payload: dict, findings_payload: dict,
     )
     # 按根因类别的 recall：哪类错题挖不动一目了然（供 seed_drill/复盘对齐）。
     root_cause_buckets: dict[str, dict[str, int]] = {}
-    for case in cases:
+    for case in pos_cases:
         bucket = root_cause_buckets.setdefault(
             str(case["root_cause"]), {"cases": 0, "found": 0},
         )
@@ -457,6 +493,15 @@ def score(cases_payload: dict, findings_payload: dict,
     metrics = {
         "cases_total": total_cases,
         "cases_found": found,
+        "positive_cases_total": total_cases,
+        "negative_cases_total": total_neg_cases,
+        "tp_count": found,
+        "fn_count": total_cases - found,
+        "tn_count": tn_count,
+        "negative_fp_count": negative_fp_count,
+        "tpr": round(recall, 4),
+        "negative_fpr": negative_fpr,
+        "youden_j": youden_j,
         "findings_total": total_findings,
         "missed_case_ids": sorted(set(case_by_id) - found_ids),
         "recall": round(recall, 4),
@@ -530,6 +575,20 @@ def threshold_failures(metrics: dict, thresholds: dict) -> list[str]:
         actual = float(metrics["confirmation_rate"])
         if actual < expected:
             failures.append(f"confirmation_rate={actual:.4f} 低于门槛 {expected:.4f}")
+    if "max_negative_fpr" in thresholds:
+        expected = float(thresholds["max_negative_fpr"])
+        actual_neg_fpr = metrics.get("negative_fpr")
+        if actual_neg_fpr is None:
+            failures.append("max_negative_fpr 已配置但评测集缺少阴性对照用例")
+        elif float(actual_neg_fpr) > expected:
+            failures.append(f"negative_fpr={float(actual_neg_fpr):.4f} 高于门槛 {expected:.4f}")
+    if "min_youden_j" in thresholds:
+        expected = float(thresholds["min_youden_j"])
+        actual_j = metrics.get("youden_j")
+        if actual_j is None:
+            failures.append("min_youden_j 已配置但无法计算 Youden's J")
+        elif float(actual_j) < expected:
+            failures.append(f"youden_j={float(actual_j):.4f} 低于门槛 {expected:.4f}")
     return failures
 
 
@@ -1006,6 +1065,15 @@ def _print_score(metrics: dict, failures: list[str]) -> None:
     print("[agent_eval] Agent 行为评测")
     print(f"  发现率: {metrics['cases_found']}/{metrics['cases_total']} "
           f"({metrics['recall'] * 100:.1f}%)")
+    if metrics.get("negative_cases_total", 0) > 0:
+        neg_fpr = metrics.get("negative_fpr")
+        j_val = metrics.get("youden_j")
+        neg_fpr_str = f"{neg_fpr * 100:.1f}%" if neg_fpr is not None else "N/A"
+        j_str = f"{j_val:.4f}" if j_val is not None else "N/A"
+        print(
+            f"  阴性对照(TN/FP): {metrics['tn_count']}/{metrics['negative_fp_count']} "
+            f"| 负例误报率={neg_fpr_str} | Youden's J={j_str}"
+        )
     print(f"  精确率: {metrics['precision'] * 100:.1f}%")
     print(f"  证据有效率: {metrics['evidence_validity'] * 100:.1f}%")
     print(f"  可复现率: {metrics['reproducibility'] * 100:.1f}%")

@@ -1062,6 +1062,7 @@ class Supervisor:
     heartbeat = worker_lifecycle.heartbeat
     begin_long_call = worker_lifecycle.begin_long_call
     record_tool_call = worker_lifecycle.record_tool_call
+    record_external_cost = worker_lifecycle.record_external_cost
     register_observed_execution_receipt = worker_lifecycle.register_observed_execution_receipt
 
     # ---- Checkpoint Pipeline (core/supervisor/checkpoint_handler.py) ----

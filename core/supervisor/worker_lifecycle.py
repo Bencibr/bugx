@@ -522,6 +522,48 @@ def record_tool_call(
     return self._mutate(operation)  # type: ignore[return-value]
 
 
+def record_external_cost(
+    self,
+    *,
+    cost_units: float,
+    source: str,
+    detail: dict | None = None,
+    expected_revision: int | None = None,
+) -> RunState:
+    """记录不经过 worker 通道的外部支出（如云端判读回执的 token 用量）。
+
+    支出已经发生，这里只记账、不拦截：计入累计与预算水位后，后续 claim 与
+    tool-call 按既有预算判定处理。``source`` 必填，事件流可追溯到回执。
+    """
+
+    cost = finite_number(cost_units, "cost_units")
+    if cost < 0:
+        raise InvalidCheckpoint("cost_units 不能为负")
+    source = str(source or "").strip()
+    if not source:
+        raise InvalidCheckpoint("source 不能为空")
+    if cost == 0:
+        return self.status()
+
+    def operation(state: RunState, now: float) -> RunState:
+        self._check_revision(state, expected_revision)
+        self._refresh(state, now)
+        state.cost_units += float(cost)
+        state.budget_cost_units += float(cost)
+        self._append_event(
+            state, "external_cost_recorded", now, source=source,
+            cost_units=float(cost), budget_cost_units=state.budget_cost_units,
+            detail=dict(detail or {}),
+        )
+        if state.budget_cost_units >= state.budget.max_cost_units:
+            self._set_budget_exhausted(
+                state, now, ["max_cost_units"], event_type="external_cost_budget_exhausted",
+            )
+        return state
+
+    return self._mutate(operation)  # type: ignore[return-value]
+
+
 def register_observed_execution_receipt(
     self,
     worker_id: str,

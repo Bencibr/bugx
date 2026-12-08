@@ -29,6 +29,7 @@ try:
         mark_claim_expired,
     )
     from core.supervisor.checkpoint_pipeline import (
+        assert_checkpoint_payload_within_limits,
         checkpoint_payload_digest,
     )
 except ImportError:
@@ -39,6 +40,7 @@ except ImportError:
         mark_claim_expired,
     )
     from core.supervisor.checkpoint_pipeline import (
+        assert_checkpoint_payload_within_limits,
         checkpoint_payload_digest,
     )
 
@@ -170,6 +172,24 @@ def submit_checkpoint(
     # F1'：findings 摄入侧 receipt 关联——必须在 payload_digest 之前完成，
     # 使同一 checkpoint 重试的摘要保持确定性（同输入 → 同关联 → 同摘要）。
     attach_evidence_receipts(incoming_findings, incoming_evidence)
+    # DOC-017：单条 finding / 整包字节预算。必须在任何状态突变之前拒绝；
+    # 拒绝事件另起事务落账（与 _commit_checkpoint_transaction 的失败收尾
+    # 同语义），确保 worker 可用同一 checkpoint_id 带更小 payload 重试。
+    try:
+        payload_bytes = assert_checkpoint_payload_within_limits(
+            findings=incoming_findings,
+            coverage=incoming_coverage,
+            evidence=incoming_evidence,
+            notes=incoming_notes,
+            signatures=incoming_signatures,
+            suggested_modules=incoming_suggested,
+            life_delta=delta,
+        )
+    except InvalidCheckpoint as exc:
+        self._record_checkpoint_rejection(
+            exc, worker_id=worker_id, checkpoint_id=checkpoint_id,
+        )
+        raise
     payload_digest = checkpoint_payload_digest(
         findings=incoming_findings,
         coverage=incoming_coverage,
@@ -206,6 +226,7 @@ def submit_checkpoint(
             now,
             checkpoint_key=checkpoint_key,
             payload_digest=payload_digest,
+            payload_bytes=payload_bytes,
             delta=delta,
             expected_revision=expected_revision,
             incoming_coverage=incoming_coverage,
@@ -226,12 +247,25 @@ def submit_checkpoint(
             return self._publish_checkpoint_evidence(pending_evidence[0])
         return None
 
-    return self._commit_checkpoint_transaction(
+    state = self._commit_checkpoint_transaction(
         operation,
         publish_staged_evidence,
         worker_id=worker_id,
         checkpoint_id=checkpoint_id,
-    )  # type: ignore[return-value]
+    )
+    if incoming_coverage:
+        try:
+            from core.cloud_sync.campaign_client import enqueue_from_supervisor_commit
+            enqueue_from_supervisor_commit(
+                self.state_path,
+                state,
+                coverage_delta=incoming_coverage,
+                checkpoint_id=checkpoint_key,
+                action="report",
+            )
+        except Exception:
+            pass
+    return state  # type: ignore[return-value]
 
 def _commit_checkpoint_transaction(
     self,

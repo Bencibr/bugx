@@ -54,6 +54,7 @@
 - **`def check_json_depth_and_keys(value: object, depth: int = 0) -> int`** - Return total key count and enforce depth/keys caps (fail-closed).
 - **`def compact_json(value: object) -> str`**
 - **`def format_result(value: object, *, is_error: bool = False, summary: str | None = None) -> dict[str, object]`**
+- **`def handle_blackbox_run(service: Any, arguments: Mapping[str, object]) -> dict[str, object]`**
 - **`def i18n_exc(key: str, fallback: str, locale: str | None = None, **kwargs: Any) -> str`**
 - **`def i18n_prompt(key: str, fallback: str, locale: str | None = None, **kwargs: Any) -> str`**
 - **`def next_action(state: Mapping[str, object], gate: Mapping[str, object]) -> str`**

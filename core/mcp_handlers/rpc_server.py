@@ -423,6 +423,17 @@ def serve(
                     **request_fields,
                 )
     flush_tools_list_batch("connection_closed")
+    try:
+        from core.cloud_sync.campaign_client import is_campaign_enabled, resolve_active_state_path
+        from core.cloud_sync.campaign_doc023 import flush_attack_graph_outbox, flush_finding_outbox
+
+        if is_campaign_enabled():
+            _camp_sp = resolve_active_state_path(service.root)
+            if _camp_sp is not None:
+                flush_finding_outbox(_camp_sp)
+                flush_attack_graph_outbox(_camp_sp)
+    except Exception:
+        pass
     host_heartbeat_stop.set()
     if host_heartbeat_thread is not None:
         host_heartbeat_thread.join(timeout=1.0)

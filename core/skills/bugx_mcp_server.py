@@ -228,18 +228,27 @@ _MCP_ERROR_DATA_ALLOWED_KEYS = frozenset({"evidence_feedback"})
 
 
 def _error_payload(error: BaseException) -> dict[str, object]:
-    payload: dict[str, object] = {
-        "error_type": type(error).__name__,
-        "message": str(error) or type(error).__name__,
-        "error_code": "MCP_CALL_FAILED",
-        "interactive_required": True,
-        "next_action": "PROMPT_USER",
-        "prompt": (
-            "MCP 调用失败，请立即询问用户：1) 立即重试 2) 本轮切换手动/回退 "
-            "3) 下次再说（停止本轮）"
-        ),
-        "choices": ["retry", "fallback", "later"],
-    }
+    if getattr(error, "code", None) == -32602:
+        payload: dict[str, object] = {
+            "error_type": type(error).__name__,
+            "message": str(error) or type(error).__name__,
+            "error_code": "INVALID_PARAMS",
+            "interactive_required": False,
+            "next_action": "FIX_ARGUMENTS_AND_RETRY",
+        }
+    else:
+        payload = {
+            "error_type": type(error).__name__,
+            "message": str(error) or type(error).__name__,
+            "error_code": "MCP_CALL_FAILED",
+            "interactive_required": True,
+            "next_action": "PROMPT_USER",
+            "prompt": (
+                "MCP 调用失败，请立即询问用户：1) 立即重试 2) 本轮切换手动/回退 "
+                "3) 下次再说（停止本轮）"
+            ),
+            "choices": ["retry", "fallback", "later"],
+        }
     # DEF-2 残余缺口：McpProtocolError 携带的结构化拒绝原因（如逐项
     # violations + correct_sample + retry_prompt）随回包 data 透传，宿主/
     # 模型无需从一行纯文本里猜自纠指令。仅白名单已知结构化字段，避免任意
@@ -1029,7 +1038,7 @@ class BugxMcpService:
         if self.role == "worker" and name not in _WORKER_CORE_TOOL_NAMES:
             raise McpProtocolError(
                 f"{name} 不在 Worker 通道工具白名单内"
-                "（DOC-241 A5：Worker 仅暴露 10 个核心原子工具）"
+                "（DOC-241 A5：Worker 仅暴露 11 个核心原子工具）"
             )
         call_arguments = dict(arguments)
         if self.role not in allowed_roles:

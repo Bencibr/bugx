@@ -158,7 +158,7 @@ from .hosts.registry import (
 from .commands import (
     plugin, lifecycle, agent, doctor, knowledge, cloud, system, stats, project,
     patch, skill, daemon, autonomous, goal, advisory, report, audit, interaction,
-    guide, issue,
+    guide, issue, blackbox,
 )
 
 
@@ -180,7 +180,7 @@ class _UniqueRootAction(argparse.Action):
 for _mod in (
     common, plugin, lifecycle, agent, doctor, knowledge, cloud, system, stats,
     project, patch, skill, daemon, autonomous, goal, advisory, report,
-    audit, interaction, guide, issue,
+    audit, interaction, guide, issue, blackbox,
 ):
     for _k, _v in vars(_mod).items():
         if not _k.startswith("__"):
@@ -203,6 +203,7 @@ _COMMAND_DESCRIPTIONS: dict[str, str] = {
     "patch": "补丁合成、验证、对抗与自动应用",
     "skill": "BugX 动态扩展 Skill 市场管理与挂载",
     "cloud": "BugX 云端多设备协同、同步与设备认证",
+    "campaign": "多设备协同挖掘账本状态查询与队列同步",
     "auth": "云端登录、凭据管理与设备配对",
     "stats": "代码漏洞挖掘统计指标与 ROI 分析",
     "report": "本地 Web 控制台与审计报告预览",
@@ -1103,6 +1104,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="status=查看；on=开启并立即同步；off=关闭自动同步并进入本地模式",
     )
 
+    camp = subparsers.add_parser("campaign", help="多设备协同并发挖掘：查看全局账本与同步本地出站队列")
+    camp_sub = camp.add_subparsers(dest="campaign_command", required=True)
+    camp_status = camp_sub.add_parser("status", help="查看多设备协同进度概览与各设备贡献")
+    camp_status.add_argument("--root", type=Path, default=Path.cwd())
+    camp_status.add_argument("--campaign-id", help="指定 campaign_id（默认读取当前项目/最新绑定）")
+    camp_status.add_argument("--json", action="store_true")
+    camp_status.set_defaults(handler=command_campaign)
+    camp_sync = camp_sub.add_parser("sync", help="立即推送本地 FIFO outbox 到服务端并刷新全局概览")
+    camp_sync.add_argument("--root", type=Path, default=Path.cwd())
+    camp_sync.add_argument("--campaign-id", help="指定 campaign_id")
+    camp_sync.add_argument("--batch-size", type=int, default=50)
+    camp_sync.add_argument("--json", action="store_true")
+    camp_sync.set_defaults(handler=command_campaign)
+    camp_release = camp_sub.add_parser("release", help="释放本设备当前持有的 Campaign 单元租约")
+    camp_release.add_argument("--root", type=Path, default=Path.cwd())
+    camp_release.add_argument("--campaign-id")
+    camp_release.add_argument("--lease-id")
+    camp_release.add_argument("--unit-id", action="append", default=[])
+    camp_release.add_argument("--json", action="store_true")
+    camp_release.set_defaults(handler=command_campaign)
+
     telemetry = subparsers.add_parser("telemetry", help="查看或导出单向飞轮取证数据")
     telemetry_sub = telemetry.add_subparsers(dest="telemetry_command", required=True)
     telemetry_inspect = telemetry_sub.add_parser("inspect", help="检查本地出网取证日志")
@@ -1130,14 +1152,21 @@ def build_parser() -> argparse.ArgumentParser:
         "config_key",
         choices=("telemetry.data_sharing",
                  "cloud.sync_detail_mode", "cloud.sensitive_policy",
-                 "cloud.sync_scope_default", "cloud.docs_remote_enabled"),
-        help="telemetry.data_sharing=遥测数据分享；cloud.*=同步与文档远端策略",
+                 "cloud.sync_scope_default", "cloud.docs_remote_enabled",
+                 "cloud.campaign_enabled", "judge.source_egress"),
+        help="telemetry.data_sharing=遥测数据分享；cloud.*=同步、文档远端与协同挖掘策略；"
+             "judge.source_egress=判读包源码切片出网（独立三态同意项）",
+    )
+    config_set.add_argument(
+        "--acknowledge-source-egress",
+        action="store_true",
+        help="首次开启 judge.source_egress 时确认：判读包将发送到服务端配置的第三方模型",
     )
     config_set.add_argument(
         "config_value",
         help="telemetry.data_sharing 取 true/false；cloud.sync_detail_mode 取 full/summary；"
              "cloud.sensitive_policy 取 block/redact/allow；cloud.sync_scope_default 取 all/project/global；"
-             "cloud.docs_remote_enabled 取 true/false",
+             "cloud.docs_remote_enabled/cloud.campaign_enabled 取 true/false；judge.source_egress 取 true/false",
     )
     config_set.set_defaults(handler=command_telemetry_config)
 
@@ -1645,6 +1674,9 @@ def build_parser() -> argparse.ArgumentParser:
     adv_export.set_defaults(handler=command_advisory)
     adv_parser.set_defaults(handler=command_advisory)
 
+    # ── blackbox：黑盒探索、语义断言、流量基线与裁决 ──
+    blackbox.register_parser(subparsers)
+
     # ── report：双轨制人性化安全报告生成器 (formal 商务正式报告, visual 高颜值技术报告) ──
     rep_parser = subparsers.add_parser("report", help="双轨制人性化安全审计报告生成器 (formal 商务正式, visual 高颜值交付)")
     rep_sub = rep_parser.add_subparsers(dest="report_type")
@@ -1737,7 +1769,7 @@ def _maybe_report_installation(command: str) -> None:
     try:
         from core.cloud_sync.flywheel_client import maybe_report_installation
 
-        maybe_report_installation()
+        maybe_report_installation(background=True)
     except Exception:
         pass
 

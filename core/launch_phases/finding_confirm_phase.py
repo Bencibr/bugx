@@ -121,18 +121,43 @@ def _wrap_positive(code: str) -> list[str]:
     return ["python3", "-c", _POS_EXEC_TEMPLATE.format(src=_strip_runner_wrapper(code))]
 
 
+def _read_verdicts_payload(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        # judge 自写裁决常见裸控制字符（字符串里嵌字面换行）——宽容复解析。
+        return json.loads(path.read_text(encoding="utf-8"), strict=False)
+
+
+def _load_verdicts_entries(verdicts_path: Path) -> list[Any]:
+    """读取单个裁决文件，或目录下全部 ``*.json`` 裁决并合并。
+
+    2026-12-05 tokcaddy 实测：宿主把 judge 波次临时目录直接传给
+    ``findings-confirm --from-verdicts``，旧实现 ``read_text`` 抛
+    ``IsADirectoryError``（core_command_crashed）。目录输入按文件序合并，
+    空目录显式报错；单个文件保持原语义。
+    """
+    path = Path(verdicts_path)
+    if path.is_dir():
+        files = sorted(path.glob("*.json"))
+        if not files:
+            raise ValueError(f"{path} 下没有 *.json 裁决文件")
+        entries: list[Any] = []
+        for file in files:
+            payload = _read_verdicts_payload(file)
+            entries.extend(payload if isinstance(payload, list) else [payload])
+        return entries
+    payload = _read_verdicts_payload(path)
+    return payload if isinstance(payload, list) else [payload]
+
+
 def build_recipes_from_verdicts(verdicts_path: Path) -> Path:
     """从 judge 裁决自动生成 recipes（复用 verification_hints，oracle 文件确定性生成）。
 
     judge 在裁决里给出 assert 型正/负命令后，宿主不再手写配方——
     oracle 文件内容由指纹确定性描述，hash 自算。缺 hints 的条目报错留待人工。
     """
-    try:
-        raw = json.loads(Path(verdicts_path).read_text(encoding="utf-8"))
-    except ValueError:
-        # judge 自写裁决常见裸控制字符（字符串里嵌字面换行）——宽容复解析。
-        raw = json.loads(Path(verdicts_path).read_text(encoding="utf-8"), strict=False)
-    entries = raw if isinstance(raw, list) else [raw]
+    entries = _load_verdicts_entries(Path(verdicts_path))
     recipes: list[dict[str, Any]] = []
     for verdict in entries:
         if not isinstance(verdict, dict):
@@ -378,10 +403,27 @@ def confirm(
 
 def _materialize_findings(root: Path, supervisor: Any) -> None:
     findings_path = supervisor_state_path().parent.parent / "findings.json"
-    if not findings_path.is_file():
-        return
-    payload = json.loads(findings_path.read_text(encoding="utf-8"))
+    # L4：按当前 runtime 自动刷新 run_binding——轮次推进后沿用旧 binding
+    # 会被 post 的 findings_binding_mismatch 挡下（实测手工改过两次）。
+    runtime_path = findings_path.parent / "state" / "runtime.json"
+    runtime: dict = {}
+    if runtime_path.is_file():
+        try:
+            runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            runtime = {}
     state = supervisor.status()
+    if not findings_path.is_file():
+        if not getattr(state, "findings", None):
+            return
+        # 派生视图从未落盘（judge --settle 后直接 findings-confirm 的正常路径）：
+        # 先按 auto_build 的同一口径生成骨架，再把权威态整体写回。缺了这一步
+        # 结算侧读不到任何 Finding（2026-12-07 联调实测被结算成 no-findings，
+        # 手工判读回路（review_mode=manual）整轮新增发现记 0）。
+        from core.launch_phases.finding_settlement import auto_build_findings_json
+        if auto_build_findings_json(runtime) is None:
+            return
+    payload = json.loads(findings_path.read_text(encoding="utf-8"))
     findings = []
     for index, f in enumerate(state.findings, 1):
         item = {k: v for k, v in f.items()
@@ -390,21 +432,13 @@ def _materialize_findings(root: Path, supervisor: Any) -> None:
         findings.append(item)
     payload["findings"] = findings
     payload.setdefault("schema_version", 1)
-    # L4：按当前 runtime 自动刷新 run_binding——轮次推进后沿用旧 binding
-    # 会被 post 的 findings_binding_mismatch 挡下（实测手工改过两次）。
-    runtime_path = findings_path.parent / "state" / "runtime.json"
-    if runtime_path.is_file():
-        try:
-            runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            runtime = {}
-        if runtime.get("run_id"):
-            payload["run_id"] = runtime["run_id"]
-            payload["run_binding"] = {
-                "run_id": runtime.get("run_id"),
-                "lifecycle_id": runtime.get("lifecycle_id"),
-                "round": runtime.get("round"),
-            }
+    if runtime.get("run_id"):
+        payload["run_id"] = runtime["run_id"]
+        payload["run_binding"] = {
+            "run_id": runtime.get("run_id"),
+            "lifecycle_id": runtime.get("lifecycle_id"),
+            "round": runtime.get("round"),
+        }
     dur = payload.get("duration_seconds")
     if not isinstance(dur, (int, float)) or dur <= 0:
         sv_start = getattr(state, "round_started_at", None) or getattr(state, "started_at", None)
@@ -669,7 +703,11 @@ def main(argv: list[str]) -> int:
         )
         return 2
     if args.from_verdicts:
-        generated = build_recipes_from_verdicts(Path(source))
+        try:
+            generated = build_recipes_from_verdicts(Path(source))
+        except (OSError, ValueError) as exc:
+            print(f"[findings-confirm] ✗ 无法读取裁决输入: {exc}")
+            return 2
         try:
             return confirm(generated, rejects, all_pending=args.all_pending)
         finally:

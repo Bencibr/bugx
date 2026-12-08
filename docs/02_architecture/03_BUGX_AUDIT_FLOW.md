@@ -1,8 +1,8 @@
 # BugX 审计流程
 
-> **版本**: 0.1.20 | **更新日期**: 2026-12-03 | **定位**: Diátaxis - Explanation (核心生命周期与状态机时序)
+> **版本**: 0.1.22 | **更新日期**: 2026-12-08 | **定位**: Diátaxis - Explanation (核心生命周期与状态机时序)
 > 本文是 BugX 全生命周期审计时序、状态流转与门禁判定依据。面向人类工程师与系统架构师。
-> **当前基线**：0.1.20 / Build 1　|　**更新日期**: 2026-12-03　|　**读者**：使用 BugX 的项目维护者
+> **当前基线**：0.1.22 / Build 1　|　**更新日期**: 2026-12-08　|　**读者**：使用 BugX 的项目维护者
 
 本文按首次接入、启动预飞、审查执行和结果处理，说明一轮 BugX 审计如何走完。安装细节见 [01_USER_GUIDE.md](../../docs/01_guides/01_USER_GUIDE.md)，系统分层见 [01_ARCHITECTURE.md](01_ARCHITECTURE.md)，宿主命令契约见 [01_AI_REFERENCE.md](../../docs/03_ai/01_AI_REFERENCE.md)。
 
@@ -212,6 +212,12 @@ repair_preview 和旧 mine/fix 保留各自回归/关闭条件。找到 Bug 是�
 直接返回，因此不会同时进入长驻 Workbench 服务；需要本地挂载时应省略 `--json`。报告格式选择
 和产物对应关系见 [02_COMMANDS.md](../../docs/01_guides/02_COMMANDS.md#一键全息审计-bugx-audit)。
 
+`bugx report serve` 另提供 `?view=live` 过程态只读视图：运行中可观察当前 Round、覆盖矩阵、
+claims/checkpoint 时间线、预算消耗与「未会签/门禁/预算封板」原因，无需等待终态报告。该视图直接
+读取 Supervisor 运行态（`state/supervisor.json` 及其 coverage sidecar/summary），以 revision
+增量轮询；无运行态时显示空态，`BUDGET_EXHAUSTED` 标注为可 reset 而非已结束。终态报告仍只呈现
+已会签结论，过程态不改变 Supervisor 状态机或 Finding 裁决。
+
 ## 并发 Worker 编排、ACP 宿主交互与断点持久化时序 (Concurrent Orchestration & Breakpoint Recovery)
 
 BugX 核心调度微内核基于事件驱动与长连接协议，实现**面向外部宿主 Agent（Host）**的 ACP 协议交互、**并发工作单元（Worker）**的滑动窗口租约生命周期以及基于 **Revision Fence** 的不可篡改断点持久化自愈：
@@ -300,6 +306,8 @@ sequenceDiagram
 - **生命周期四部曲**：`claim → worker_start → heartbeat → checkpoint`。缺少前置步骤直接提交 checkpoint 视为非法证据；
 - **绝对寿命硬拦截**：`WorkerClaim` 固化 `total_lease_deadline_mono`，心跳续期不得突破总寿命上限，杜绝子进程假活导致的永久挂起；
 - **滑动窗口动态补位**：每当一个任务提交 checkpoint，编排器立即拉起新 Worker 填满并发槽位，维持最高执行效率。
+- **Checkpoint 载荷预算**：单条 finding canonical JSON ≤32 KiB、整包 ≤256 KiB；超限在摄入边界拒绝（任何状态突变之前，不写 `last_checkpoint_id`），`payload_feedback` 给出 artifact 引用自愈路径；`checkpoint_submitted` 记录 `payload_bytes`。
+- **Worker 交接省略记账**：任务包 `【CONTEXT_MANIFEST】` 记录 `mode/full_ref/included/omitted`；`omitted` 只表示预算裁剪，完整先验按 `full_ref` 回读，`WORKER_CLAIM_FACTS` 永不裁剪。
 
 ---
 
@@ -716,7 +724,13 @@ ACP 生命周期 prompt 中的启动命令必须带 `pre --autonomous --refresh-
 ### 会话上下文的隔离边界
 
 自治入口在启动宿主前将 `host`、`autonomous_mode`、`execute`、`workers`、`worker_capacity`、`subagent_type`、`stagger_seconds` 与 `provider` 写入当前项目的 `.bugx/bugx-runtime.json`。`workers()` 与 Worker runtime 的取值顺序是显式参数、当前 runtime、物理宿主探查；旧的全局宿主/自治/容量环境变量不再参与调度。runtime 校验失败直接阻断，避免错误绑定到另一个宿主。针对通道与模型选择，宿主执行器接入 `HostProviderArbitrator` 五级阶梯裁决引擎（真正免费模型 > 宿主官方原生订阅如 ClinePass > 第三方跨平台订阅如 ChatGPT Plus > 官方直连 API Key > 第三方代理 Router > 按量代扣点数通道），无显式指定时自动选出最优低成本通道，沙箱内配置就地自愈对齐，遇余额耗尽或鉴权异常自动剔除并平滑降级。对于免费模型，全面聚合候选池并对模型能力量化打分，优先推荐与选用头部满血推理/代码大模型（DeepSeek R1/V3、Qwen 2.5 Coder 32B 等），坚决杜绝机械索引轻量小模型，且支持当前 AI 显式指定择优决策。
-`bugx autonomous --model <provider/model>` 作为显式选择直接覆盖 OpenCode 项目/进程默认模型，仅在当前自治控制器调用期间生效；控制器退出后恢复原环境。没有 CLI 模型时继续读取 `BUGX_OPENCODE_MODEL`，再回退到项目 `opencode.json`，不修改宿主配置。
+`bugx autonomous --model <model>` 作为显式选择直接透传至 `run_host_autonomous`、`build_recon_scout_command`、`pre_recon_scout` 及支持 `model` 的宿主（含 Codex `-m <model>` 与 OpenCode `BUGX_OPENCODE_MODEL`），仅在当前自治控制器调用期间生效；控制器退出后恢复原环境，不修改宿主配置。没有 CLI 模型时回退到环境变量或项目默认配置。全覆盖并完成最小修复/复验后，自治主控提示词要求运行 `bugx engine --root . post --final` 封存当前 Round（内容失效退回单元由 `worker_orchestrator` 跳过 `fenced_from_attempts` 旧 claim 同轮重派；若经 `continue_small_lifecycle()` 推进到下一轮，前轮已结算 `findings.json` 自动归档至 `snapshots/`）。
+
+### 无人值守会话看门狗与 judge 两段式边界
+
+`pre --autonomous` 在 runtime 落盘后自动拉起 `core/runtime/session_watchdog.py`（单实例，per-lifecycle 锁）。看门狗只在观测到 Supervisor revision 变化、judge 产物更新、host 通道心跳新鲜或仍有有效租约 claim 时续 runtime 心跳；没有证据时停止心跳并退出，不把死宿主伪装成活着。runtime 被 `orphaned_session_reconciled` 误杀但 Supervisor 仍 `RUNNING` 或 `CHECKPOINT` 时，`recover_orphaned_runtime` 最多救援 3 次并保留原 aborted life_run；人为 abort、预算耗尽、lifecycle 终态一律不救援。`BUGX_DISABLE_WATCHDOG=1` 只关闭自动拉起。
+
+judge 两段式（`collect` 预占 + 电池 → 宿主判读 → `settle` 收口）的 claim 存活契约是租约本身：`provider=judge-*` 的簿记 claim 无进程、不心跳，租约到期前不得被心跳断流判据预占。`settle` 对未落账裁决（无 active/submitted claim 且单元未 covered）返回非零并写 `settle_skipped`；已 covered 的重复裁决写 `settle_duplicate` 幂等通过。判读超过租约时宿主必须重收/重判，不能把 `accepted=0` 当成功。
 
 OpenCode 自治回合使用 `opencode run --standalone`，避免接入已绑定其他项目的用户级常驻服务；普通 headless 调用维持原 argv。执行监控需同时核对 OpenCode 与 shell 后代的 `cwd`/`PWD`，任一路径离开目标项目即中止并保留目标运行状态作为证据。主控必须以前台同步命令运行 `pre` 并等待真实退出码，不得后台启动后轮询 PID 或日志。OpenCode v2 原生 `shell` 调用显式设置项目根 `workdir` 和 `timeout=300000` 毫秒；工具级超时记为 `BLOCKED`，不得用 shell timeout 包装、重跑或将输出重定向到项目根外绕过。
 自治 `pre` 触发的 Recon Scout 同样使用私有 OpenCode 服务；它优先采用 `BUGX_SCOUT_MODEL`，否则继承自治 CLI 的 `BUGX_OPENCODE_MODEL`，并固定 `PWD` 为目标项目根，避免嵌套调用回到用户共享服务或其他模型。Scout 使用 `worker_execution.run_bounded` 回收完整进程组，默认 180 秒超时可配置；超时或失败后清理并回退静态播种。
@@ -841,8 +855,40 @@ pre ──► bugx engine judge N ──► N 个 bugx-judge 并行（各一回�
 ```
 
 - 判读包 = 源码切片 + 电池实测输出，self-contained；judge 不执行命令、不读文件、不碰 Supervisor 协议。
-- 复现命令由宿主真跑生成收据（防伪造锚点），judge 的声明不构成执行证据。
+- 复现命令由宿主真跑生成收据（防伪造锚点），judge 的声明不构成执行证据。Python 复现只接受
+  `python3 -c <单行代码>` 或项目内脚本两种形态：前者按 argv 交给解释器、不经 shell，后者必须落在
+  项目 root 内且文件存在；其余形态拒绝且不产证据。零退出的复现收据与电池证据同源登记后再入 checkpoint。
 - 实测：5 单元 60s/批（旧 Worker 路径 18-32 分钟/批）；墙钟 = 最慢一个 judge 的推理时间。
+- 电池按语言分派（2026-12-05）：`.py` 走 importlib；非代码资产只跑 `asset-integrity`；TS/JS 与 Rust 另加 compile 证据。非 Python 源码不再被 Python AST 误报 `syntax-error` 而全部打成 `dangerous`。
+- compile 证据的来源是**每个工具链一次项目级检查**（`tsc --noEmit` / `cargo check --offline --locked`），以后台任务执行（`core/planning/language_battery.py`），结果按诊断归属扇出到每个文件并按 `目标指纹 + 检查配置 + 源文件戳` 缓存。构建产物只落 BugX 全局缓存，不写受审工作区，不代装依赖。
+- `judge collect` 的语言编译检查门：后台检查未完成时原地最多等 `--lang-wait` 秒（默认 25），仍未完成的 TS/Rust 单元本波顺延，不 claim、不派判读。
+- 诚实边界：只有被编译器真实处理过的文件才得到 compile 证据；构建中途失败没轮到的 crate、不属于任何 crate 的散落文件、tsc 有语法错误时被跳过的语义检查，都不产证据。
+- 业务链路组合关单：参与单元含 TS/Rust 文件时须各文件都有通过的 compile 证据；没有任何可执行的链路冒烟（如 Go/Java）时不关单。
+
+### 云端判读中继（联网判读）时序
+
+```
+pre ──► bugx engine judge N ──► bugx engine judge --relay ──► 服务端 /api/v1/agent/judge/relay ──► 第三方模型
+        宿主确定性：              出网视图 + 同意门 + 校准门：    只转发、限额、记回执：             只判断数据：
+        claim+边界电池+判读包      剥离 _claim、路径换占位符、     鉴权、每账户并发与配额、           裁决 JSON
+        （与单机路径相同）         敏感扫描；回执模型须已校准       幂等重放；不解析、不执行
+                                      │
+                                      ▼
+                     relay-verdicts-<ts>.json ──► bugx engine judge --settle <该文件> ──► post
+                                                       （与单机路径完全相同）
+```
+
+- 适用前提：`judge.source_egress` 显式同意且未被设备策略硬禁止；否则 `--relay` 返回 3，零出网。
+- 未裁决的三类来源：模型输出不是合法裁决 JSON、包命中敏感规则、回执模型未校准。存在未裁决时返回 2，已拿到的裁决照常落文件。
+- 可重试失败（超时、上游错误、限流、繁忙）以判读包摘要为幂等键重试，首次之外至多再试 2 次；配额耗尽、未登录、端点不存在会立即停止上传。
+- 首次接入某个第三方模型前先校准：`bugx engine judge --calibrate --model <provider/model>`，未达阈值或语料不足都不会进入已校准集合。
+
+### 多设备云端并发与接力协同支路（Opt-in）
+
+### 多设备云端并发与接力协同支路（Opt-in）
+
+- 开启 `cloud.campaign_enabled=true` 且通过 `pre` 期 git 5 项 join gate 后，设备以 `participant_id = device_id:lifecycle_id` 加入或创建 `repo_origin × commit × tree_oid × scope` 战役：先查跨 Commit 安全 Tree Diff 覆盖继承（写入 `inherited-coverage-proofs.json`），刷新 Finding 验证跳过缓存，拉取并单调合入远端 Attack Graph，按渐进上限认领互斥拓扑分片（`allocated_units` + `lease_epoch`），随后 `coverage` 与静态发现仅对分配子集负责；静态骨架缓存默认启用 `PUT/GET` 复享（受 `telemetry.data_sharing=false` 与 `opt-out` 开关约束）。
+- Supervisor 确认与回填的 Finding、`attack_graph_store` 增量事件与 Finding 仲裁事件解锁后分别进入三泳道锁外 FIFO（`campaign-outbox.json`、`finding-outbox.json`、`attack-graph-outbox.json`），并在 `advance_cycle()` 轮次边界刷新跳过指纹与图谱视图；共享远端靶场红队阶段自动走 `TargetEnvCoordinator` 槽位租约与 Fuzz 去重，交互模式下高危确认支持通过 `/control/stream` SSE + HTTP 轮询跨端审批（`autonomous_mode` 恒旁路）；`post` 与 `rpc_server` `connection_closed` 按先吸收图谱、排干三泳道 outbox、再释放 Finding/工作树租约的时序收口。
 
 ## 每一阶段会发生什么
 
@@ -1077,7 +1123,7 @@ sequenceDiagram
 
 内部设计账本 与 内部设计账本 记录检索设计审计与当前源码落点；这不是协议闭环、真实宿主或全案验收结论。
 普通项目源码包含倒数排名融合（`RRFEngine`）、代码切片（`SliceExtractor`）、语法自愈（`SliceNormalizer`）与命名空间隔离记忆（`MemoryStore`）路径；大项目 Xerj Sidecar 的受管安装、发行资产、协议和真实宿主验收仍 `UNVERIFIED`。
-DOC-012 在有界检索前增加两层确定性信息：`bugx_knowledge_route` 的 preflight 返回 `repo_context`（模块 L0 摘要 + 本地 mental model），pattern 卡带 `stale/freshness/as_of`；两者都不改变调度、覆盖或 Finding 判定。
+记忆分层与新鲜度机制在有界检索前增加两层确定性信息：`bugx_knowledge_route` 的 preflight 返回 `repo_context`（模块 L0 摘要 + 本地 mental model），pattern 卡带 `stale/freshness/as_of`；两者都不改变调度、覆盖或 Finding 判定。
 MCP 工具面包含 `bugx_retrieve_slice`、`bugx_extract_ego_subgraph` 与 `bugx_memory_query` 的实现/注册路径；局部 A/B 或模块证据不等于 Host 与 Worker 已完成真实 ACP 闭环，也不自动改变 coverage/finish。
 
 ```mermaid
@@ -1311,6 +1357,14 @@ post 在已验证覆盖清单后按 UsageFacet 采集本轮本地用量，再写
 元素几何，运行本地 axe-core。`--journeys` 执行业务状态和键盘步骤。`--reference-url`
 启用视觉对照，修复前后的对照复用同一参考收据。
 
+当前默认补齐 `target-size`（显式启用 axe）、`text-spacing`、`text-resize`、
+`forced-colors`、`layout-integrity`；`--breakpoints auto` 从已加载 `@media` 推导断点
+边界并生成 `bp-*` 视口。`--baseline-dir` + `--update-baseline` 保存 PNG/ARIA 基线，
+`--crawl` 做同源有界跨页一致性，`--fuzz-steps/--fuzz-seed` 做种子化 monkey，
+`--ux-signals` 采集 CLS/LCP，`--pseudo-locale` 做文本膨胀，`--no-static` 关闭静态 CSS
+设计 lint。`--browser` 可切换 Chromium/WebKit/Firefox；非 Chromium 无原生 zoom 证据时
+明确记 `UNVERIFIED`。manifest schema 为 `bugx.ui-audit.v4`，动态证据新增五项 WCAG 规则。
+
 Storybook 模式从 index 确认 story ID，画布就绪后再执行测量和断言。`token_source` 将项目
 JSON 中的期望值解析为 CSS，随后与当前渲染对照。index 和 token 文件哈希随收据记录。
 
@@ -1368,3 +1422,69 @@ sequenceDiagram
     D-->>U: 返回含 library_id / heading_path / doc_tier / snippet / sha256 的结构化章节
 ```
 
+
+## 黑盒探索与断言时序（当前基线）
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant M as bugx_blackbox_run
+    participant R as run_sandboxed_probe
+    participant B as core/blackbox
+    participant H as Host LLM
+    W->>M: capability=explore (url/out)
+    M->>R: argv = python cli.py explore ...
+    R-->>M: stdout + execution_receipt
+    M-->>W: artifact_dir + evidence
+    W->>M: capability=generate (plan)
+    W->>M: capability=case_run / assert_prepare
+    B->>B: 截图 + DOM/控制台证据 + session.jsonl
+    B-->>W: assertion-requests.json
+    W->>H: 请求宿主按描述裁决
+    H-->>W: verdict 绑定 request/screenshot/DOM 哈希
+    W->>M: capability=assert_ingest (work_dir/verdicts)
+    B-->>W: semantic-report.json (pass/fail/undetermined)
+    W->>M: capability=traffic_capture / traffic_replay
+    B-->>W: traffic-report.json (invariant/runtime-invariant)
+    W->>M: capability=validate
+    B-->>W: validation.json (双跑稳定性，不宣称 confirmed)
+```
+
+硬门：
+
+- 语义裁决缺失/伪造/undetermined → `UNVERIFIED`，不得升级 PASS；
+- 流量回放 401/403 → `BLOCKED`；写方法默认拒绝；
+- 探索跨源、401/403、零页面 → `BLOCKED`；
+- 自愈只换声明的定位器，断言失败不可被治愈。
+
+## 授权红队主动验证时序（默认关闭）
+
+```mermaid
+sequenceDiagram
+    participant W as Worker
+    participant M as bugx_blackbox_run
+    participant R as run_sandboxed_probe
+    participant A as authorization.py
+    participant E as redteam.py
+    participant O as oast.py
+    W->>M: capability=redteam + plan/authorization + acknowledge_authorized=true
+    M->>M: 授权文件在 artifact_root 外且 mtime <= claimed_at+5s
+    M->>R: argv = cli.py redteam --execute --acknowledged
+    R->>A: 校验环境/origin/方法/路径/身份 env/预算
+    A-->>E: 已解析身份与作用域
+    E->>E: 固定载荷 + 越权矩阵（不跟随重定向，单请求单连接）
+    E->>O: 本地 token 监听或用户回调 JSONL 读取
+    E-->>R: redteam-report.json + redteam-oracle.json
+    R-->>M: execution_receipt + artifact_sha256
+    M-->>W: CANDIDATE/NEGATIVE/BLOCKED/UNVERIFIED
+    Note over W: 确认仍需 bugx_supervisor_verify_finding + confirm 门
+```
+
+红队硬门：
+
+- 无授权/过期/未 ack/`production`/越界/方法不允许 → `BLOCKED` 或契约错误；
+- 破坏性载荷、PUT/PATCH/DELETE、raw payload 不可表达；`cmdi_echo` 默认关闭；
+- 每次请求新建连接、不共享 Cookie、不跟随重定向、不主动访问回调地址；
+- ≤20 checks、≤200 请求、≤10 rps、≤60s；预算耗尽的剩余检查 `UNVERIFIED`；
+- 报告只产候选；`oracle.reference` 必须是真实文件路径 + `#check-id`；
+- 时间盲注/越权/OAST 的歧义一律 `UNVERIFIED`，不得硬判。

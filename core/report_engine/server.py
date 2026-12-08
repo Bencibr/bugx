@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 from urllib.parse import parse_qs, urlparse, urlsplit
 
+from . import attestation
 from .formal_report_builder import FormalExecutiveReportBuilder
+from .live_progress import build_coverage_page, build_live_snapshot
 from .models import ProjectConfig, ProjectWorkspaceInfo, ReportDataBundle
 from .pdf_exporter import export_pdf
 from .visual_report_builder import VisualDeliveryReportBuilder
@@ -603,8 +605,14 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
             raise RequestRejected(400, "Invalid request target") from exc
         if parsed.path == "/api/health":
             return True
+        views = parse_qs(parsed.query, keep_blank_values=True).get("view", [])
+        # 过程态页是**无数据静态壳**：浏览器首次直接打开 CLI 输出的
+        # ``?view=live#token`` 时，片段不会进入请求行，服务端无法在此刻认证。
+        # 壳内不含任何报告/运行态数据，所有数据请求仍走 /api/live 的 401 门禁。
+        if parsed.path == "/" and views == ["live"]:
+            return True
         # 报告投影（?view=...）与 /workbench、/formal 等一律属于敏感 HTML。
-        if any(parse_qs(parsed.query, keep_blank_values=True).get("view", [])):
+        if any(views):
             return False
         if self.webui_handler is None:
             return False
@@ -680,7 +688,23 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
             candidates = self._credential_candidates()
             distinct = {value for _, value in candidates}
             if len(distinct) > 1:
-                raise RequestRejected(400, "Conflicting authentication credentials")
+                # 浏览器 Cookie 按 host 而非端口隔离：重启 report serve 后，旧实例
+                # 的 Cookie 会和新链接里的 Bearer token 同时到达。bootstrap 是
+                # 凭据交换端点，必须允许用新 token 轮换掉旧 Cookie；否则用户只能
+                # 手动清 Cookie。其它路由仍 fail-closed，拒绝歧义凭据。
+                if self.command == "POST" and urlsplit(self.path).path == "/auth/bootstrap":
+                    header_values = {
+                        value for method, value in candidates if method == "header"
+                    }
+                    if header_values:
+                        candidates = [
+                            (method, value)
+                            for method, value in candidates
+                            if method == "header"
+                        ]
+                        distinct = header_values
+                if len(distinct) > 1:
+                    raise RequestRejected(400, "Conflicting authentication credentials")
             credential = distinct.pop() if distinct else ""
             if credential and not _TOKEN_PATTERN.fullmatch(credential):
                 raise RequestRejected(401, "Authentication required")
@@ -814,6 +838,28 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
                 )
         return values
 
+    @staticmethod
+    def _int_query(
+        query: dict[str, list[str]],
+        name: str,
+        default: int,
+        minimum: int,
+        maximum: int,
+    ) -> int:
+        """Parse a bounded non-negative integer query parameter (fail-closed 400)."""
+        raw_values = query.get(name)
+        if not raw_values:
+            return default
+        raw = (raw_values[0] or "").strip()
+        if not raw:
+            return default
+        if not raw.isdigit():
+            raise ValueError(f"invalid {name}")
+        value = int(raw)
+        if value < minimum or value > maximum:
+            raise ValueError(f"{name} out of range")
+        return value
+
     def _filtered_findings(self, query: dict[str, list[str]]):
         """Apply workbench filters without mutating the report data bundle."""
         filters = {
@@ -919,6 +965,99 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
                 "metrics": asdict(self.bundle.metrics),
             }
         )
+
+    def _live_project_root(self) -> Optional[str]:
+        """报告 bundle 绑定的项目根；--source eval 时没有运行态，返回 None。"""
+        authority = getattr(self.bundle, "authority", None)
+        if not isinstance(authority, dict):
+            return None
+        root = authority.get("project_root")
+        return root if isinstance(root, str) and root.strip() else None
+
+    def _live_attestation(self) -> dict[str, Any]:
+        """终态报告的会签判定快照（与 CLI 未会签 banner 同源）。"""
+        try:
+            a = attestation.from_bundle(self.bundle)
+            authority = getattr(self.bundle, "authority", None)
+            blockers = (
+                authority.get("gate_blockers")
+                if isinstance(authority, dict) else []
+            )
+            return {
+                "countersigned": bool(a.countersigned),
+                "status_line": a.status_line,
+                "gate_blockers": [
+                    str(item) for item in (blockers or []) if str(item).strip()
+                ][:20],
+            }
+        except Exception:
+            return {
+                "countersigned": False,
+                "status_line": "ATTESTATION UNAVAILABLE",
+                "gate_blockers": [],
+            }
+
+    def _handle_live(self, query: dict[str, list[str]]) -> None:
+        """GET /api/live：过程态聚合快照（只读、增量游标）。"""
+        try:
+            since = self._int_query(
+                query, "since_revision", 0, 0, 2_147_483_647,
+            )
+            timeline = self._int_query(query, "timeline", 20, 1, 100)
+        except ValueError as exc:
+            self._send_api_error(400, str(exc))
+            return
+        try:
+            payload = build_live_snapshot(
+                self._live_project_root(),
+                since_revision=since or None,
+                timeline_limit=timeline,
+                attestation=self._live_attestation(),
+            )
+        except Exception as exc:
+            # 不把异常文本（可能含绝对路径）回给浏览器；固定 503 + stderr 类型。
+            print(
+                f"[report_engine] ⚠ live snapshot failed: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            self._send_api_error(503, "live snapshot unavailable")
+            return
+        self._send_json(payload)
+
+    def _handle_live_coverage(self, query: dict[str, list[str]]) -> None:
+        """GET /api/live/coverage：覆盖明细分页/筛选（只读）。"""
+        try:
+            since = self._int_query(
+                query, "since_revision", 0, 0, 2_147_483_647,
+            )
+            offset = self._int_query(query, "offset", 0, 0, 1_000_000)
+            limit = self._int_query(query, "limit", 100, 1, 500)
+        except ValueError as exc:
+            self._send_api_error(400, str(exc))
+            return
+        sort = (query.get("sort", ["status"])[0] or "status").strip().lower()
+        if sort not in {"status", "unit", "module", "domain"}:
+            self._send_api_error(400, "invalid sort")
+            return
+        try:
+            payload = build_coverage_page(
+                self._live_project_root(),
+                since_revision=since or None,
+                statuses=self._query_values(query, "status"),
+                domains=self._query_values(query, "domain"),
+                modules=self._query_values(query, "module"),
+                offset=offset,
+                limit=limit,
+                sort=sort,
+            )
+        except Exception as exc:
+            print(
+                f"[report_engine] ⚠ live coverage failed: {type(exc).__name__}",
+                file=sys.stderr,
+            )
+            self._send_api_error(503, "live coverage unavailable")
+            return
+        self._send_json(payload)
 
     def _handle_pdf_export(self, query: dict[str, list[str]]) -> None:
         report_type = (
@@ -1112,6 +1251,14 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(self.registry.get_sync_overview())
             return
 
+        if path == "/api/live":
+            self._handle_live(query)
+            return
+
+        if path == "/api/live/coverage":
+            self._handle_live_coverage(query)
+            return
+
         if path.startswith("/api/"):
             if self.webui_handler and self.webui_handler.handle_api_get(self.path, self):
                 return
@@ -1120,6 +1267,27 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
 
         # Explicit report/workbench views
         view = query.get("view", [""])[0]
+
+        if path == "/" and view == "live":
+            # 无数据静态壳；数据只经 /api/live 输出（见 _is_public 注释）。
+            content = self._render_live_html().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'none'; style-src 'unsafe-inline'; "
+                "script-src 'unsafe-inline'; connect-src 'self'; "
+                "img-src 'self' data:; base-uri 'none'; form-action 'none'; "
+                "frame-ancestors 'self'",
+            )
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "SAMEORIGIN")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+            return
 
         if path == "/workbench" or (path == "/" and view == "workbench"):
             content = self._render_workbench_html().encode("utf-8")
@@ -1210,6 +1378,7 @@ class _DualTrackHTTPHandler(http.server.BaseHTTPRequestHandler):
     _render_hub_shell = _hr._render_hub_shell
     _render_projects_html = _hr._render_projects_html
     _render_sync_html = _hr._render_sync_html
+    _render_live_html = _hr._render_live_html
     _render_workbench_html = _hr._render_workbench_html
 
 

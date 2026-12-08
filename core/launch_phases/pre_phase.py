@@ -113,6 +113,41 @@ except ImportError:
         i18n = None  # type: ignore[assignment]
 
 
+def _spawn_session_watchdog(root: Path) -> None:
+    """无人值守启动后拉起单实例会话看门狗（任何失败都不阻断 pre）。
+
+    看门狗只在「有项目布局 + 非测试沙箱 + 未显式禁用」时启动：单实例由
+    ``.bugx/locks/session-watchdog-<lifecycle>.lock`` 保证，重复拉起是安全的。
+    """
+    if os.environ.get("BUGX_DISABLE_WATCHDOG"):
+        return
+    if any(os.environ.get(key) for key in (
+        "PYTEST_CURRENT_TEST", "BUGX_TEST_MODE", "BUGX_SANDBOX_TEST",
+    )):
+        return
+    script = Path(__file__).resolve().parent.parent / "runtime" / "session_watchdog.py"
+    if not script.is_file():
+        return
+    log_path = root / ".bugx" / "logs" / "watchdog.log"
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "ab") as handle:
+            subprocess.Popen(
+                [sys.executable, str(script), "run", "--root", str(root)],
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+    except Exception as exc:  # noqa: BLE001 - 看门狗绝不可阻断 pre
+        print(
+            f"[launch_bugx] ⚠ 会话看门狗启动失败（不影响 pre）: {exc}",
+            file=sys.stderr,
+        )
+
+
 _STARTUP_DEFAULTS = {
     "review_mode": "mcp-auto",
     "fix_mode": "auto",
@@ -237,6 +272,47 @@ def _prepare_project_profile(*, force: bool = False) -> dict[str, Any] | None:
     project_profile.export_project_profile(
         profile, active.knowledge_root / "project-profile.json",
     )
+    # DOC-023 设计项 4：联网协同且开启骨架缓存（默认开启，可关闭）时尝试上传脱敏骨架
+    try:
+        from core.cloud_sync.campaign_client import compute_repo_tree_state, is_campaign_enabled
+        from core.cloud_sync.campaign_doc023 import ANALYZER_SCHEMA_VERSION, pack_skeleton_payload
+        from core.cloud_sync.cloud_client import CloudClient, get_device_id
+        from core.cloud_sync.consent import campaign_skeleton_cache_enabled
+        from core.supervisor_types.target_fingerprint import manifest_units_digest
+
+        if is_campaign_enabled() and campaign_skeleton_cache_enabled():
+            root_path = resolve_project_root()
+            tstate = compute_repo_tree_state(root_path)
+            if tstate.get("ok") and tstate.get("tree_oid"):
+                from core.cloud_sync.campaign_client import resolve_campaign_project_key
+                pkey, _ = resolve_campaign_project_key(root_path)
+                mdigest = manifest_units_digest(root_path)
+                if pkey and mdigest:
+                    skeleton_obj = {
+                        "manifest_digest": mdigest,
+                        "forms": profile.get("forms") or [],
+                        "languages": profile.get("languages") or [],
+                        "classification": profile.get("classification") or {},
+                        "routing_tags": project_profile.routing_tags(profile),
+                        "profile_hash": profile.get("profile_hash") or "",
+                    }
+                    sha, b64 = pack_skeleton_payload(skeleton_obj, repo_root=root_path)
+                    cli = CloudClient()
+                    if cli.cred.token or cli.cred.api_key:
+                        cli.put_profile_skeleton(
+                            f"skel-{tstate['tree_oid'][:16]}",
+                            {
+                                "project_key": pkey,
+                                "tree_oid": tstate["tree_oid"],
+                                "manifest_digest": mdigest,
+                                "analyzer_schema_version": ANALYZER_SCHEMA_VERSION,
+                                "payload_sha256": sha,
+                                "skeleton_gzip_b64": b64,
+                                "device_id": get_device_id(),
+                            },
+                        )
+    except Exception:
+        pass
     with runtime_lock():
         state = load_runtime()
         state["project_profile_hash"] = profile.get("profile_hash")
@@ -459,6 +535,27 @@ for _fn in (
     except (AttributeError, TypeError):
         pass
 
+def _record_startup_git_state(
+    runtime: dict, *, new_session_started: bool, started: bool, had_prior_entry: bool,
+) -> None:
+    """写入会话起点快照（DOC-013：验收收据源码绑定的起点）。
+
+    采集时机有两种：显式新建会话；或本次启动把未激活的运行时拉起且尚无起点
+    快照。后者覆盖全新项目的首个会话——它不经过 ``start_or_resume_session``
+    的新建分支，此前被记成续接、起点快照一直缺失，``post --final`` 的 COMPLETE
+    收据因此被自检拒绝（source_binding.status=partial）。已有过启动记录的
+    会话补采时标记 ``resumed``：快照晚于真实会话起点。
+    """
+    existing = runtime.get("startup_git_state")
+    if new_session_started or (started and not isinstance(existing, dict)):
+        runtime["startup_git_state"] = capture_git_state(resolve_project_root())
+        snapshot = runtime["startup_git_state"]
+        if not new_session_started and had_prior_entry and isinstance(snapshot, dict):
+            snapshot["resumed"] = True
+    elif isinstance(existing, dict):
+        existing["resumed"] = True
+
+
 def _prepare_runtime_and_supervisor(st: "_PreState", memo: "_RuntimeMemo") -> int:
     """项目画像、复盘账本上下文、运行计时建立与并发调度门禁。
 
@@ -527,6 +624,7 @@ def _prepare_runtime_and_supervisor(st: "_PreState", memo: "_RuntimeMemo") -> in
                 )
             runtime["host"] = resolved_host
             runtime["life_kind"] = life_kind
+            had_prior_entry = bool(runtime.get("startup_result"))
             runtime["startup_result"] = "passed"
             runtime["autonomous_mode"] = bool(st.autonomous_mode)
             runtime["autonomous_policy"] = st.autonomous_policy
@@ -536,16 +634,17 @@ def _prepare_runtime_and_supervisor(st: "_PreState", memo: "_RuntimeMemo") -> in
             runtime["report_policy"] = normalize_report_policy(
                 st.report_policy
             ) or REPORT_POLICY_DEFAULT
-            if new_session_started:
-                runtime["startup_git_state"] = capture_git_state(
-                    resolve_project_root()
-                )
-            elif isinstance(runtime.get("startup_git_state"), dict):
-                runtime["startup_git_state"]["resumed"] = True
+            _record_startup_git_state(
+                runtime,
+                new_session_started=new_session_started,
+                started=started,
+                had_prior_entry=had_prior_entry,
+            )
             if not runtime.get("startup_observation"):
                 runtime["startup_observation"] = "clean"
             if not runtime.get("startup_intent"):
-                runtime["startup_intent"] = "new_session" if new_session_started else "resume"
+                first_entry = new_session_started or (started and not had_prior_entry)
+                runtime["startup_intent"] = "new_session" if first_entry else "resume"
             save_runtime(runtime)
         # 原实现在此处执行 nonlocal ``runtime_state = runtime``，让随后的
         # ``_runtime()`` 返回刚写入的新快照。抽帧后该赋值会退化成**死局部变量**
@@ -558,6 +657,54 @@ def _prepare_runtime_and_supervisor(st: "_PreState", memo: "_RuntimeMemo") -> in
         if new_session_started:
             close_runtime("aborted", reason="runtime start failed")
         return 1
+    # 无人值守：拉起会话看门狗，用真实进展证据维持心跳并为孤儿误杀兜底。
+    # 这里放在 runtime 落盘之后、任何可能 long-run 的门禁之前。
+    if st.autonomous_mode and uses_project_layout():
+        _spawn_session_watchdog(resolve_project_root())
+    try:
+        from core.cloud_sync.campaign_client import is_campaign_enabled, pre_join_and_claim
+        campaign_active = is_campaign_enabled(cli_networked=st.networked)
+    except Exception:
+        campaign_active = False
+        pre_join_and_claim = None  # type: ignore[assignment]
+
+    campaign_units_override: list[str] | None = None
+    if campaign_active and pre_join_and_claim is not None:
+        from core.launch_phases.supervisor_bridge import supervisor_state_path, supervisor_units
+        all_manifest_units = supervisor_units()
+        camp_res = pre_join_and_claim(
+            resolve_project_root(),
+            unit_ids=all_manifest_units,
+            state_path=supervisor_state_path(),
+            lifecycle_id=runtime.get("lifecycle_id"),
+            round_id=runtime.get("round_id"),
+            claim_limit=st.campaign_limit,
+        )
+        st.campaign_result = camp_res
+        camp_status = camp_res.get("status")
+        if camp_status in {"gate_blocked", "ensure_failed", "claim_failed"}:
+            detail = "; ".join(str(e) for e in (camp_res.get("errors") or [])) or "多设备协同准入失败"
+            print(f"[campaign] ✗ {detail}")
+            if new_session_started:
+                close_runtime("aborted", reason=f"campaign join blocked: {detail[:120]}")
+            return 1
+        if camp_status == "empty_allocation":
+            print(
+                f"[campaign] ℹ 协同队列当前无可认领单元 (campaign={camp_res.get('campaign_id')})，"
+                "本设备安全跳过启动并退出 0。"
+            )
+            st.campaign_empty = True
+            if new_session_started:
+                close_runtime("completed", reason="campaign_empty_allocation")
+            st.runtime = runtime
+            st.started = started
+            st.lesson_context = lesson_ctx
+            return 0
+        campaign_units_override = list(camp_res.get("allocated_units") or [])
+        if camp_res.get("serial_exception") and not allow_serial:
+            allow_serial = True
+            serial_reason = serial_reason or "campaign allocated < 2 units (small remaining batch)"
+
     try:
         serial_identity = _serial_runtime_identity(runtime) if allow_serial else None
     except (TypeError, ValueError) as exc:
@@ -577,6 +724,7 @@ def _prepare_runtime_and_supervisor(st: "_PreState", memo: "_RuntimeMemo") -> in
                 {"max_round_wall_seconds": st.max_round_wall_seconds}
                 if st.max_round_wall_seconds is not None else None
             ),
+            coverage_units=campaign_units_override,
         )
     except (OSError, ValueError) as exc:
         close_runtime("aborted", reason="Supervisor setup failed")
@@ -633,7 +781,21 @@ def _prepare_runtime_and_supervisor(st: "_PreState", memo: "_RuntimeMemo") -> in
             close_runtime("aborted", reason="serial authorization failed")
             print(f"✗ 串行授权未能绑定到当前 Supervisor: {exc}")
             return 1
+    if campaign_active:
+        try:
+            from core.cloud_sync.campaign_doc023 import pull_and_merge_attack_graph
+            from core.launch_phases.supervisor_bridge import supervisor_state_path
+            pull_and_merge_attack_graph(resolve_project_root(), supervisor_state_path())
+        except Exception:
+            pass
     _seed_attack_graph(supervisor_state, runtime)
+    if campaign_active:
+        try:
+            from core.cloud_sync.campaign_doc023 import flush_attack_graph_outbox
+            from core.launch_phases.supervisor_bridge import supervisor_state_path
+            flush_attack_graph_outbox(supervisor_state_path())
+        except Exception:
+            pass
     st.runtime = runtime
     st.started = started
     st.supervisor_state = supervisor_state
@@ -774,6 +936,13 @@ def _print_pre_ready_summary(st: "_PreState", memo: "_RuntimeMemo") -> int:
         f"  Supervisor 已就绪：{len(supervisor_state.get('coverage', {}))} 个覆盖单元；"
         f"max_concurrency={supervisor_state.get('budget', {}).get('max_concurrency', 'auto')}"
     )
+    if isinstance(st.campaign_result, dict) and st.campaign_result.get("campaign_id"):
+        print(
+            f"  [campaign] 已加入多设备协同 (campaign={st.campaign_result.get('campaign_id')}, "
+            f"device={st.campaign_result.get('device_id')}, "
+            f"allocated={len(st.campaign_result.get('allocated_units') or [])}, "
+            f"lease={st.campaign_result.get('lease_id')})"
+        )
     for warning in _capacity_forecast_warnings(supervisor_state):
         print(warning)
     if todo_path:
@@ -869,7 +1038,9 @@ def pre(polling_policy: str | None = None,
         refresh_probes: bool = False,
         autonomous: bool = False,
         max_round_wall_seconds: str | float | None = None,
-        host: str | None = None) -> int:
+        host: str | None = None,
+        networked: bool | None = None,
+        campaign_limit: str | int | None = None) -> int:
     """读取已分层的启动配置并执行无需交互的准备流程。
 
     参数校验和不可恢复的完整性错误仍会返回非零码；可选工具缺失会记录
@@ -917,6 +1088,8 @@ def pre(polling_policy: str | None = None,
         allow_serial=allow_serial,
         serial_reason=serial_reason,
         bootstrap_coverage=bootstrap_coverage,
+        networked=networked,
+        campaign_limit=(int(campaign_limit) if campaign_limit is not None and str(campaign_limit).strip() else None),
     )
     memo = _RuntimeMemo()
 
@@ -993,6 +1166,8 @@ def pre(polling_policy: str | None = None,
     code = _prepare_runtime_and_supervisor(st, memo)
     if code:
         return code
+    if st.campaign_empty:
+        return 0
     if st.autonomous_mode and _ensure_autonomous_prep_record() != 0:
         if st.new_session_started:
             close_runtime("aborted", reason="autonomous prep record failed")

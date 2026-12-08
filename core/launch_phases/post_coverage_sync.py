@@ -205,66 +205,82 @@ def reconcile_checkpoint_coverage() -> int:
         gate = supervisor.parallel_gate()
         if bool(gate.get("target_drift")):
             raise ValueError("Supervisor target drift，拒绝使用旧 checkpoint 覆盖当前清单")
-        evidence_path = manifest.with_name("coverage-evidence.json")
-        report = coverage_evidence.validate_manifest(
-            evidence_path,
-            workspace_root=root,
-            expected_units=covered_ids,
-            expected_targets={unit: target_fingerprint for unit in covered_ids},
-        )
-        invalid = {
-            "missing": list(report.missing),
-            "invalid": list(report.invalid),
-            "stale": list(report.stale),
-            "duplicate": list(report.duplicate),
-            "conflicts": list(report.conflicts),
-        }
-        problems = {key: value for key, value in invalid.items() if value}
-        if problems:
-            raise ValueError(
-                "Supervisor covered checkpoint evidence 未通过校验: "
-                + json.dumps(problems, ensure_ascii=False, sort_keys=True)
-            )
 
-        def evidence_field(evidence: Any, field: str, default: Any = None) -> Any:
-            if isinstance(evidence, Mapping):
-                return evidence.get(field, default)
-            return getattr(evidence, field, default)
+        # DOC-023 设计项 3：拆分跨 commit 继承单元（持云端摘要凭证）与本轮本地实跑单元
+        inherited_proofs: dict[str, dict[str, Any]] = {}
+        try:
+            from core.cloud_sync.campaign_doc023 import load_inherited_coverage_proofs
+            sup_path = getattr(supervisor, "state_path", None)
+            if sup_path is not None:
+                inherited_proofs = load_inherited_coverage_proofs(
+                    sup_path,
+                    expected_target_fingerprint=target_fingerprint,
+                )
+        except Exception:
+            inherited_proofs = {}
+        local_covered_ids = {u for u in covered_ids if u not in inherited_proofs}
 
-        def finding_targets_unit(finding: Any, unit_id: str) -> bool:
-            if isinstance(finding, Mapping):
-                finding_unit = finding.get("unit_id")
-                target_units = finding.get("target_units")
-            else:
-                finding_unit = getattr(finding, "unit_id", None)
-                target_units = getattr(finding, "target_units", None)
-            return finding_unit == unit_id or (
-                isinstance(target_units, (list, tuple, set, frozenset))
-                and unit_id in target_units
+        if local_covered_ids:
+            evidence_path = manifest.with_name("coverage-evidence.json")
+            report = coverage_evidence.validate_manifest(
+                evidence_path,
+                workspace_root=root,
+                expected_units=local_covered_ids,
+                expected_targets={unit: target_fingerprint for unit in local_covered_ids},
             )
+            invalid = {
+                "missing": list(report.missing),
+                "invalid": list(report.invalid),
+                "stale": list(report.stale),
+                "duplicate": list(report.duplicate),
+                "conflicts": list(report.conflicts),
+            }
+            problems = {key: value for key, value in invalid.items() if value}
+            if problems:
+                raise ValueError(
+                    "Supervisor covered checkpoint evidence 未通过校验: "
+                    + json.dumps(problems, ensure_ascii=False, sort_keys=True)
+                )
 
-        evidence_by_unit = {
-            str(evidence_field(record, "unit_id")): record
-            for record in report.records
-        }
-        findings = getattr(state, "findings", ()) or ()
-        for unit_id in covered_ids:
-            evidence = evidence_by_unit.get(unit_id)
-            passed = (
-                evidence is not None
-                and evidence_field(evidence, "status") == "passed"
-                and evidence_field(evidence, "exit_code") == 0
-            )
-            poc = evidence is not None and (
-                evidence_field(evidence, "reproduced_crash", False) is True
-                or evidence_field(evidence, "evidence_type", "")
-                in {"reproduction_poc", "exploit_poc"}
-            )
-            related_finding = any(
-                finding_targets_unit(finding, unit_id) for finding in findings
-            )
-            if not passed and not (poc and related_finding):
-                raise ValueError(f"Supervisor covered unit 缺少 passed evidence: {unit_id}")
+            def evidence_field(evidence: Any, field: str, default: Any = None) -> Any:
+                if isinstance(evidence, Mapping):
+                    return evidence.get(field, default)
+                return getattr(evidence, field, default)
+
+            def finding_targets_unit(finding: Any, unit_id: str) -> bool:
+                if isinstance(finding, Mapping):
+                    finding_unit = finding.get("unit_id")
+                    target_units = finding.get("target_units")
+                else:
+                    finding_unit = getattr(finding, "unit_id", None)
+                    target_units = getattr(finding, "target_units", None)
+                return finding_unit == unit_id or (
+                    isinstance(target_units, (list, tuple, set, frozenset))
+                    and unit_id in target_units
+                )
+
+            evidence_by_unit = {
+                str(evidence_field(record, "unit_id")): record
+                for record in report.records
+            }
+            findings = getattr(state, "findings", ()) or ()
+            for unit_id in local_covered_ids:
+                evidence = evidence_by_unit.get(unit_id)
+                passed = (
+                    evidence is not None
+                    and evidence_field(evidence, "status") == "passed"
+                    and evidence_field(evidence, "exit_code") == 0
+                )
+                poc = evidence is not None and (
+                    evidence_field(evidence, "reproduced_crash", False) is True
+                    or evidence_field(evidence, "evidence_type", "")
+                    in {"reproduction_poc", "exploit_poc"}
+                )
+                related_finding = any(
+                    finding_targets_unit(finding, unit_id) for finding in findings
+                )
+                if not passed and not (poc and related_finding):
+                    raise ValueError(f"Supervisor covered unit 缺少 passed evidence: {unit_id}")
 
     updated_rows = [
         replace(row, status="已覆盖")
@@ -273,7 +289,25 @@ def reconcile_checkpoint_coverage() -> int:
         for row in rows
     ]
     if getattr(state, "coverage_complete", False):
-        uncovered = [row for row in updated_rows if row.status != "已覆盖"]
+        allocated_subset = None
+        try:
+            from core.cloud_sync.campaign_client import read_bound_allocated_units
+            sup_path = getattr(supervisor, "state_path", None)
+            allocated_subset = read_bound_allocated_units(
+                root,
+                state_path=sup_path,
+                expected_lifecycle_id=getattr(state, "round_id", None),
+            )
+        except Exception:
+            allocated_subset = None
+        uncovered = [
+            row for row in updated_rows
+            if row.status != "已覆盖"
+            and (
+                allocated_subset is None
+                or module_coverage.coverage_unit_id(row) in allocated_subset
+            )
+        ]
         if uncovered:
             raise ValueError(
                 "Supervisor 宣告 coverage_complete，但 lifecycle 清单仍有未覆盖单元: "

@@ -273,6 +273,7 @@ class UnitPriorityScheduler:
         self.unit_trials: dict[str, int] = defaultdict(int)
         self.unit_rewards: dict[str, float] = defaultdict(float)
         self.unit_unpicked_cycles: dict[str, int] = defaultdict(int)
+        self.remote_skip_fingerprints: set[str] = set()
 
         if self.root:
             self._try_load_scheduler_history()
@@ -352,6 +353,36 @@ class UnitPriorityScheduler:
         except Exception:
             pass
 
+    def refresh_campaign_context(self) -> dict[str, Any]:
+        """DOC-023 轮次边界刷新远端 Attack Graph 与 Finding 去重视图（不在 score_unit 热路径调用）。"""
+        if not self.root:
+            return {"status": "no_root"}
+        try:
+            from core.cloud_sync.campaign_client import is_campaign_enabled, resolve_active_state_path
+            from core.cloud_sync.campaign_doc023 import (
+                load_cached_skip_fingerprints,
+                pull_and_merge_attack_graph,
+                refresh_finding_arbitration_cache,
+            )
+
+            if not is_campaign_enabled():
+                return {"status": "campaign_disabled"}
+            sp = resolve_active_state_path(self.root)
+            if sp is None:
+                return {"status": "no_active_campaign"}
+            ag_res = pull_and_merge_attack_graph(self.root, sp)
+            if ag_res.get("merged", 0) > 0:
+                self._try_load_attack_graph()
+            refresh_finding_arbitration_cache(sp)
+            self.remote_skip_fingerprints = load_cached_skip_fingerprints(sp)
+            return {
+                "status": "refreshed",
+                "graph_merged": ag_res.get("merged", 0),
+                "skip_fingerprints": len(self.remote_skip_fingerprints),
+            }
+        except Exception:
+            return {"status": "degraded"}
+
     def advance_cycle(
         self,
         selected_unit_id: str | None = None,
@@ -364,6 +395,7 @@ class UnitPriorityScheduler:
                     self.unit_unpicked_cycles[u] += 1
         if selected_unit_id:
             self.unit_unpicked_cycles[selected_unit_id] = 0
+        self.refresh_campaign_context()
         self.save_history()
 
     def _attack_graph_snapshot_path(self) -> Path | None:
@@ -1544,13 +1576,26 @@ class ZombieDetector:
                 # （collect 建约时 lease_seconds=1800），断流超窗不再构成僵尸
                 # 证据，交给租约到期兜底——否则长判读波次的 claim 必被误杀。
                 provider = str(getattr(claim, "provider", "") or "")
+                is_judge_bookkeeping = provider.startswith("judge-")
                 if (
                     pid is None
                     and silence > heartbeat_timeout_window
-                    and not provider.startswith("judge-")
+                    and not is_judge_bookkeeping
                 ):
                     return True, "heartbeat_timeout_no_process_evidence"
-                if silence > remaining_lease + heartbeat_timeout_window:
+                # 2026-12-05 tokcaddy W28 实测：judge collect/settle 的簿记
+                # claim 没有独立进程、设计上不心跳，存活契约就是租约本身
+                # （lease_seconds=1800）。上面的租约到期判定已经兜底，但这里
+                # 第二个断流判据仍会在 silence > 剩余租约 + 450s（30 分钟租约
+                # 约 18.75 分钟）时提前预占——长判读波次渲染 25.5 分钟后，
+                # settle 的 status() 清扫把 8 个仍有效租约的 claim 标成
+                # expired，随后 8 条 clean 裁决全部因「无 active/submitted
+                # claim」被静默跳过（宿主观测为 accepted=0）。该类 claim 必须
+                # 两种断流判据都豁免，只由租约到期/显式释放终止。
+                if (
+                    not is_judge_bookkeeping
+                    and silence > remaining_lease + heartbeat_timeout_window
+                ):
                     return True, "heartbeat_timeout_beyond_lease"
 
         return False, ""

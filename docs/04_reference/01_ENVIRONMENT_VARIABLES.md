@@ -162,6 +162,7 @@ Dev 诊断的停止条件：engine path 不是当前 checkout、出现未知来�
 | `BUGX_NODE_BIN` / `BUGX_NPM_BIN` | 使用 npm/MCP runtime 且默认 Node 不可用 | 可执行文件路径 | current process/runtime；不代表 Host 已 ready |
 | `BUGX_NON_INTERACTIVE` | CI/headless 已明确准备好所有选择 | `1` | current process；不会替用户同意 cloud、修复或删除动作 |
 | `BUGX_DISABLE_VERSION_CHECK` | air-gap 或用户不希望启动时提示更新 | `1`/`true`/`yes`；默认未设置 | current process；只关闭启动阶段的后台版本提示，不关闭显式 `bugx update --check` 或 `bugx update` |
+| `BUGX_DISABLE_WATCHDOG` | 排障时需关闭无人值守会话看门狗自动拉起 | `1`/`true`/`yes`；默认未设置 | current process；只阻止 `pre --autonomous` 启动 `session_watchdog.py`，不改变 runtime 状态机或已有看门狗进程 |
 | `BUGX_CLOUD_CONFIG` | 需要把云端配置放在受控用户目录，或做一次性隔离配置 | 文件路径；默认 `~/.bugx/cloud-config.json` | user-global；改变 consent、scope/detail/policy、Base URL 等云配置，可能改变所有项目的网络行为 |
 | `BUGX_CLOUD_CREDENTIALS` / `BUGX_CLOUD_DEVICE_ID` | 需要隔离登录凭据或设备身份文件 | 文件路径；默认位于 `~/.bugx/` | user-global；只设置路径，不要把 token/ID 值直接写进变量说明、项目或日志 |
 | `BUGX_CLOUD_API_BASE` | 需要使用已授权的自建/代理云端 | HTTPS URL；默认由云端配置/正式端点决定 | remote destination；改变 auth、cloud sync、bundle upload、log-report 等网络目的地，必须重新核对 TLS/权限 |
@@ -220,6 +221,7 @@ bugx update --check --root /path/to/project
 | `BUGX_CLI_SOURCE` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `interfaces/cli/bugx_cli/commands/lifecycle.py` | `""` | `interfaces/cli/bugx_cli/commands/lifecycle.py` |
 | `BUGX_CODEBASE_MEMORY_TIMEOUT_SECONDS` | 正秒数 | codebase-memory 探针超时 | `无默认(None/空)` | `core/probes/codebase_memory_probe.py` |
 | `BUGX_DISABLE_EXTERNAL_SAST` | 1 | 禁用外部 SAST 工具（semgrep/bandit 等），仅用内置探针 | `无默认(None/空)` | `core/probes/sast_probe.py` |
+| `BUGX_DISABLE_WATCHDOG` | 1 | 禁止 `pre --autonomous` 自动拉起无人值守会话看门狗 | `无默认(None/空)` | `core/launch_phases/pre_phase.py` |
 | `BUGX_DOCTOR_NO_LLM` | 1 | doctor 跳过 LLM 顾问 | `无默认(None/空)` | `interfaces/cli/bugx_cli/infra/ai_advisor.py` |
 | `BUGX_ENV` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/infra/client_metadata.py` | `""` | `core/infra/client_metadata.py` |
 | `BUGX_FORCE_INSTALL` | 1 | 跳过安装前置确认 | `无默认(None/空)` | `core/launch_phases/supervisor_bridge.py` |
@@ -242,6 +244,7 @@ bugx update --check --root /path/to/project
 | `BUGX_NONINTERACTIVE` | 1 | 强制非交互模式（全部 gate 走默认或回灌） | `""` | `core/cloud_sync/onboard_wizard.py` |
 | `BUGX_NON_INTERACTIVE` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/cloud_sync/onboard_wizard.py (+2 处)` | `无默认(None/空)` | `core/cloud_sync/onboard_wizard.py (+2 处)` |
 | `BUGX_NO_AUTO_HEAL` | 1 | 禁用自动自愈（.bugx 布局损坏时 fail-closed 而非重建） | `无默认(None/空)` | `interfaces/cli/bugx_cli/infra/ai_advisor.py` |
+| `BUGX_NO_AUTO_PYTHON` | 1 | 禁用 npm 包装器在缺失系统 Python 3.11+ 时自动下载独立便携运行时 | `无默认(None/空)` | `scripts/python-bootstrap.mjs` |
 | `BUGX_NO_PROGRESS` | 1 | 禁用进度条输出（CI/日志采集环境） | `无默认(None/空)` | `interfaces/cli/bugx_cli/commands/agent.py` |
 | `BUGX_NPM_BIN` | 绝对路径 | 覆盖 npm 可执行文件路径 | `无默认(None/空)` | `core/mcp_runtime_support/environment.py` |
 | `BUGX_OFFLINE` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/cloud_sync/endpoint_router.py (+2 处)` | `无默认(None/空)` | `core/cloud_sync/endpoint_router.py (+2 处)` |
@@ -254,8 +257,10 @@ bugx update --check --root /path/to/project
 | `BUGX_PROBE_TIMEOUT_SECONDS` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/probes/codebase_memory_probe.py (+1 处)` | `无默认(None/空)` | `core/probes/codebase_memory_probe.py (+1 处)` |
 | `BUGX_PROFILE_NO_LLM` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/project_profiler/arbitrator.py (+2 处)` | `必填` | `core/project_profiler/arbitrator.py (+2 处)` |
 | `BUGX_PROJECT_ROOT` | 绝对路径 | 钉住项目根目录，优先级高于 cwd 探查 | `""` | `core/bugx_paths.py (+11 处)` |
-| `BUGX_PYTHON` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/infra/python_runtime.py` | `必填` | `core/infra/python_runtime.py` |
-| `BUGX_PYTHON_RUNTIME_DIR` | 绝对路径 | 覆盖 Python 运行时目录 | `无默认(None/空)` | `core/infra/python_runtime.py` |
+| `BUGX_PYTHON` | 字符串（按消费点校验） | 覆盖默认 Python 解释器路径；显式设置且不可用时不自动下载 | `必填` | `core/infra/python_runtime.py`、`scripts/python-bootstrap.mjs` |
+| `BUGX_PYTHON_MIRROR` | URL 基地址 | 替换 `runtime.lock.json` 默认 GitHub Release 下载源域名（保留后续路径） | `无默认(None/空)` | `scripts/python-bootstrap.mjs` |
+| `BUGX_PYTHON_RUNTIME_DIR` | 绝对路径 | 覆盖独立便携 Python 运行时存放目录（优先级高于 `BUGX_HOME/python`） | `无默认(None/空)` | `core/infra/python_runtime.py`、`scripts/python-bootstrap.mjs` |
+| `BUGX_PYTHON_URL` | 完整 URL | 直接指定独立便携 Python `.tar.gz` 下载源（仍强校验 SHA-256） | `无默认(None/空)` | `scripts/python-bootstrap.mjs` |
 | `BUGX_RECON_REFRESH` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/launch_phases/pre_recon_scout.py` | `无默认(None/空)` | `core/launch_phases/pre_recon_scout.py` |
 | `BUGX_RECON_TIMEOUT` | 正秒数 | 侦察阶段超时上限 | `无默认(None/空)` | `core/launch_phases/pre_recon_scout.py (+1 处)` |
 | `BUGX_REPORT_REDACTION` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/report_engine/report_client.py` | `REDACTION_DEFAULT` | `core/report_engine/report_client.py` |

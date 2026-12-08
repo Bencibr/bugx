@@ -79,6 +79,17 @@ from .agent_workspace import (
     TargetDriftError,
     WorkspaceOwnershipError,
 )
+from .blind_eval import (
+    BlindEvalError,
+    materialize_blind_corpus,
+    unblind_findings,
+)
+from .sarif_benchmark import (
+    SarifBenchmarkError,
+    cwe_hierarchy_score,
+    load_ground_truth,
+    score_sarif,
+)
 
 __all__ = [
     # agent_artifacts
@@ -143,4 +154,13 @@ __all__ = [
     "OriginWriteViolationError",
     "TargetDriftError",
     "WorkspaceOwnershipError",
+    # blind_eval
+    "BlindEvalError",
+    "materialize_blind_corpus",
+    "unblind_findings",
+    # sarif_benchmark
+    "SarifBenchmarkError",
+    "cwe_hierarchy_score",
+    "load_ground_truth",
+    "score_sarif",
 ]

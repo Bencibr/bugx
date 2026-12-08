@@ -718,12 +718,46 @@ def invalidate_coverage(
     if not isinstance(reason, str) or not reason.strip():
         raise InvalidCheckpoint("invalidate_coverage 必须提供非空 reason")
     wanted = coverage_sync.normalize_units(units)
-    return self._mutate(
+    result = self._mutate(
         lambda state, now: coverage_sync.apply_invalidation(
             self, state, now,
             units=wanted, reason=reason, expected_revision=expected_revision,
         )
-    )  # type: ignore[return-value]
+    )
+    reverted = [
+        str(u).strip()
+        for u in (result.get("reverted") or result.get("invalidated") or [])
+        if str(u).strip()
+    ]
+    if reverted:
+        try:
+            from core.cloud_sync.campaign_client import enqueue_from_supervisor_commit, read_campaign_binding
+            from core.cloud_sync.campaign_doc023 import purge_inherited_coverage_units
+            from core.cloud_sync.cloud_client import CloudClient
+
+            # DOC-023 §2.3 #5：严格 purge-first 先清理本地继承凭证再上报云端失效
+            purge_inherited_coverage_units(self.state_path, reverted)
+            enqueue_from_supervisor_commit(
+                self.state_path,
+                self.status(),
+                coverage_delta={u: "reverted" for u in reverted},
+                checkpoint_id=f"revert:{result.get('revision', '')}:{reason[:32]}",
+                action="revert",
+            )
+            binding = read_campaign_binding(self.state_path)
+            if binding and binding.get("campaign_id"):
+                CloudClient().invalidate_campaign_units(
+                    str(binding["campaign_id"]),
+                    {
+                        "device_id": binding["device_id"],
+                        "participant_id": binding["participant_id"],
+                        "unit_ids": reverted,
+                        "reason": reason,
+                    },
+                )
+        except Exception:
+            pass
+    return result  # type: ignore[return-value]
 
 def verify_finding(
     self, *, finding: str, recipe: Mapping[str, object],

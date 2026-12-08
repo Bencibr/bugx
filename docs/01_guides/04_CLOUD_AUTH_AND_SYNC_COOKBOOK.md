@@ -46,3 +46,50 @@ bugx auth status --root . --verify --json
 | `429` Provider Rate Limit | 宿主模型或网关限流（`.bugx/state/provider-window.json`） | 等待窗口结束再重试，禁止删除限制文件绕过 |
 | Darwin 私网 `Errno 65/51` | macOS 本地网络权限 (TCC) 拦截 Python 直连 | 查看 `bugx doctor --root .` 的 `/usr/bin/curl` 影子探活结果，授予定期权限 |
 | `ack_pending=true` | 本地导入已提交但远端 ACK 未完成 | 保留本地 ledger 与 cursor，排查网络认证后重新执行原 scope 的 `cloud sync` |
+
+## 5. 云端判读与源码出网同意
+
+云端判读会把判读包（源码切片、依赖切片与探针输出）经 BugX 服务端转给服务端配置的第三方模型。默认关闭，
+需要服务端已部署判读中继端点。
+
+```bash
+# 1. 首次开启：会提示将发送什么，需显式确认；公司设备若被策略硬禁止则无法开启
+bugx config set judge.source_egress true --acknowledge-source-egress
+
+# 2. 先校准当前服务端模型（用本项目的历史判读包重放；语料不足会判未验证）
+bugx engine judge --calibrate --model <provider/model>
+
+# 3. 正常收集判读包后改为走云端
+bugx engine judge            # 收集，产出 state/judge/packages-<ts>.json
+bugx engine judge --relay    # 返回 0 才是全部有裁决；2 表示有未裁决，可重试
+bugx engine judge --settle <上一步输出的 relay-verdicts 文件>
+```
+
+- `--relay` 返回 3 表示源码出网被拒：同意项未开启，或设备被策略硬禁止。
+- 出网前会剥离本机路径；判读包里若含密钥、令牌等凭据，该包会被拒绝发送。
+- 撤回同意：`bugx config set judge.source_egress false`。查看或移出已校准模型：`bugx engine judge --list-calibration`、`--revoke-calibration <provider/model>`。
+
+## 6. 多设备云端并发与接力挖掘
+
+当家里电脑和公司电脑登录同一个 BugX 账号并审计同一 Git 仓库同一 commit 时，可开启协同协调层（**默认关闭**，开启后两台机器只分配并审计互不重叠的单元子集，源码不出本机）：
+
+```bash
+# 1. 全局默认开启或单次命令行显式开启（二者等价；--no-networked 可强制单机）
+bugx config set cloud.campaign_enabled true
+# 或单次开启：
+bugx engine pre --root . --networked [--campaign-limit 8]
+
+# 2. 查看多设备实时汇总进度与各设备贡献
+bugx campaign status --root . [--campaign-id <id>] [--json]
+
+# 3. 离线恢复后手动排干本机待同步 FIFO 队列（pre/post 也会自动排干）
+bugx campaign sync --root . [--json]
+
+# 4. 提前退场时释放本机认领但未完成的单元租约
+bugx campaign release --root . [--campaign-id <id>]
+```
+
+- **加入前置门禁（五条件）**：有效云端登录凭据、跨端一致 `project_key`（`.bugx/cloud-project.json`/`.bugx-project.json` 或 Git `origin` 推导）、工作树干净（排除 `.bugx/` 与未跟踪 `.agents/`）、有效非空覆盖清单摘要、客户端 Build 不低于该 Campaign 最低要求。
+- **不重叠子集与空闲退出**：每台设备只在本地 Supervisor 运行服务端分配给自己的一份子集 `S`（`< 2` 单元自动走串行例外），若全局已无 `pending` 单元则 `pre` 干净返回退出码 `0`。
+- **离线容错**：网络中断时，本机 `submit_checkpoint` / 撤回仍写入 `.bugx/.../state/campaign-outbox.json`，待联网时由 `bugx campaign sync`、`post` 或下次 `pre` 按 FIFO 幂等补发。
+- **账号设备数上限**：单账号可绑定与并发参与协同的设备数由服务端后台「系统设置 → 云端同步限额」动态配置（`cloud.device_limit.enabled` 开关，普通账号默认 `5` 台、VIP 账号默认 `20` 台）。已绑定设备达上限仍可重登与续租，超出限额的新设备会被立即拒绝并提示下线旧设备或升级 VIP。

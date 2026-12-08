@@ -1,6 +1,6 @@
 # BugX Core Runtime Subsystem (核心运行时、环境与基础设施)
 
-> **版本契约**: `0.1.20` | **所属分层**: `Layer 0: 基础设施与操作系统抽象`
+> **版本契约**: `0.1.22` | **所属分层**: `Layer 0: 基础设施与操作系统抽象`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 物理条目索引覆盖)
 
@@ -118,6 +118,7 @@ flowchart TD
 | `interactive_menu.py` | 终端交互式列表与单选/多选菜单渲染器 | `select_one` |
 | `log_analytics.py` | 审计日志聚类、关键词过滤与流式实时分析器 | `get_log_records`, `tail_logs` |
 | `health_probe.py` | 运行期日志健康聚合探针与全局引擎默认原子热对齐 | `collect_runtime_health_alerts`, `ensure_global_engine_fresh` |
+| `mcp_bloat_guard.py` | 环境探测时执行的宿主 MCP schema 膨胀守卫，防止大体量未使用的工具定义抬高每轮上下文开销 | `reconcile_host_mcp_bloat` |
 | `mining_quality_framework.py` | 攻防挖掘质量度量、高危表面拓扑探测与探索覆盖评估 | `MineableSubject`, `MiningSurfaceExplorer` |
 | `model_runner.py` | 多模型 CLI 适配器、调用执行容器与统一输出解析器 | `ProviderAdapter`, `RunnerAdapterError` |
 | `platform_adapter.py` | 移动真机与模拟器（ADB/iOS Simulator）底层命令桥接与状态提取 | `AdapterError`, `parse_adb_devices` |
@@ -132,8 +133,10 @@ flowchart TD
 | `seed_drill.py` | 种子测试用例自动化下钻、变异演练与脆弱路径验证 | `DrillError`, `build`, `verify` |
 | `self_audit.py` | BugX 引擎自身代码质量、门禁与探针健康度自审自愈工具 | `SelfAuditError`, `run_audit` |
 | `session_profile.py` | 单次审计任务会话特征、预算配额与环境上下文快照管理 | `LegacySharePolicyError`, `profile_path` |
+| `session_watchdog.py` | 无人值守会话看门狗：宿主 MCP 通道长时间不在场时继续维护运行时会话心跳，防止运行时被误判为已中止 | `run`, `status`, `INTERVAL_SECONDS`, `HEARTBEAT_WRITE_SECONDS` |
 | `setup_ui_env.py` | 初始化 UI 自动化与浏览器测试所需的前端驱动与无头环境 | `node_ok`, `sh` |
 | `startup_environment.py` | 启动前运行环境探测、Git状态断言与执行环境预检 | `StartupEnvironment`, `detect_git` |
+| `startup_policies.py` | 审查、轮询、修复、提交四个启动策略的规范值域与输入归一，写入侧与读取侧共用同一份可接受值 | `normalize_policy`, `policy_choices`, `policy_invalid_message` |
 | `sync_store.py` | 提供线程安全与进程安全的文件锁及全局/项目键值持久化存储 | `SyncStore`, `SyncStoreError` |
 | `tool_install_targets.py` | 动态分析与探针所需外部第三方工具自动安装策略与目标配置 | 工具安装目标规范 |
 

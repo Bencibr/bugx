@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -185,6 +186,7 @@ def verify_receipt_coverage_contract(
     # 唯一能揭穿它的办法——重算值与声明值必须相等）
     supervisor_path = artifact_files.get("audit-supervisor.json")
     if supervisor_path is not None and supervisor_path.is_file():
+        supervisor = None
         try:
             from core.secure_atomic import read_regular_file
 
@@ -194,38 +196,86 @@ def verify_receipt_coverage_contract(
             (errors if debt_expected else warnings).append(message)
             supervisor = None
         if isinstance(supervisor, dict):
-            # 走「读不出来 ⇒ None」那条路：``converge_forensics`` 在空账本时会给
-            # 0（= 没有债务），那会把「读不出来」重新折叠成「没有债务」
-            # （修复轮复核 E3-R2-D5 / E4-BL-N13）。
-            recomputed = coverage_debt_units(supervisor)
-            if recomputed is None:
-                if isinstance(declared, int) and not isinstance(declared, bool):
-                    errors.append(
-                        f"密封账本不可用或为空：无法按权威口径重算覆盖债务，"
-                        f"收据声明的 {declared} 无法核实"
-                        "（『读不出来』不得被折叠成『没有债务』——修复轮复核 E3-R2-D5）"
+            # v2 存储：主快照不再内嵌 coverage（coverage_sha256 绑定 sidecar 原始字节）。
+            # 必须按绑定哈希逐字节校验 sidecar 后才允许还原账本（否则改任一 @@
+            # 单元状态即可伪造 0 债务而仍通过）。主快照 revision 与 sidecar
+            # payload.revision、schema 一并核对——与 StateStore._merge_coverage_sidecar
+            # 同口径（DOC-STORAGE-V2）。
+            _cov = supervisor.get("coverage")
+            _cov_sha = supervisor.get("coverage_sha256")
+            if not isinstance(_cov, dict) and isinstance(_cov_sha, str) and _cov_sha:
+                _sidecar_error = None
+                _merged = None
+                for _suffix in (".coverage.json", ".coverage.bak.json"):
+                    _candidate = supervisor_path.with_name(supervisor_path.name + _suffix)
+                    if _candidate.is_symlink():
+                        continue
+                    try:
+                        _raw = read_regular_file(_candidate)
+                    except Exception:
+                        continue
+                    if hashlib.sha256(_raw).hexdigest() != _cov_sha.lower():
+                        continue
+                    try:
+                        _side = json.loads(_raw.decode("utf-8"))
+                    except Exception:
+                        continue
+                    if (
+                        isinstance(_side, dict)
+                        and _side.get("schema") == "bugx-coverage-sidecar/1"
+                        and int(_side.get("revision") or 0) == int(supervisor.get("revision") or 0)
+                        and isinstance(_side.get("coverage"), dict)
+                    ):
+                        _merged = {str(k): str(v) for k, v in _side["coverage"].items()}
+                        break
+                if _merged is not None:
+                    supervisor = dict(supervisor, coverage=_merged)
+                else:
+                    _msg = (
+                        "密封账本覆盖分片校验失败：coverage_sha256 与任一 sidecar "
+                        "（.coverage.json/.coverage.bak.json）字节哈希均不匹配"
+                        "（或 revision/schema 不符），无法还原覆盖账本"
                     )
+                    if isinstance(declared, int) and not isinstance(declared, bool):
+                        errors.append(
+                            f"{_msg}，收据声明的 {declared} 无法核实"
+                        )
+                    elif declared is None:
+                        warnings.append(f"{_msg}，收据亦声明账本不可读，债务状态未知")
+                    supervisor = None
+            if isinstance(supervisor, dict):
+                # 走「读不出来 ⇒ None」那条路：``converge_forensics`` 在空账本时会给
+                # 0（= 没有债务），那会把「读不出来」重新折叠成「没有债务」
+                # （修复轮复核 E3-R2-D5 / E4-BL-N13）。
+                recomputed = coverage_debt_units(supervisor)
+                if recomputed is None:
+                    if isinstance(declared, int) and not isinstance(declared, bool):
+                        errors.append(
+                            f"密封账本不可用或为空：无法按权威口径重算覆盖债务，"
+                            f"收据声明的 {declared} 无法核实"
+                            "（『读不出来』不得被折叠成『没有债务』——修复轮复核 E3-R2-D5）"
+                        )
+                    elif declared is None:
+                        # F-RSI-20261115-124：收据显式 null + 密封账本重算也 None——
+                        # 双方均不可读，债务状态完全未知，不得零反馈静默通过
+                        warnings.append(
+                            "收据显式声明 coverage_debt_units=null 且密封账本不可读："
+                            "双方均无法核实覆盖债务，债务状态未知"
+                        )
+                elif isinstance(declared, int) and not isinstance(declared, bool):
+                    if recomputed != declared:
+                        errors.append(
+                            f"收据声明的覆盖债务 {declared} 与密封账本按权威口径重算的 "
+                            f"{recomputed} 不一致（收据必须由账本算出，不得写死字面量）"
+                        )
                 elif declared is None:
-                    # F-RSI-20261115-124：收据显式 null + 密封账本重算也 None——
-                    # 双方均不可读，债务状态完全未知，不得零反馈静默通过
-                    warnings.append(
-                        "收据显式声明 coverage_debt_units=null 且密封账本不可读："
-                        "双方均无法核实覆盖债务，债务状态未知"
-                    )
-            elif isinstance(declared, int) and not isinstance(declared, bool):
-                if recomputed != declared:
+                    # F-RSI-20261115-124：收据宣称「账本不可读」（null）但密封账本
+                    # 可读且重算出 {recomputed}——声明与事实矛盾，不得静默通过
+                    # （历史 E2-D1 拦了 999 字面量，null 是绕过债务核实的漏网伪造路径）
                     errors.append(
-                        f"收据声明的覆盖债务 {declared} 与密封账本按权威口径重算的 "
-                        f"{recomputed} 不一致（收据必须由账本算出，不得写死字面量）"
+                        f"收据显式声明 coverage_debt_units=null（账本不可读）"
+                        f"但密封账本重算出 {recomputed}：声明与事实矛盾"
                     )
-            elif declared is None:
-                # F-RSI-20261115-124：收据宣称「账本不可读」（null）但密封账本
-                # 可读且重算出 {recomputed}——声明与事实矛盾，不得静默通过
-                # （历史 E2-D1 拦了 999 字面量，null 是绕过债务核实的漏网伪造路径）
-                errors.append(
-                    f"收据显式声明 coverage_debt_units=null（账本不可读）"
-                    f"但密封账本重算出 {recomputed}：声明与事实矛盾"
-                )
         else:
             # 密封账本**类型错**（合法 JSON 但不是对象）时，整段重算此前被**静默
             # 跳过、零告警**——修复轮复核 E2-D1 实测（定级 P0）：把

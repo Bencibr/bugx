@@ -943,7 +943,27 @@ def run_module_coverage(final: bool = False) -> int:
     # DOC-114 M3: risk-admitted business chains may be scheduled before
     # internal coverage reaches 100%; coverage completion remains separate.
     arguments.append("--allow-business-partial")
-    return run_child(arguments, cwd=resolve_project_root())
+    alloc_temp: Path | None = None
+    try:
+        try:
+            from core.cloud_sync.campaign_client import read_bound_allocated_units
+            allocated = read_bound_allocated_units(resolve_project_root())
+        except Exception:
+            allocated = None
+        if allocated is not None:
+            import tempfile
+            fd, tmp_name = tempfile.mkstemp(prefix="bugx-alloc-", suffix=".json")
+            os.close(fd)
+            alloc_temp = Path(tmp_name)
+            alloc_temp.write_text(json.dumps(sorted(allocated), ensure_ascii=False), encoding="utf-8")
+            arguments.extend(["--allocated-units-file", str(alloc_temp)])
+        return run_child(arguments, cwd=resolve_project_root())
+    finally:
+        if alloc_temp is not None:
+            try:
+                alloc_temp.unlink()
+            except OSError:
+                pass
 
 
 def coverage_ratio_failure() -> bool:

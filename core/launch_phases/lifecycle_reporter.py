@@ -141,6 +141,38 @@ def _remediation_report(state: dict) -> list[dict[str, Any]]:
         })
     return entries
 
+def _campaign_report_lines() -> list[str]:
+    """若当前 lifecycle 处于 DOC-021 多设备协同模式，追加只读协同摘要。"""
+    try:
+        from core.cloud_sync.campaign_client import (
+            load_overview_cache,
+            read_campaign_binding,
+            resolve_active_state_path,
+        )
+        root = resolve_project_root()
+        sp = resolve_active_state_path(root)
+        binding = read_campaign_binding(sp) if sp is not None else None
+    except Exception:
+        return []
+    if not binding:
+        return []
+    cached = load_overview_cache(root)
+    same = isinstance(cached, dict) and cached.get("campaign_id") == binding.get("campaign_id")
+    if same:
+        sc = cached.get("status_counts") or {}
+        global_line = (
+            f"status={cached.get('status')} | total={cached.get('total_units')} "
+            f"covered={sc.get('covered', 0)} claimed={sc.get('claimed', 0)} "
+            f"pending={sc.get('pending', 0)} findings={len(cached.get('finding_fingerprints') or [])}"
+        )
+    else:
+        global_line = "UNVERIFIED（离线或未刷新全局账本，需 `bugx campaign status` 核验）"
+    return [
+        f"- 多设备协同 (DOC-021): campaign=`{binding.get('campaign_id')}` | device=`{binding.get('device_id')}` | "
+        f"local_allocated={len(binding.get('allocated_units') or [])} | global: {global_line}",
+    ]
+
+
 def write_lifecycle_report(state: dict) -> str:
     """Write the authoritative report, conclusion and integrity records.
 
@@ -261,6 +293,7 @@ def write_lifecycle_report(state: dict) -> str:
         f"- 同步: Life项目级 {sync_project} | Round全局级 {sync_global} | receipt/outbox 见 lifecycle/sync",
         f"- 共享初始态: `{share_initial}` | 实际共享选择、receipt 与 outbox 属于独立共享操作，不回写已封存报告",
         f"- Worker: cycles={state.get('lifecycle_cycles_completed',0)} lesson_cards={len(state.get('lifecycle_lesson_ids',[]))}",
+        *_campaign_report_lines(),
         "",
         "本报告由 BugX 外部启动协议生成；具体证据、复现、修复和覆盖债务"
         "保存在当前生命周期目录的过程记录中。",

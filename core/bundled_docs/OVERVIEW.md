@@ -26,10 +26,10 @@ BugX 可以装在你的 AI 编程工具或命令行里，专门用来**排查代
 
 ### ✨ 核心特点
 
-- 🛡️ **真跑验证，少报假问题**：找到可疑 Bug 后会实际运行复现脚本或测试用例，附上执行的命令、退出码和输出日志，有据可查。
-- 📋 **进度可追踪，中断可续**：按模块和文件记录已查/未查进度，长项目不怕查一半漏掉，随时可以接着跑。
-- 🔌 **主流 AI 编程工具开箱即用**：一条命令自动适配 Antigravity、Claude Code、Cursor、Trae、Codex、OpenCode、Cline、Qoder、DSH、Kimi、MiniMax、ZCode、Agnes Code 等。
-- 📊 **本地 Web 报告看板**：提供可视化页面查看漏洞详情、调用路径、复现记录与测试结果。
+- 🛡️ **真跑验证，少报假问题**：覆盖真实沙箱 PoC 复现、TypeScript/Rust 编译型诊断证据与授权黑盒红队主动验证，每条结论都附执行命令、退出码与输出指纹。
+- 📋 **进度可追踪，支持多设备协同**：按模块和文件记录覆盖账本，支持断点续跑、`bugx campaign` 多设备拓扑分片接力与 `judge --relay` 云端判读校准。
+- 🔌 **主流 AI 编程工具开箱即用**：官方插件与 CLI 即装即用（缺 Python 3.11+ 自动配置独立运行时，首轮静默接线），适配 Antigravity、Claude Code、Codex、OpenCode、Cline、Qoder、Trae、DSH、Kimi、MiniMax、ZCode、Agnes Code、Pi、CatPawAI、WorkBuddy、GitHub Copilot 等。
+- 📊 **本地 Web 报告看板**：通过 `bugx report serve` 查看漏洞详情、调用路径、复现证据与 `/?view=live` 实时运行进度。
 
 ---
 
@@ -77,13 +77,22 @@ bugx autonomous --host opencode
 
 # 启动本地实时 Web 报告预览（打开 http://127.0.0.1:8080）
 bugx report serve
+
+# Web/UI 黑盒：同源探索 → 用例执行 → 语义断言 → 流量回放与授权红队验证
+bugx blackbox --help
+
+# 多设备云端协同战役：查看协同状态 / 同步账本 / 释放分片
+bugx campaign status
+
+# UI 设计审计：契约 token/对比度/重排 + 断点/基线/axe/键盘/视觉对照
+bugx probe ui --help
 ```
 
 ---
 
 ### 🖥️ BugX Studio Web 工作台
 
-审计进行中或结束后，运行 `bugx report serve` 即可在浏览器中查看全息交互工作台：
+审计进行中或结束后，运行 `bugx report serve` 即可在浏览器中查看全息交互工作台。审计运行期间可打开 `http://127.0.0.1:8080/?view=live` 查看只读过程态：当前 Round、覆盖矩阵、Worker/checkpoint 时间线、预算消耗与未会签原因（固定「未会签」水印，不改变终态报告口径）：
 
 <p align="center">
   <img src="core/assets/webui-studio.jpg" alt="BugX Studio 工作台" width="860">
@@ -108,8 +117,10 @@ bugx report serve
 | **ZCode** | 支持官方插件市场安装，内置 BugX 智能体、Skill 与 MCP（[官方插件市场](https://github.com/zai-org/zcode-plugins)） | `bugx install --agent zcode` |
 | **Agnes Code** | 支持官方插件市场安装，终端内直接发起 BugX 审查（[官方插件市场](https://github.com/AgnesAI-Labs/agh-plugin-market)） | `bugx install --agent agnescode` |
 | **WorkBuddy / CodeBuddy** | 原生 Skill、桌面端多变体镜像、项目级 MCP | `bugx install --agent workbuddy` |
+| **Pi** | 原生扩展与 Skill、项目级 `.pi/mcp.json` | `bugx install --agent pi` |
+| **CatPawAI** | 用户级 Skill、自定义 Agent 与全局 MCP | `bugx install --agent catpaw` |
 | **GitHub Copilot** | 项目级 Agent/指令注入、用户级 Agent、项目级 MCP | `bugx install --agent copilot` |
-| **Cursor / Windsurf** | 项目级 / 用户级 MCP 标准接入 | `bugx install` 自动检测装配 |
+| **Cursor / Windsurf** | 标准 MCP 手动接入（支持 `mcpServers` 配置） | `bugx mcp serve --root . --role host` |
 
 ---
 
@@ -135,10 +146,10 @@ bugx report serve
 
 ### 🔍 搜索关键词 (Keywords)
 
-Google Antigravity · 反重力 · 反重力智能体 · Gemini 4 · Gemini 4 Carbon · Gemini 4 Neon · Gemini · Gemini 编程助手 · Gemini Code Assist · G4 模型 · Claude 5.2 · Claude Fable 5.2 · Claude Mythos 5.2 · Claude Code 审计 · GPT-6.2 代码审计 · 自动代码审计 · AI 代码审计 · 自动化 Code Review · Code Review · 代码审查 Agent · 代码审计智能体 · AI Agent · Vibe Coding 安全 · 氛围编程审计 · PR 自动审查 · 零误报 · 真实 PoC 复现 · 盲审验证 · 安全审计 · 漏洞扫描 · 漏洞挖掘 · 静态分析 · MCP 服务 · MCP 安全 · Cursor 审计 · Windsurf 审计 · Trae 审计 · Codex 审计 · OpenCode 审计 · Cline 审计 · Qoder 审计 · GitHub Copilot 审计 · DeepSeek Harness 审计 · 编程助手安全 · 自主审计 · 行为差分 · 内存泄漏检测 · Python 安全 · JavaScript 安全 · DevSecOps
+Google Antigravity · 反重力 · 反重力智能体 · Gemini 4 · Gemini 4 Hydrogen · Gemini 4 Carbon · Gemini 4 Neon · Gemini 3.8 Flash · Gemini · Gemini 编程助手 · Gemini Code Assist · G4 模型 · Claude 5.2 · Claude Fable 5.2 · Claude Mythos 5.2 · Claude Opus 5.5 · Claude Sonnet 5.5 · Claude Haiku 5.5 · Claude Code 审计 · GPT-6.2 Astra · GPT-6.2 Sol · GPT-6.2 代码审计 · DeepSeek-V4 Pro · DeepSeek-V4.1-Flash · 自动代码审计 · AI 代码审计 · 自动化 Code Review · Code Review · 代码审查 Agent · 代码审计智能体 · AI Agent · Vibe Coding 安全 · 氛围编程审计 · PR 自动审查 · 零误报 · 真实 PoC 复现 · 盲审验证 · 安全审计 · 漏洞扫描 · 漏洞挖掘 · 静态分析 · MCP 服务 · MCP 安全 · Cursor 审计 · Windsurf 审计 · Trae 审计 · Codex 审计 · OpenCode 审计 · Cline 审计 · Qoder 审计 · Pi 审计 · CatPawAI 审计 · GitHub Copilot 审计 · DeepSeek Harness 审计 · 编程助手安全 · 自主审计 · 行为差分 · 内存泄漏检测 · Python 安全 · JavaScript 安全 · DevSecOps
 
 ---
 
 ### 📄 许可
 
-本项目采用 [Business Source License 1.1](LICENSE)。
+本项目采用 `Business Source License 1.1` (`LICENSE`)。

@@ -46,6 +46,7 @@ def apply_checkpoint_operation(
     *,
     checkpoint_key,
     payload_digest,
+    payload_bytes: int = 0,
     delta,
     expected_revision,
     incoming_coverage,
@@ -626,6 +627,7 @@ def apply_checkpoint_operation(
         life_score=state.life_score,
         checkpoint_id=checkpoint_key,
         payload_digest=payload_digest,
+        payload_bytes=payload_bytes,
         **event_payload,
     )
     if salvage:

@@ -473,7 +473,8 @@ def ensure_supervisor(allow_serial: bool = False,
                        life_id: str | None = None,
                        life_kind: str = "mine",
                        plan_hash: str | None = None,
-                       budget_override: Mapping[str, object] | None = None) -> dict:
+                       budget_override: Mapping[str, object] | None = None,
+                       coverage_units: Sequence[str] | None = None) -> dict:
     """Create/resume the Worker controller bound to one Project/Session/Round/Life."""
     if allow_serial and not isinstance(serial_reason, str) or \
             allow_serial and not serial_reason.strip():
@@ -487,7 +488,10 @@ def ensure_supervisor(allow_serial: bool = False,
         ).hexdigest()[:16]
     if new_run:
         _archive_supervisor_state()
-    coverage_units = supervisor_units()
+    if coverage_units is None:
+        coverage_units = supervisor_units()
+    else:
+        coverage_units = [str(u).strip() for u in coverage_units if str(u).strip()]
     supervisor_state = supervisor_state_path()
     if not supervisor_state.is_file():
         if allow_serial:
@@ -593,6 +597,7 @@ def ensure_supervisor(allow_serial: bool = False,
                 new_run=True, session_id=session_id, life_id=life_id,
                 life_kind=life_kind, plan_hash=plan_hash,
                 budget_override=budget_override,
+                coverage_units=coverage_units,
             )
     return state.to_dict() if hasattr(state, "to_dict") else dict(state)
 

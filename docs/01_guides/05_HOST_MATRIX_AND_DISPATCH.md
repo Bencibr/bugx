@@ -11,9 +11,10 @@
 | **OpenCode** | 项目根 `opencode.json` (`mcp.servers`) | `question` (`multiple=false`) | `subagent` (`bugx-worker`, `background=false`) | 必须在项目根启动；`pre` 需同步前台跑 (`timeout=300000`)；禁止从 shell 另起 `bugx mcp serve`（会与宿主自带通道争抢同一会话） |
 | **Claude Code** | 项目根 `.mcp.json` + `.claude/mcp.json` (`mcpServers`) | `AskUserQuestion` (`tooling:batch` 用多选) | `Task(subagent_type="bugx-worker")` | **勿传 `process_pid`**；上游无 ACP（`claude -p` 走 headless）；确保探针输出非空 stdout/stderr 满足双独立证据通道 |
 | **Codex** | `.codex/config.toml` + `$CODEX_HOME/config.toml` (`mcp_servers`) | `request_user_input_async` | 原生子智能体（`fork_turns="none"`） | 须具备项目信任表 `[projects]`；支持 `command` (`stdio`) 或 `url` (Remote HTTP MCP) |
-| **ZCode** | 用户级全局 `~/.zcode/cli/config.json` (`mcp.servers`) | 原生交互选择 | 小中项目 `collect(--all) -> bugx-judge`；大项目 `workers` | 配置为全局单例（切项目需 `bugx install --root <新项目>` 重绑）；开发验证走 `BUGX_DEV_MODE=1`，**严禁用 `pip install -e`** |
+| **ZCode** | 插件自带 `.mcp.json`（`npx --yes --quiet bugx-cli mcp serve --root ${ZCODE_PROJECT_DIR}`）或用户级 `~/.zcode/cli/config.json` | 原生交互选择 | 小中项目 `collect(--all) -> bugx-judge`；大项目 `workers` | 仅需 Node >= 18，缺 Python 3.11+ 时自动补齐独立运行时；开发验证走 `BUGX_DEV_MODE=1`，**严禁用 `pip install -e`** |
 | **Cline** | 全局 `<CLINE_DATA_DIR>/settings/cline_mcp_settings.json` | `ask_question` | 交互会话单 Claim 串行；自治跑 `autonomous --workers N` | 无项目级 MCP，`.cline/mcp.json` 不会被加载 |
-| **DSH / Pi / Kimi / MiniMax / Qoder / WorkBuddy** | DSH (`dsh-patch.yml`) / Pi (`.pi/mcp.json`) / Kimi (`.kimi-code/mcp.json`) 等 | 各自宿主单选或回落 `bugx interaction` | `workers --count` 或 `autonomous --host <HOST>` | 运行 `bugx hosts --root . --json` 查看本机检测状态 |
+| **DSH / AGH / Kimi / MiniMax** | DSH (`cordis.patch.yml`) / AGH (`bugx install --agent agh`) / Kimi (`.kimi-code/mcp.json`) / MiniMax (`.mcp.json`) | 各自宿主单选或回落 `bugx interaction` | `workers --count` 或 `autonomous --host <HOST>` | 零手工前置自愈：插件自带或通过 `npx bugx-cli` 自动配置独立 Python；MCP 未重载时首轮由宿主自动接线并用 CLI 直通执行 |
+| **Pi / CatPawAI / Qoder / WorkBuddy** | Pi (`.pi/mcp.json`) / CatPawAI 用户级 Skill & 全局 MCP / Qoder / WorkBuddy | 各自宿主单选或回落 `bugx interaction` | `workers --count` 或 `autonomous --host <HOST>` | 运行 `bugx hosts --root . --json` 查看本机检测状态 |
 
 ## 2. 默认接入与远程优先通道
 * **默认方式（100% 全宿主兼容）**：所有宿主均注册 `bugx-supervisor`（Host 本地 stdio）、`bugx-supervisor-worker`（Worker 本地 stdio）。

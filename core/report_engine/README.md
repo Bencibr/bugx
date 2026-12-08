@@ -48,13 +48,15 @@ flowchart TD
 | `formal_report_builder.py` | 针对合规、管理层与客户交付的正式审计报告生成器，输出标准章节与整改建议 | `FormalReportBuilder` |
 | `html_renderers.py` | 现代化 HTML5 报告渲染引擎，内嵌所有 CSS/JS，生成单文件开箱即用的交互报告 | `HTMLReportRenderer` |
 | `INTERFACE.md` | 报告引擎数据结构与渲染器扩展契约说明 | 报告结构契约 |
+| `live_assets.py` | 过程态实时视图的前端资产：自包含 CSS/JS、无数据静态壳、3s 增量轮询与筛选分页；不依赖外网 CDN | `_LIVE_CSS`, `_LIVE_JS` |
+| `live_progress.py` | 过程态只读快照聚合：按 revision 配对读取 Supervisor 主快照与 coverage sidecar，输出覆盖/claims/预算/findings/blockers；不取锁、不写盘、不回传源码正文 | `build_live_snapshot`, `build_coverage_page` |
 | `models.py` | 报告核心数据结构定义，包括漏洞危害分级、CVSS 计算模型与时间线条目 | `ReportDataModel`, `FindingSummary` |
 | `pdf_exporter.py` | PDF 导出引擎，支持通过无头 Chromium 或内置渲染器导出纸质排版文档 | `PDFExporter` |
 | `projects_assets.py` | 项目概览看板与技术栈图标等静态图元封装 | `ProjectAssetsBundle` |
 | `report_client.py` | 报告客户端，提供云端/平台凭据加载与报告上传交互 | `ReportResult`, `installation_secret_path` |
 | `report_data_builder.py` | 审计结果聚合器，从会话账本与检查点中提取原始数据并计算得分 | `ReportDataBuilder` |
 | `report_share.py` | 报告跨平台分享服务，打包环境特征、画像与分享链接 | `detect_project_profile`, `build_environment_info` |
-| `server.py` | 本地报告轻量级预览服务器，支持自动唤起系统默认浏览器 | `start_report_preview_server` |
+| `server.py` | 本地报告轻量级预览服务器（双轨报告、Security Workbench、过程态 Live 视图与统一控制台） | `start_report_server` |
 | `SPEC.md` | 报告样式体系与视觉规范，定义配色、间距与严重级别色值标准 | 视觉设计标准 |
 | `visual_report_builder.py` | 技术极客可视化看板构建器，包含攻击路径图、覆盖率热力图与雷达图 | `VisualReportBuilder` |
 | `web-conformance.md` | Web 界面与报告前端合规性检验与无障碍规范白皮书 | 前端合规白皮书 |

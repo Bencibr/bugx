@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "name": "bugx-built-in-mcp",
-  "version": "0.1.20",
+  "version": "0.1.22",
   "servers": {
     "bugx-supervisor": {
       "type": "builtin",
@@ -15,7 +15,7 @@
         "host"
       ],
       "source": "core/skills/bugx_mcp_server.py",
-      "sha256": "622c6ac7b8fa49c992a3cb38be8142ff935e54e79d2ea57357bf7b6ceb6aa792",
+      "sha256": "b0d83479b390838ead71cc3c1cef3c65f90d893e6756049ad9ee1c60d6fc633e",
       "health": "initialize"
     },
     "bugx-supervisor-worker": {
@@ -30,7 +30,7 @@
         "worker"
       ],
       "source": "core/skills/bugx_mcp_server.py",
-      "sha256": "622c6ac7b8fa49c992a3cb38be8142ff935e54e79d2ea57357bf7b6ceb6aa792",
+      "sha256": "b0d83479b390838ead71cc3c1cef3c65f90d893e6756049ad9ee1c60d6fc633e",
       "health": "initialize"
     },
     "bugx-cloud": {

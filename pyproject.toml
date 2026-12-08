@@ -185,6 +185,7 @@ include = ["bugx_cli*"]
   "core/ledger/*.json",
 ]
 "share/bugx-agent/core/autonomous_cve" = ["core/autonomous_cve/*.py", "core/autonomous_cve/*.md"]
+"share/bugx-agent/core/blackbox" = ["core/blackbox/*.py", "core/blackbox/*.md"]
 "share/bugx-agent/core/fuzzing" = ["core/fuzzing/*.py", "core/fuzzing/*.md"]
 "share/bugx-agent/core/cloud_sync" = ["core/cloud_sync/*.py", "core/cloud_sync/*.md"]
 "share/bugx-agent/core/skills" = ["core/skills/*.py", "core/skills/*.md"]

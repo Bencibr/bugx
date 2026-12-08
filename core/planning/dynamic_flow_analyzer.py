@@ -388,6 +388,13 @@ class DynamicFlowAnalyzer:
             return expr
         res = expr
         for name, var in env.items():
+            # 长度护栏：成员访问（如 `p.x` 的 `x`）会命中单字母变量名，代入值再引入
+            # 新变量名，最坏指数膨胀。正常单行折叠结果远小于该上限，超限即停止折叠。
+            if len(res) > 4096:
+                break
+            # 快速预检：纯子串判断，名字不出现时跳过正则（与逐词匹配结果等价）
+            if name not in res:
+                continue
             pattern = rf"(?<![A-Za-z0-9_$]){re.escape(name)}(?![A-Za-z0-9_$])"
             if re.search(pattern, res):
                 val_to_sub = var.value

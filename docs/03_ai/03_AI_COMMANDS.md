@@ -1,6 +1,6 @@
 # BugX AI 命令选路与使用手册
 
-> **版本**：0.1.20 ｜ **更新日期**：2026-12-03
+> **版本**：0.1.22 ｜ **更新日期**：2026-12-08
 > 本手册按当前仓库 CLI 解析器整理，覆盖 45 个顶层命令及分组 leaf。宿主和全局引擎可能独立升级；当前安装版的安全帮助入口、命令分发源码与本手册共同确定语法。完整参数表见 [02_COMMANDS.md](../../docs/01_guides/02_COMMANDS.md)，生命周期与协议细节见 [01_AI_REFERENCE.md](01_AI_REFERENCE.md)。
 
 ## AI 选命令的固定步骤
@@ -163,7 +163,8 @@ CLI 布尔选项是开关：直接写 `--force`、`--json`、`--execute` 等即�
 | `project show` / `list` | 查询项目画像，不上传代码。 |
 | `project settings` | 修改项目画像/分析设置，先确认当前值和要改的字段。 |
 | `project sync` | 登记/绑定项目并把紧凑项目画像与代码规模指标上传云端；完整 profile 留本地。它不是知识库同步，仍会联网，成功 JSON 应包含 `status=ok`、`project_id`、`synced=true`。 |
-| `config set` | 修改本机 BugX 隐私、遥测或官档远端同步开关（如 `cloud.docs_remote_enabled false`）；先使用有效键/值，不得为了过门禁降低隐私级别。 |
+| `config set` | 修改本机 BugX 隐私、遥测、协同挖掘或官档远端同步开关（如 `cloud.campaign_enabled true`、`cloud.docs_remote_enabled false`）；先使用有效键/值，不得为了过门禁降低隐私级别。 |
+| `campaign status` / `sync` / `release` | 查看多设备协同战役分配与全局进度、补刷未出站 Finding 队列 (`campaign-outbox.json`) 或主动释放未完结分片租约。 |
 | `lesson init` / `bootstrap` | 仅在 ledger/seed/schema 完全缺失且项目 layout 有效时建立项目知识账本；会写入知识数据。 |
 | `lesson migrate` | 对现有 ledger 做 schema 升级；先备份并查看当前 revision。 |
 | `lesson validate` | 校验账本；`--deep` 还检查事件链、关系、receipt、tombstone、FTS 与归档，只读。 |

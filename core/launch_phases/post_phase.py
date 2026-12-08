@@ -1119,7 +1119,22 @@ def _post_impl(
                 gate_status="error",
             )
     run_cloud_boundary_sync(active_runtime, "project")
+    # DOC-023 §2.2：先吸收本轮 Attack Graph 成果，再统一三泳道 flush 与释放租约
     _absorb_attack_graph(active_runtime)
+    try:
+        from core.cloud_sync.campaign_client import flush_campaign_outbox, resolve_active_state_path, binding_path_for_state
+        from core.cloud_sync.campaign_doc023 import release_remote_finding_leases
+        _camp_sp = resolve_active_state_path(resolve_project_root())
+        if _camp_sp is not None and binding_path_for_state(_camp_sp).is_file():
+            _flush = flush_campaign_outbox(resolve_project_root(), state_path=_camp_sp)
+            release_remote_finding_leases(_camp_sp)
+            print(
+                "[post] [campaign] 协同账本同步: "
+                f"status={_flush.get('status')} sent={_flush.get('sent')} "
+                f"pending={_flush.get('pending')} dead_letter={_flush.get('dead_letter')}"
+            )
+    except Exception as _camp_exc:
+        print(f"[post] [campaign] ⚠ 协同出站同步降级（已保留本地 outbox 待重试）: {_camp_exc}")
     try:
         round_result = _round_result()
         _begin_post_gate("lesson_review_post_settle")

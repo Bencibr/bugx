@@ -32,6 +32,12 @@
    采集截图、DOM/ARIA、缩放、键盘步骤和业务状态，运行随包发布的 axe-core。收据记录
    规则 ID、影响、元素定位和待确认项。axe-core 的 `incomplete` 对应 `UNVERIFIED`。
 
+   同一轮还会显式启用 axe `target-size`（WCAG 2.5.8），并在隔离页面内验证
+   `text-spacing`（1.4.12）、`text-resize`（1.4.4）、`forced-colors` 与
+   `layout-integrity`。文本间距/放大只把“相对基线新增的硬裁切或页面横向溢出”计为
+   `FAIL`；原有裁切不重复计。`forced-colors` 使用已声明的 `reflow` 节点；未声明时为
+   `UNVERIFIED`。动画和过渡在 axe/截图前暂停，避免中间帧伪造对比度差异。
+
 3. 执行 `web_conformance.py check --root . --dynamic-evidence <file> --strict`，其中
    `<file>` 为第 2 步生成的 `dynamic-evidence.json`。它引用同目录的 `manifest.json`，
    核对项目根、run ID、清单哈希、视口与 PNG 尺寸以及实际截图哈希，并重新计算动态结论。
@@ -84,7 +90,18 @@
                {"key": "Tab", "focus": "#confirm"},
                {"key": "Shift+Tab", "focus": "#close"},
                {"key": "Escape", "focus": "#open"}]}
-  ]
+  ],
+  "checks": {
+    "target_size": true,
+    "text_spacing": true,
+    "text_resize": true,
+    "forced_colors": true,
+    "motion": true,
+    "pseudo_locale": false,
+    "static": {"max_colors": 128, "max_font_sizes": 24, "max_important": 200,
+               "rtl": false, "enforce": false},
+    "signals": {"cls_max": 0.1, "lcp_max_ms": 2500}
+  }
 }
 ```
 
@@ -111,12 +128,45 @@
   outline、阴影、边框或背景样式变化。可用 `indicator` 指定承载焦点样式的 CSS 选择器，默认
   为 `focus` 元素。弹窗内的正反向遍历、退出和恢复由项目步骤声明。没有旅程或缺少可用的
   未聚焦样式样本时，键盘结果为 `UNVERIFIED`。焦点颜色的定量检查由 `contrast` 声明。
+- `checks` 控制本轮可选检查。`target_size`、`text_spacing`、`text_resize`、
+  `forced_colors` 默认开启；`motion` 只产出 `ADVISORY/UNVERIFIED` 清单，不进入总状态；
+  `pseudo_locale` 默认关闭。`static` 的 `max_colors`/`max_font_sizes`/`max_important`
+  是静态 CSS 预算，`enforce: true` 时才把超预算升为 `FAIL`；`rtl: true` 时逻辑属性
+  问题进入报告。`signals` 配置 CLS/LCP 参考阈值，只作旁路信号。
 - 本机 Ollama 配置有视觉模型时，可用 `--vision-model <本地模型标签>` 生成绑定图片哈希的
-  `ADVISORY` 点评。标题层级、对齐、排版、密度和一致性分别评审，机器门禁仍以测量为准。
+  `ADVISORY` 点评。标题层级、对齐、排版、密度和一致性分别评审；可选 `bbox` 必须落在
+  0–1 归一化视口内，`confidence` 低于 `--vision-min-confidence` 或声明 issue 的 bbox
+  不覆盖任何 `reflow` 节点时降为 `uncertain`。机器门禁仍以测量为准。
 - `--repair-css tokens.css` 预览已声明值的修复补丁。目标是项目内只有一个 `:root` 块的
   token 样式表。附加 `--apply` 后，回环地址服务须加载这份 CSS。探针保存原文件、复测
   六个默认视口及已启用的状态，回归时恢复原字节。文件在复测期间被另一个进程编辑时，
   使用 `repair.json` 中的备份和补丁核对，状态为 `RECOVERY_REQUIRED`。
+
+## 断点、基线、crawl、fuzz 与静态设计 lint
+
+- **断点**：默认 `--breakpoints auto` 从页面已加载样式表的 `min-width`/`max-width`
+  推导真实断点，并增加 `bp-<w-1>`/`bp-<w>` 边界视口；总视口上限 8。跨域样式表读取失败
+  时 `breakpoints.partial=true`，不伪造完整清单。显式 `--viewport` 时不做自动发现。
+- **基线**：`--baseline-dir <dir>` 启用，首次用 `--update-baseline` 显式写入。基线包含
+  PNG、ARIA 快照与元数据（浏览器版本、主题、视口、设计契约 SHA-256）。像素变化超过
+  `--baseline-max-diff`（默认 0.001）为 `FAIL`；仅 ARIA 结构变化为 `UNVERIFIED`；
+  元数据不匹配或基线缺失也是 `UNVERIFIED`。
+- **crawl**：`--crawl` 启用，`--max-pages` 默认 5、上限 10；优先读取同源 `sitemap.xml`，
+  否则从起始页提取同源链接。只访问同 origin、同路径前缀且不含
+  `logout/delete/remove/pay/checkout/confirm` 等关键词的 URL。跨页比较声明的根 token；
+  漂移为 `FAIL`，页面错误/溢出为 `FAIL`，页面阻断为 `UNVERIFIED`。
+- **fuzz**：`--fuzz-steps N`（0–60）与 `--fuzz-seed` 启用。跳过密码、提交、表单和
+  删除/支付类控件；每步检查未捕获错误、origin、横向溢出和 DOM 节点上限。违规保存步骤
+  与截图并记 `FAIL`。
+- **静态设计 lint**：默认扫描项目 CSS（跳过依赖和构建目录，≤200 文件），报告调色板、
+  字号、`!important`、硬编码颜色、逻辑属性和断点清单；超预算默认 `UNVERIFIED`，
+  `checks.static.enforce` 时为 `FAIL`。
+- **UX 信号**：`--ux-signals` 采集 CLS、LCP、long task 与导航时间，仅作旁路信号，
+  不改变设计合规状态。
+- **跨浏览器**：`--browser chromium|webkit|firefox`。Chromium 保留 200%/400% 原生缩放；
+  其他引擎的 zoom 证据为 `UNVERIFIED`，不伪造。
+- **伪本地化**：`--pseudo-locale` 在隔离页内把文本膨胀约 40%，只把新增硬裁切/溢出
+  计为 `FAIL`，运行后原样还原。
 
 ## 接入 Storybook 和设计 token
 

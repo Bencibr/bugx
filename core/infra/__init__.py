@@ -7,6 +7,7 @@ from . import client_metadata
 from . import json_utils
 from . import python_runtime
 from . import safe_xml
+from . import sarif_common
 
 __all__ = [
     "build_info",
@@ -14,4 +15,5 @@ __all__ = [
     "json_utils",
     "python_runtime",
     "safe_xml",
+    "sarif_common",
 ]

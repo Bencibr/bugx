@@ -97,6 +97,7 @@ from core.launch_phases.worker_prior import (
     targeted_unit_context,
     recommend_blackbox_tools,
     render_unit_prior,
+    prior_ref,
     knowledge_route_hint,
     lesson_guidance,
     filter_platform_mismatched,
@@ -126,6 +127,7 @@ _prior_runtime_scan = prior_runtime_scan
 _cached_unit_prior = cached_unit_prior
 _build_unit_prior = build_unit_prior
 _is_confirmed_finding = is_confirmed_finding
+_prior_ref = prior_ref
 _targeted_unit_context = targeted_unit_context
 _recommend_blackbox_tools = recommend_blackbox_tools
 _render_unit_prior = render_unit_prior
@@ -157,6 +159,42 @@ _behavior_evidence_case_is_valid = behavior_evidence_case_is_valid
 _reject_non_json_constant = reject_non_json_constant
 _has_current_behavior_evidence = has_current_behavior_evidence
 
+
+def _context_manifest(
+    unit: str,
+    mode: str,
+    ref_value: str | None,
+    *,
+    included: list[str] | None = None,
+    omitted: list[str] | None = None,
+) -> str:
+    """DOC-017：有界交接元信息。不是证据，不进入 finding/evidence。"""
+    # unit id 只作定位提示，截到 32 字符；full_ref 永不截断。
+    base = (
+        f"【CONTEXT_MANIFEST】unit={str(unit)[:32]} mode={mode} "
+        f"full_ref={ref_value or 'unavailable'}"
+    )
+    included_text = f"included={','.join(included)}" if included else ""
+    omitted_text = (
+        f"omitted={','.join(omitted)} reason=budget" if omitted else ""
+    )
+    text = " ".join(part for part in (base, included_text, omitted_text) if part)
+    if len(text) > 200:
+        text = " ".join(part for part in (base, omitted_text) if part)
+    return text
+
+
+def _bounded_manifest(lines: list[str], limit: int = 1000) -> str:
+    """按整行装 claim 级 manifest 预算，避免截断 full_ref。"""
+    kept: list[str] = []
+    used = 0
+    for line in lines:
+        extra = len(line) + (1 if kept else 0)
+        if used + extra > limit:
+            break
+        kept.append(line)
+        used += extra
+    return "\n".join(kept)
 
 
 def _resolve_pool_capacity(
@@ -320,7 +358,7 @@ def workers(
         print("✗ 未找到 Supervisor 状态；请先运行 bugx engine --root . pre")
         return 1
     try:
-        from core.supervisor import audit_supervisor
+        from core.supervisor import audit_supervisor, lease_manager
         supervisor = get_supervisor()
         state = supervisor.status()
     except (OSError, ValueError, RuntimeError) as exc:
@@ -329,12 +367,7 @@ def workers(
     if state.status.value in {"COMPLETE", "FAILED"}:
         print(f"✗ Supervisor 状态为 {state.status.value}，请先开启新审计 run")
         return 1
-    claimed = {
-        unit
-        for claim in state.claims.values()
-        if claim.round_no == state.round_no and claim.state in {"active", "submitted"}
-        for unit in claim.unit_ids
-    }
+    claimed = lease_manager.claimed_units_this_round(state)
     debt_states = UNIT_LEVEL_DEBT
     internal_debt = {
         unit for unit, item in state.coverage.items()
@@ -400,6 +433,7 @@ def workers(
             and any(
                 c.unit_ids and unit in c.unit_ids
                 and c.state in {"submitted", "active"}
+                and not getattr(c, "fenced_from_attempts", False)
                 for c in state.claims.values()
             )
         )
@@ -774,7 +808,7 @@ def workers(
         sandbox = str(host_worker_facts.get("sandbox_dir") or "") if host_worker_facts else ""
         sandbox_note = f"独立 {sandbox} 沙箱" if sandbox else "独立 Worker 沙箱"
         print(f"执行纪律：每个 claim 在独立 {host_label} CLI 进程与{sandbox_note}中运行；")
-        print("  仅允许 bugx-supervisor-worker 与 bugx-docs MCP，不加载主控 bugx-supervisor。")
+        print("  仅允许 bugx-supervisor-worker 与 bugx-cloud MCP，不加载主控 bugx-supervisor。")
     else:
         print("执行纪律：所有 worker 在同一时间窗口并发发起（Task 并行调用）；")
         print("  Supervisor 门禁要求同一 Life 至少 2 个 worker 真实重叠；")
@@ -814,7 +848,7 @@ def workers(
         "2. 对分配单元完成勘察 → 测试 → 证据复验；所有证据写入预占 claim 返回的 artifact_root；"
         "每个 coverage unit 使用独立、唯一的 artifact 文件，提交 checkpoint 后不得覆盖或修改。\n"
         "   【严禁全量测试】：Worker 仅对分配单元执行最小单测验证（python3 -m unittest tests.test_x），绝对严禁运行全量测试套件（如 run_tests.sh 或 unittest discover）！\n"
-        "   【黑盒测试与变异验证】：针对输入解析/并发竞态/状态机单元，优先使用 Worker MCP 专属工具（bugx_fuzz_input / bugx_fuzz_concurrency / bugx_fuzz_stateful）进行变异探测；疑似漏洞提交前必须经 bugx_verify_differential_poc 差分沙盒双跑证实；\n"
+        "   【黑盒测试与变异验证】：针对输入解析/并发竞态/状态机单元，使用 Worker MCP 复合工具 bugx_blackbox_run（capability=fuzz / fuzz_concurrency / fuzz_stateful）；Web/UI 场景用 capability=explore / case_run / traffic_capture（流量回放默认只读）；疑似漏洞提交前必须用 capability=differential_verify 做差分沙盒双跑证实；如项目已提供人工授权的 .bugx/redteam/authorization.json 与计划，才可用 capability=redteam 做非破坏性注入/越权差分，且必须 acknowledge_authorized=true；未提供授权时保持静态/差分取证，不得自行生成授权；\n"
         "   没有宿主提供的独立 git worktree 时禁止修改共享源码，修复由宿主串行完成；\n"
         "   不写共享运行态、不写 life、不跑 verify_life.py settle、不生成最终报告。\n"
         "3. 提交 checkpoint（JSON 中 life_delta 必须是数字 0，不能写成字符串 \"0\"；artifact_path 必须位于自己的 artifact_root）：\n"
@@ -831,6 +865,9 @@ def workers(
         "从仓库根开始且位于该 claim artifact_root 下的路径（例如 <artifact_root>/evidence.json），"
         "timestamp 必须是 time.time() 返回的正数 Unix 秒数；run_id、round_no、lease_id、worker_id、"
         "heartbeat_nonce、target_fingerprint 必须逐字复制宿主给出的 WORKER_CLAIM_FACTS，禁止自行推导。\n"
+        "【载荷预算】单条 finding 序列化 ≤32 KiB、单次 checkpoint payload ≤256 KiB；超限时把长正文/"
+        "大数组写入 artifact_root，并在 evidence_bundle.artifacts 用 {path, sha256} 引用；"
+        "claim 提交后不能拆成多次 checkpoint，不要用超大 confirmation 块硬塞。\n"
         "推荐使用下面的受约束收尾器生成并提交 payload；命令返回非零前不得结束 Task：\n"
         "   python3 \"$(bugx engine path --name worker_checkpoint.py)\" finalize --root ."
         f" --state {state_rel} --worker <预占 worker_id>"
@@ -902,23 +939,34 @@ def workers(
     # ——一个 3 单元亲和包里 2 个单元拿不到任何定向上下文，打包在这里不是
     # 节省 token，而是静默的覆盖回退。
     prior_by_unit: dict[str, str] = {}
+    manifest_by_unit: dict[str, str] = {}
+    prior_project_root = resolve_project_root()
     for claim in assigned:
         for unit in claim.unit_ids:
             try:
                 # 无论是否使用定向上下文，均可靠预构建机器先验并落盘 .bugx/state/priors/
                 # 满足「完整先验包仍落盘于 .bugx/state/priors/，worker 可按需自读」契约
                 prior_payload = _build_unit_prior(unit)
+                ref_rel = _prior_ref(unit)
+                ref_value = (
+                    ref_rel
+                    if (prior_project_root / ref_rel).is_file()
+                    else ""
+                )
                 targeted = _targeted_unit_context(
                     unit, tier=tier_by_unit.get(unit),
                 )
                 if targeted:
                     # 提取已发现的经验反模式与历史变异种子，以紧凑行形式直接增益定向上下文
                     extra_guidance = []
+                    lessons_total = 0
+                    seeds_total = 0
                     for item in prior_payload.get("items", []):
                         if not isinstance(item, dict):
                             continue
                         source = item.get("source")
                         if source == "evolved_lessons" and item.get("items"):
+                            lessons_total = len(item["items"])
                             for l in item["items"][:2]:
                                 pid = l.get("pattern_id") or ""
                                 title = l.get("title") or ""
@@ -926,6 +974,7 @@ def workers(
                                 desc = f": {summary[:60]}" if summary else ""
                                 extra_guidance.append(f"- 经验反模式提示：[{pid}] {title}{desc}")
                         elif source == "mutation_seeds" and item.get("items"):
+                            seeds_total = len(item["items"])
                             for s in item["items"][:2]:
                                 iid = s.get("incident_id") or ""
                                 oracle = s.get("repro_oracle") or ""
@@ -941,16 +990,52 @@ def workers(
                     if extra_guidance:
                         prior_text += "\n" + "\n".join(extra_guidance)
                     prior_by_unit[unit] = prior_text
+                    included = ["targeted"]
+                    omitted: list[str] = []
+                    if lessons_total:
+                        included.append(
+                            f"lessons({min(2, lessons_total)}/{lessons_total})"
+                        )
+                        if lessons_total > 2:
+                            omitted.append(f"lessons({lessons_total - 2})")
+                    if seeds_total:
+                        included.append(
+                            f"seeds({min(2, seeds_total)}/{seeds_total})"
+                        )
+                        if seeds_total > 2:
+                            omitted.append(f"seeds({seeds_total - 2})")
+                    if tool_hints:
+                        included.append(f"hints({len(tool_hints)})")
+                    manifest_by_unit[unit] = _context_manifest(
+                        unit, "targeted", ref_value,
+                        included=included, omitted=omitted or None,
+                    )
                 else:
-                    rendered = _render_unit_prior(prior_payload)
+                    rendered = _render_unit_prior(prior_payload, ref=ref_value)
                     tool_hints = _recommend_blackbox_tools(
                         unit, tier=tier_by_unit.get(unit),
                     )
                     if tool_hints:
                         rendered += "\n" + "\n".join(tool_hints)
                     prior_by_unit[unit] = rendered
+                    mode = (
+                        "degraded"
+                        if rendered.startswith("【机器先验】degraded:")
+                        else "prior_full"
+                    )
+                    manifest_by_unit[unit] = _context_manifest(
+                        unit, mode, ref_value,
+                        included=(
+                            ["prior_full"]
+                            + ([f"hints({len(tool_hints)})"] if tool_hints else [])
+                            if mode == "prior_full" else None
+                        ),
+                    )
             except Exception as exc:  # noqa: BLE001 - prior generation must never block dispatch
                 prior_by_unit[unit] = f"【机器先验】degraded: {str(exc)[:160]}（继续标准流程）"
+                manifest_by_unit[unit] = _context_manifest(
+                    unit, "degraded", "",
+                )
     print(body)
     print("```")
     # DOC-212 设计项 6：项目约定块在主围栏**之外**独立打印——不进 i18n body、
@@ -1087,6 +1172,17 @@ def workers(
         prior_block = unit_prior_context
         if prior_block and prior_block not in task_spec:
             task_spec += f"\n知识检索建议：category={knowledge_category} query={knowledge_query}；命中时填写 pattern_id，miss/权限失败照实记录。\n{prior_block}"
+        # DOC-017：交接省略记账必须在 i18n 渲染之后追加，避免被 locale
+        # 模板整体替换；manifest 是元信息/导航，不是证据。
+        claim_manifest = _bounded_manifest(
+            [
+                manifest_by_unit[unit]
+                for unit in claim.unit_ids
+                if manifest_by_unit.get(unit)
+            ]
+        )
+        if claim_manifest:
+            task_spec += f"\n{claim_manifest}"
         if not brief:
             if serial_worker_host:
                 sandbox = str(host_worker_facts.get("sandbox_dir") or "") if host_worker_facts else ""

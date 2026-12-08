@@ -13,15 +13,19 @@ from . import attestation
 try:
     import core.report_engine.workbench_assets as _wba
     import core.report_engine.projects_assets as _pja
+    import core.report_engine.live_assets as _lva
 except ImportError:
     import core.report_engine.workbench_assets as _wba
     import core.report_engine.projects_assets as _pja
+    import core.report_engine.live_assets as _lva
 
 _WORKBENCH_CSS = _wba._WORKBENCH_CSS
 _WORKBENCH_JS = _wba._WORKBENCH_JS
 _PROJECTS_CSS = _pja._PROJECTS_CSS
 _PROJECTS_JS = _pja._PROJECTS_JS
 _SYNC_CSS = _pja._SYNC_CSS
+_LIVE_CSS = _lva._LIVE_CSS
+_LIVE_JS = _lva._LIVE_JS
 
 
 def _resolve_build_id() -> int:
@@ -174,6 +178,7 @@ def _render_hub_shell(self) -> str:
         <button class="switch-btn" id="btn-visual" onclick="switchView('visual')">⚡ 高颜值交付报告 (Aesthetic)</button>
         <button class="switch-btn" id="btn-formal" onclick="switchView('formal')">🏛️ 正式商务审计报告 (Executive)</button>
         <button class="switch-btn" id="btn-sync" onclick="switchView('sync')">🔄 同步中心 (Sync)</button>
+        <button class="switch-btn" id="btn-live" onclick="switchView('live')">📡 过程态 (Live)</button>
     </div>
 
     <div class="export-group">
@@ -198,7 +203,8 @@ def _render_hub_shell(self) -> str:
             'workbench': document.getElementById('btn-workbench'),
             'visual': document.getElementById('btn-visual'),
             'formal': document.getElementById('btn-formal'),
-            'sync': document.getElementById('btn-sync')
+            'sync': document.getElementById('btn-sync'),
+            'live': document.getElementById('btn-live')
         }};
         for (const [k, btn] of Object.entries(btns)) {{
             if (btn) {{
@@ -552,6 +558,197 @@ def _render_sync_html(self) -> str:
 </body>
 </html>
 """
+
+def _render_live_html(self) -> str:
+    """过程态静态壳：不含任何 bundle 数据，数据全部走鉴权后的 /api/live。
+
+    该页面必须可以在「首次直接打开 CLI 输出的 ``?view=live#token``」时工作。
+    浏览器不会把 URL 片段发给服务端，因此服务端只能返回一个无秘密的静态壳；
+    壳内 JS 读取片段、``POST /auth/bootstrap`` 换 HttpOnly Cookie，再请求
+    ``/api/live``。无 token 的数据请求仍由 pre-dispatch 门禁返回 401。
+    """
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="color-scheme" content="dark">
+<meta name="robots" content="noindex">
+<link rel="icon" href="data:,">
+<title>BugX 过程态 · Live Run Progress</title>
+<style>
+{_LIVE_CSS}
+</style>
+</head>
+<body>
+<div class="live-watermark" role="note">过程态 LIVE · 未会签 · 非最终结论</div>
+<header class="live-header">
+    <div class="live-brand">📡 BugX 过程态<span class="live-sub">Live Run Progress</span></div>
+    <div class="live-header-right">
+        <span class="live-conn" id="live-conn" data-state="connecting" aria-live="polite">连接中</span>
+        <span class="live-sampled" id="live-sampled">最近采样: —</span>
+    </div>
+</header>
+<main>
+    <section class="live-panel live-state live-auth" id="live-auth" hidden>
+        <div class="live-state-title">需要认证</div>
+        <div class="live-state-text">请从 <span class="live-mono">bugx report serve</span> 输出的链接重新打开；token 只在 URL 片段中，不会进入请求行。</div>
+        <div class="live-state-code">#bugx_token</div>
+        <div style="margin-top:16px;"><button class="live-btn" id="live-auth-retry" type="button">重试</button></div>
+    </section>
+
+    <section class="live-panel live-state" id="live-empty" hidden>
+        <div class="live-state-title">当前无进行中审计</div>
+        <div class="live-state-text" id="live-empty-text">未找到可展示的运行态。</div>
+        <div class="live-state-code" id="live-empty-code">NO_SUPERVISOR_RUN</div>
+    </section>
+
+    <section class="live-panel live-state live-degraded" id="live-degraded" hidden>
+        <div class="live-state-title">运行态暂时不可读</div>
+        <div class="live-state-text" id="live-degraded-reason">正在重试。</div>
+        <div class="live-state-code" id="live-degraded-code">UNVERIFIED</div>
+    </section>
+
+    <div id="live-content" hidden>
+        <section class="live-panel" aria-labelledby="live-run-title">
+            <h2 id="live-run-title">Run 概览</h2>
+            <div class="live-run-head">
+                <div>
+                    <span class="live-status-badge" id="run-status-badge" data-kind="idle"><span id="run-status">—</span></span>
+                    <span class="live-mono" id="run-status-code" style="margin-left:8px;color:var(--live-faint);font-size:11px;">—</span>
+                    <div class="live-run-meta"><span id="run-round">—</span> · <span id="run-revision">—</span> · <span id="run-updated">—</span></div>
+                </div>
+                <div class="live-run-meta" style="text-align:right;">最近动作: <strong id="run-activity-phase">—</strong><br><span id="run-activity-detail">—</span></div>
+            </div>
+            <div class="live-kv">
+                <div class="live-kv-item"><div class="live-kv-label">Run ID</div><div class="live-kv-value mono" id="run-id">—</div></div>
+                <div class="live-kv-item"><div class="live-kv-label">Polling</div><div class="live-kv-value mono" id="run-polling">—</div></div>
+                <div class="live-kv-item"><div class="live-kv-label">Lifecycle</div><div class="live-kv-value mono" id="run-lifecycle">—</div></div>
+                <div class="live-kv-item"><div class="live-kv-label">Life</div><div class="live-kv-value mono" id="run-life">—</div></div>
+                <div class="live-kv-item"><div class="live-kv-label">Lifecycle 状态</div><div class="live-kv-value" id="run-lifecycle-state">—</div></div>
+            </div>
+        </section>
+
+        <section class="live-panel live-blockers" id="blockers-panel" hidden aria-labelledby="live-blockers-title">
+            <h2 id="live-blockers-title">未会签 / 运行态阻断</h2>
+            <ul id="blockers-list"></ul>
+        </section>
+
+        <div class="live-grid">
+            <section class="live-panel live-col-8" aria-labelledby="live-cov-title">
+                <h2 id="live-cov-title">覆盖矩阵</h2>
+                <div class="live-kpis">
+                    <div class="live-kpi"><div class="live-kpi-label">总单元</div><div class="live-kpi-value" id="cov-total">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">已覆盖</div><div class="live-kpi-value" style="color:var(--live-green)" id="cov-covered">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">终态</div><div class="live-kpi-value" id="cov-terminal">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">待处理</div><div class="live-kpi-value" style="color:var(--live-amber)" id="cov-pending">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">覆盖债务</div><div class="live-kpi-value" style="color:var(--live-red)" id="cov-debt">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">覆盖完成</div><div class="live-kpi-value" style="font-size:14px" id="cov-complete">—</div></div>
+                </div>
+                <div class="live-stack">
+                    <div class="live-bar" id="cov-bar" role="img" aria-label="覆盖状态分布"></div>
+                    <div class="live-legend" id="cov-legend"></div>
+                </div>
+                <div class="live-grid" style="margin-top:14px;">
+                    <div class="live-col-6">
+                        <table class="live-table"><caption>按状态</caption>
+                            <thead><tr><th scope="col">状态</th><th scope="col" style="text-align:right">数量</th></tr></thead>
+                            <tbody id="cov-by-state"></tbody>
+                        </table>
+                    </div>
+                    <div class="live-col-6">
+                        <table class="live-table fixed"><caption>按域</caption>
+                            <thead><tr><th scope="col">域</th><th scope="col" style="text-align:right">总数</th><th scope="col" style="text-align:right">覆盖</th><th scope="col" style="text-align:right">待处理</th></tr></thead>
+                            <tbody id="cov-domain-table"></tbody>
+                        </table>
+                    </div>
+                    <div class="live-col-12">
+                        <table class="live-table fixed"><caption>按模块</caption>
+                            <thead><tr><th scope="col">模块</th><th scope="col" style="text-align:right">总数</th><th scope="col" style="text-align:right">覆盖</th><th scope="col" style="text-align:right">待处理</th></tr></thead>
+                            <tbody id="cov-module-table"></tbody>
+                        </table>
+                    </div>
+                </div>
+                <div class="live-toolbar">
+                    <div class="live-field"><label for="cov-filter-status">状态</label><select id="cov-filter-status"><option value="">全部状态</option></select></div>
+                    <div class="live-field"><label for="cov-filter-domain">域</label><select id="cov-filter-domain"><option value="">全部域</option></select></div>
+                    <div class="live-field"><label for="cov-filter-module">模块</label><input id="cov-filter-module" type="text" placeholder="精确匹配，如 core/runtime" autocomplete="off"></div>
+                    <div class="live-field"><label for="cov-filter-sort">排序</label><select id="cov-filter-sort"><option value="status">状态优先</option><option value="module">模块</option><option value="domain">域</option><option value="unit">Unit</option></select></div>
+                    <button class="live-btn" id="cov-filter-apply" type="button">筛选</button>
+                    <span class="live-page-info" id="cov-page-info">—</span>
+                    <button class="live-btn" id="cov-prev" type="button">上一页</button>
+                    <button class="live-btn" id="cov-next" type="button">下一页</button>
+                </div>
+                <div class="live-table-wrap">
+                    <table class="live-table">
+                        <caption>覆盖单元明细</caption>
+                        <thead><tr><th scope="col">Unit</th><th scope="col">状态</th><th scope="col">域</th><th scope="col">模块</th></tr></thead>
+                        <tbody id="cov-unit-table"></tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="live-panel live-col-4" aria-labelledby="live-wk-title">
+                <h2 id="live-wk-title">Worker 动态</h2>
+                <div class="live-kpis">
+                    <div class="live-kpi"><div class="live-kpi-label">Claims</div><div class="live-kpi-value" id="wk-claims">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">在途租约</div><div class="live-kpi-value" style="color:var(--live-accent)" id="wk-active">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">运行中</div><div class="live-kpi-value" style="color:var(--live-green)" id="wk-running">—</div></div>
+                </div>
+                <div class="live-chips" id="wk-by-state"></div>
+            </section>
+
+            <section class="live-panel live-col-6" aria-labelledby="live-find-title">
+                <h2 id="live-find-title">发现计数 <span class="live-unattested" id="find-badge">未会签</span></h2>
+                <div class="live-kpis">
+                    <div class="live-kpi"><div class="live-kpi-label">候选</div><div class="live-kpi-value" id="find-total">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">已确认</div><div class="live-kpi-value" style="color:var(--live-green)" id="find-confirmed">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">未确认</div><div class="live-kpi-value" style="color:var(--live-amber)" id="find-unconfirmed">—</div></div>
+                </div>
+                <div class="live-sev" id="find-severity" style="margin-top:12px;"></div>
+                <div class="live-run-meta" style="margin-top:12px;">会签状态: <span class="live-mono" id="find-attestation">—</span></div>
+            </section>
+
+            <section class="live-panel live-col-6" aria-labelledby="live-budget-title">
+                <h2 id="live-budget-title">预算消耗 <span class="live-mono" id="budget-epoch" style="float:right;color:var(--live-faint);font-size:11px;text-transform:none;">—</span></h2>
+                <div class="live-bars" id="budget-list"></div>
+            </section>
+
+            <section class="live-panel live-col-12" id="live-campaign-panel" aria-labelledby="live-campaign-title" hidden>
+                <h2 id="live-campaign-title">多设备协同挖掘 <span class="live-mono" id="campaign-badge" style="float:right;color:var(--live-faint);font-size:11px;text-transform:none;">UNVERIFIED</span></h2>
+                <div class="live-kpis">
+                    <div class="live-kpi"><div class="live-kpi-label">本机分配子集</div><div class="live-kpi-value" id="cmp-local-alloc">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">全局已覆盖</div><div class="live-kpi-value" style="color:var(--live-green)" id="cmp-global-covered">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">全局进行中</div><div class="live-kpi-value" style="color:var(--live-accent)" id="cmp-global-claimed">—</div></div>
+                    <div class="live-kpi"><div class="live-kpi-label">跨端去重漏洞</div><div class="live-kpi-value" style="color:var(--live-amber)" id="cmp-global-findings">—</div></div>
+                </div>
+                <div class="live-run-meta" id="cmp-meta" style="margin-top:8px;">—</div>
+                <div class="live-table-wrap" style="margin-top:10px;">
+                    <table class="live-table">
+                        <caption>协同设备贡献明细</caption>
+                        <thead><tr><th scope="col">设备</th><th scope="col">已覆盖</th><th scope="col">认领中</th><th scope="col">不适用</th><th scope="col">熔断</th></tr></thead>
+                        <tbody id="cmp-devices-table"></tbody>
+                    </table>
+                </div>
+            </section>
+
+            <section class="live-panel live-col-12" aria-labelledby="live-timeline-title">
+                <h2 id="live-timeline-title">Checkpoint 时间线</h2>
+                <table class="live-table fixed">
+                    <thead><tr><th scope="col" style="width:20%">时间</th><th scope="col" style="width:18%">Worker</th><th scope="col">Checkpoint</th><th scope="col" style="width:10%;text-align:right">单元</th></tr></thead>
+                    <tbody id="wk-timeline"></tbody>
+                </table>
+            </section>
+        </div>
+    </div>
+    <noscript><section class="live-panel live-state"><div class="live-state-title">需要 JavaScript</div><div class="live-state-text">该页面通过同源 API 轮询过程态数据。</div></section></noscript>
+</main>
+<script>
+{_LIVE_JS}
+</script>
+</body>
+</html>"""
+
 
 def _render_workbench_html(self) -> str:
     b = self.bundle

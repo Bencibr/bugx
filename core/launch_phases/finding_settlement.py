@@ -225,6 +225,44 @@ def findings_json_stale_vs_authority(runtime: dict) -> str | None:
     derived_findings = derived.get("findings")
     if not isinstance(derived_findings, list):
         return None
+    # 同 lifecycle 跨 Life/Round 续轮后，若上一 Round 的派生 findings.json
+    # 仍滞留原位，且 state/life.json 证明当前 round 已推进且 old_round 已结算，
+    # 判为 stale 交由 refresh_stale_findings_json 归档并按当前 round 重建；
+    # 同轮内的 run_id 伪造/篡改不放行，仍交由快照校验 fail-closed 拦截。
+    run_binding = derived.get("run_binding")
+    current_round = _authoritative_round(runtime)
+    current_run_id = str(runtime.get("run_id") or "")
+    current_lifecycle_id = str(runtime.get("lifecycle_id") or "")
+    if (
+        isinstance(derived.get("supervisor_binding"), Mapping)
+        and isinstance(run_binding, Mapping)
+        and isinstance(current_round, int)
+        and current_round > 1
+        and str(run_binding.get("lifecycle_id") or "") == current_lifecycle_id
+    ):
+        old_round = run_binding.get("round")
+        old_run_id = str(run_binding.get("run_id") or "")
+        if (
+            isinstance(old_round, int)
+            and not isinstance(old_round, bool)
+            and 1 <= old_round < current_round
+            and old_run_id != current_run_id
+        ):
+            life_state = _read_json_object(path.parent / "state" / "life.json") or {}
+            life_round = life_state.get("round")
+            life_history = (
+                life_state.get("history")
+                if isinstance(life_state.get("history"), list) else []
+            )
+            settled_rounds = {
+                entry.get("round") for entry in life_history
+                if isinstance(entry, Mapping) and isinstance(entry.get("round"), int)
+            }
+            if life_round == current_round and old_round in settled_rounds:
+                return (
+                    f"派生 findings.json 仍绑定已结算的 Round {old_round}"
+                    f"（run_id={old_run_id[:12]}…），当前已推进至 Round {current_round}"
+                )
     root = Path(os.path.abspath(os.fspath(resolve_project_root())))
     from core.launch_phases.post_dry_run import RootReader, SnapshotInvalid
 
@@ -338,6 +376,52 @@ def refresh_stale_findings_json(runtime: dict) -> str | None:
         f"派生 findings.json 落后于 Supervisor 权威态（{reason}）；"
         f"已归档为 {backup.name}，将从权威态重建"
     )
+
+
+def archive_settled_life_findings(
+    previous_runtime: Mapping[str, Any],
+    current_runtime: Mapping[str, Any],
+) -> str | None:
+    """Archive the prior Life's settled findings.json when advancing small lifecycles."""
+    if not isinstance(previous_runtime, Mapping) or not isinstance(current_runtime, Mapping):
+        return None
+    path = _lifecycle_findings_path(dict(current_runtime))
+    if not path.is_file() or path.is_symlink():
+        return None
+    payload = _read_json_object(path)
+    if not isinstance(payload, dict):
+        return None
+    binding = payload.get("run_binding")
+    if not isinstance(binding, Mapping):
+        return None
+    old_run = str(binding.get("run_id") or "")
+    old_lifecycle = str(binding.get("lifecycle_id") or "")
+    prev_run = str(previous_runtime.get("run_id") or "")
+    curr_run = str(current_runtime.get("run_id") or "")
+    curr_lifecycle = str(current_runtime.get("lifecycle_id") or "")
+    old_round = binding.get("round")
+    curr_round = _authoritative_round(current_runtime)
+    if not old_run or not curr_run or old_run == curr_run:
+        return None
+    if old_lifecycle != curr_lifecycle or (prev_run and old_run != prev_run):
+        return None
+    if (
+        isinstance(old_round, int)
+        and isinstance(curr_round, int)
+        and old_round >= curr_round
+    ):
+        return None
+    target_dir = path.parent / "snapshots"
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        round_tag = str(old_round) if isinstance(old_round, int) else "prev"
+        target = target_dir / f"findings-round-{round_tag}-{old_run[:12]}.json"
+        if target.exists():
+            target = target_dir / f"findings-round-{round_tag}-{old_run[:12]}-{int(time.time())}.json"
+        os.replace(path, target)
+        return f"已归档上一 Life 结算 findings（{target.name}）"
+    except OSError:
+        return None
 
 
 def _lifecycle_findings_path(runtime: dict) -> Path:

@@ -10,6 +10,17 @@
 
 from __future__ import annotations
 
+# 脚本被 CLI/注册面以独立进程执行时的 sys.path 自举：沿 parents 找
+# ``core/bugx.md`` 引擎标记，把仓库/引擎根插入 sys.path（与 android_probe 同形态）。
+import sys as _sys
+from pathlib import Path as _Path
+for _p in _Path(__file__).resolve().parents:
+    if (_p / "core" / "bugx.md").is_file():
+        if str(_p) not in _sys.path:
+            _sys.path.insert(0, str(_p))
+        break
+del _p
+
 import contextlib
 import hashlib
 import json
@@ -712,3 +723,22 @@ def check_availability() -> dict[str, Any]:
         },
         "warnings": [],
     }
+
+
+def main(argv: list[str] | None = None) -> int:
+    """探针注册面 CLI：只提供目标安全的可用性检查。"""
+    import argparse
+    import sys
+
+    parser = argparse.ArgumentParser(description="WebDynamicProbe availability check")
+    parser.add_argument("action", nargs="?", default="check", choices=("check",))
+    parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    payload = check_availability()
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0 if payload["available"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

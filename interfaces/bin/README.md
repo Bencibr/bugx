@@ -8,15 +8,17 @@
 
 ```mermaid
 flowchart TD
-    N["npx bugx / npm install -g @bugx/cli"] --> JS["interfaces/bin/bugx.js<br/>Node.js 跨平台包装器"]
-    JS --> P1{"1. 优先探测独立捆绑运行时<br/>runtime/python-manifest.json"}
-    P1 -- 存在 --> PY["执行 Python 运行时"]
-    P1 -- 不存在 --> P2{"2. 探测全局独立运行时<br/>~/.bugx/python/bin/python3"}
-    P2 -- 存在 --> PY
+    N["npx bugx-cli / npm install -g bugx-cli"] --> JS["interfaces/bin/bugx.js + scripts/python-bootstrap.mjs<br/>Node.js 跨平台自愈包装器"]
+    JS --> P1{"1. 显式 BUGX_PYTHON 或缓存 manifest<br/>runtime/python-manifest.json"}
+    P1 -- 可用 >=3.11 --> PY["执行 Python 运行时"]
+    P1 -- 未命中 --> P2{"2. 探测全局独立运行时<br/>~/.bugx/python / BUGX_HOME/python"}
+    P2 -- 可用 --> PY
     P2 -- 不存在 --> P3{"3. 扫描系统 PATH 候选<br/>python3.14 ~ 3.11"}
     P3 -- 命中 >=3.11 --> PY
-    P3 -- 未安装 --> ERR["输出友好诊断指引与自动安装命令"]
-    PY --> CLI["core/launch_bugx.py / interfaces/cli/bugx_cli/cli.py"]
+    P3 -- 全缺失 --> P4["4. 加目录锁从 runtime.lock.json<br/>自动下载+SHA-256 校验安装独立 Python（失败尝试 uv）"]
+    P4 -- 成功 --> PY
+    P4 -- 离线/校验失败 --> ERR["输出离线兜底参数指引并退出 2"]
+    PY --> CLI["interfaces/cli/bugx_cli/cli.py"]
 ```
 
 ---
@@ -25,11 +27,11 @@ flowchart TD
 
 | 文件名 | 职责与功能定位 | 运行机制与契约 |
 | :--- | :--- | :--- |
-| `bugx.js` | npm / 全局 CLI 跨平台包装脚本 | 自动探测并解析 Python 3.11+ 解释器（支持 Bundled / Global Standalone / System PATH），无损透传所有命令行参数与退出状态码 |
+| `bugx.js` | npm / 全局 CLI 跨平台包装脚本 | 复用 `scripts/python-bootstrap.mjs` 自动解析并在缺失时下载校验独立 Python 3.11+（日志仅走 `stderr`），无损透传参数与退出码 |
 
 ---
 
 ## 3. 设计契约与公理
 
-- **零侵入与零环境要求**：Node 用户无需手动配置 Python 环境，包装器自动完成运行时发现与自愈引导。
+- **零侵入与开箱即用**：Node/插件用户无需预先手动安装 Python，首次运行在 `stderr` 自动完成独立便携 Python 校验部署（并发由 `.install.lock` 串行化）。
 - **状态码透明转发**：底层 Python 进程的退出状态码（Exit Code）必须原样返回给操作系统，保证在 CI/CD 流水线中的判定准确。

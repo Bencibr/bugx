@@ -20,6 +20,10 @@
 | `bugx-wechat-group.png` | 微信群二维码海报图 | 文档与发布页社区入口图片 |
 | `codex.png` | Codex 宿主展示图 | 文档与宣传物料截图 |
 | `dsh.png` | DSH 宿主展示图 | 文档与宣传物料截图 |
+| `release_card_v0.1.20_en.png` | 1200x675 PNG | v0.1.20 发版宣传卡英文版位图，供社交平台直接发布 |
+| `release_card_v0.1.20_en.svg` | 1200x675 矢量 SVG | v0.1.20 发版宣传卡英文版源文件 |
+| `release_card_v0.1.20_zh.png` | 1200x675 PNG | v0.1.20 发版宣传卡中文版位图，供社交平台直接发布 |
+| `release_card_v0.1.20_zh.svg` | 1200x675 矢量 SVG | v0.1.20 发版宣传卡中文版源文件 |
 | `twitter_promo_art.jpg` | X/Twitter 宣传配图 | 发版宣传素材 |
 | `twitter_promo_card.svg` | X/Twitter 宣传卡片 SVG | 发版宣传矢量卡片 |
 | `twitter_promo_clean.jpg` | X/Twitter 宣传高清配图 | 发版宣传素材 |

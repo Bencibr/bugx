@@ -23,6 +23,7 @@ flowchart TD
 | `__init__.py` | Python 包初始化与核心模块符号导出 | `__all__` |
 | `android_probe.py` | Android 真实设备或模拟器探针，提取 Logcat 崩溃栈、当前顶层 Activity 与 IPC 交互 | `AndroidRuntimeProbe` |
 | `base.py` | 运行时探针统一抽象基类，规范探针连接、数据流监听与平稳断开逻辑 | `BaseRuntimeProbe` |
+| `capability_catalog.py` | 探针能力目录：能力名、注册名、脚本与目标形态映射的单一真源，消除规划面与注册面各自维护字面量的漂移 | `Capability`, `resolve`, `capabilities_for_form`, `assert_registry_consistent` |
 | `codebase_memory_probe.py` | Codebase Memory MCP 知识图谱与语义索引探针 | `CodebaseMemoryProbe` |
 | `desktop_probe.py` | 桌面端应用（Electron/Qt/Native）运行环境与安全配置探针 | `DesktopProbe` |
 | `differential_probe.py` | 差分黑盒执行探针，对比不同版本或环境的行为差异 | `DifferentialProbe` |
@@ -41,18 +42,25 @@ flowchart TD
 | `sast_rules.py` | 内置 SAST AST 规则集与轻量模式匹配引擎 | `SASTRuleMatcher`, `BUILTIN_RULES` |
 | `sca_scanner.py` | 依赖软件成分分析（SCA）与已知脆弱性依赖检测器 | `SCAScanner` |
 | `SPEC.md` | 探针系统技术设计规范，阐述无侵入性检测与性能损耗边界 | 探针规范标准 |
+| `ui_census.py` | Web UI 审计的渲染态样式普查脚本：浏览器侧限定闭集，核对可见元素只使用允许的字体、颜色与间距取值 | `MEASURE_CENSUS` |
 | `web_probe.py` | 现代浏览器 Web 探针，通过 Chrome DevTools Protocol 捕获 Console 报错与 Network 异常 | `WebRuntimeProbe` |
 | `sast_fixture_corpus.py` | SAST 探针内置测试夹具语料库 | `SAST_FIXTURE_CORPUS` |
-| `ui_accessibility.py` | Web UI 无障碍（axe-core / ARIA）探针 | `run_ui_accessibility` |
-| `ui_audit.py` | Web UI 综合视觉与结构审计探针 | `run_ui_audit` |
-| `ui_contract.py` | Web UI 契约与布局断言规范 | `UiContract` |
-| `ui_evidence.py` | Web UI 截图与 DOM 证据采集器 | `collect_ui_evidence` |
-| `ui_measurements.py` | Web UI 几何尺寸、遮挡与安全区测量器 | `measure_ui` |
-| `ui_repair.py` | Web UI CSS 修复与文件锁受控写回模块 | `repair_ui` |
-| `ui_review.py` | Web UI 交互与设计评审探针 | `review_ui` |
+| `ui_accessibility.py` | Web UI 无障碍（axe-core / ARIA，含 `target-size` 显式启用）探针 | `scan_accessibility` |
+| `ui_audit.py` | Web UI 综合视觉与结构审计编排（视口/断点/基线/crawl/fuzz/修复） | `run_ui_audit` |
+| `ui_baseline.py` | 截图与 ARIA 快照基线的保存、审批与差异比较 | `write_baseline` / `compare_baseline` |
+| `ui_contract.py` | Web UI 契约与布局断言规范（含 `checks` 预算与开关） | `UIContract` / `load_ui_contract` |
+| `ui_discovery.py` | 运行时 `@media` 断点与同源有界路由发现 | `discover_breakpoints` / `discover_routes` |
+| `ui_evidence.py` | UI 收据汇总、哈希校验与动态证据重算 | `summarize_ui` / `load_ui_evidence` |
+| `ui_fuzz.py` | 种子化、有界、带不变量的 UI monkey 交互 | `run_ui_fuzz` |
+| `ui_layout.py` | WCAG 文本间距/放大/强制色彩/运动隔离探针 | `measure_extras` |
+| `ui_measurements.py` | Web UI 几何、对比度、裁切与重叠测量器 | `MEASURE_UI` |
+| `ui_repair.py` | Web UI CSS 修复与文件锁受控写回模块 | `repair_tokens` |
+| `ui_review.py` | Web UI 视觉点评（bbox/置信度/几何交叉校验） | `review_ui` |
+| `ui_signals.py` | CLS/LCP/long task UX 信号采集 | `collect_signals` |
+| `ui_static.py` | CSS 设计系统度量（调色板/字号/`!important`/逻辑属性） | `audit_static_design` |
 | `ui_storybook.py` | Storybook 组件探针与快照采集器 | `probe_storybook` |
 | `ui_tokens.py` | Web UI 设计 Token 一致性校验器 | `audit_ui_tokens` |
-| `ui_visual_diff.py` | Web UI 视觉回归像素对比探针 | `diff_ui_screenshots` |
+| `ui_visual_diff.py` | Web UI 视觉回归像素对比探针 | `compare_visual` |
 
 ---
 

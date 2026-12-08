@@ -120,11 +120,11 @@ bugx report both --eval-dir verification/evals/oss --out verification/evals/oss
 ## 5. Node.js 二进制包装器规范 (Binary Wrapper Specification)
 
 位于 `bin/bugx.js` 的包装器遵循以下执行契约：
-1. **三级自愈式解释器探测瀑布流 (Discovery Waterfall)**：
-   - 第 1 级：探测内部捆绑独立运行时 `runtime/python-manifest.json`；
-   - 第 2 级：探测全局预安装独立运行时 `~/.bugx/python/bin/python3`；
+1. **四级自愈式解释器探测与自动补齐瀑布流 (Discovery Waterfall)**：
+   - 第 1 级：显式 `BUGX_PYTHON` 或已缓存 `runtime/python-manifest.json`；
+   - 第 2 级：探测全局预安装独立运行时 `~/.bugx/python`（或 `BUGX_HOME/python`、`BUGX_PYTHON_RUNTIME_DIR`）；
    - 第 3 级：按优先级扫描系统 PATH 候选解释器（`python3.14` 至 `python3.11`）；
-   - 容错保底：全部未命中时输出友好的就地自愈安装指引命令，严禁崩溃。
+   - 第 4 级：全缺失时通过 `scripts/python-bootstrap.mjs` 加 `.install.lock` 并发锁，从 `scripts/runtime.lock.json` 自动下载并 SHA-256 校验解压独立 CPython 至 `~/.bugx/python`（可选 `uv` 兜底，日志仅走 `stderr`）；仅离线/校验失败时返回退出码 2 与离线兜底指引。
 2. **退出状态码与信号原样透传**：
    - 子进程退出码透明返回操作系统，确保 CI/CD 判定零失真；
    - `SIGINT` (Ctrl+C) 与 `SIGTERM` 信号原子透传给底层 Python 进程，保障优雅退出与运行时清理。

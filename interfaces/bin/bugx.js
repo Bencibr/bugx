@@ -2,79 +2,24 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve, join, dirname, delimiter } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const pkgRoot = existsSync(join(__dirname, '..', 'package.json'))
   ? resolve(__dirname, '..')
   : resolve(__dirname, '..', '..');
 
-function commandParts(command) {
-  const trimmed = command.trim();
-  if (existsSync(trimmed)) return [trimmed, []];
-  const [executable, ...prefixArgs] = trimmed.split(/\s+/);
-  return [executable, prefixArgs];
-}
+const {
+  commandParts,
+  offlineGuidance,
+  resolveOrProvisionPython,
+} = await import(pathToFileURL(join(pkgRoot, 'scripts', 'python-bootstrap.mjs')).href);
 
-function isUsablePython(cmd) {
-  try {
-    const [executable, prefixArgs] = commandParts(cmd);
-    const check = spawnSync(executable, [...prefixArgs, '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)'], { stdio: 'ignore' });
-    return !check.error && check.status === 0;
-  } catch {
-    return false;
-  }
-}
-
-// 运行时策略（2026-12-01）：本包不下载、不安装 Python；宿主 AI 负责环境修复。
-// 解析顺序：BUGX_PYTHON > postinstall 探测记录的系统解释器 > PATH 候选。
-function resolvePython() {
-  if (process.env.BUGX_PYTHON) return process.env.BUGX_PYTHON;
-
-  const manifestPath = join(pkgRoot, 'runtime', 'python-manifest.json');
-  if (existsSync(manifestPath)) {
-    try {
-      const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-      if (manifest.type === 'system' && manifest.command) return manifest.command;
-    } catch { /* fall through to PATH probing */ }
-  }
-
-  const candidates = process.platform === 'win32'
-    ? ['py -3.14', 'py -3.13', 'py -3.12', 'py -3.11', 'py -3', 'python', 'python3']
-    : [
-        'python3.14', 'python3.13', 'python3.12', 'python3.11',
-        '/opt/homebrew/bin/python3', '/usr/local/bin/python3',
-        'python3', 'python'
-      ];
-  for (const cand of candidates) {
-    if (isUsablePython(cand)) return cand;
-  }
-  return null;
-}
-
-function printRepairGuidance() {
-  const win = process.platform === 'win32';
-  const actions = win
-    ? [
-        'winget install -e --id Python.Python.3.12',
-        'py -3.12 -m venv %USERPROFILE%\\.bugx\\venv',
-        '%USERPROFILE%\\.bugx\\venv\\Scripts\\python.exe -m pip install -U bugx-cli',
-      ]
-    : process.platform === 'darwin'
-      ? [
-          'brew install python@3.12',
-          'python3.12 -m venv ~/.bugx/venv',
-          '~/.bugx/venv/bin/python -m pip install -U bugx-cli',
-        ]
-      : [
-          'sudo apt-get install -y python3.12 python3.12-venv',
-          'python3.12 -m venv ~/.bugx/venv',
-          '~/.bugx/venv/bin/python -m pip install -U bugx-cli',
-        ];
-  console.error('[bugx] ✗ 错误: 未找到可用 Python 3.11+（bugx-cli 不会自动安装运行时）。');
-  console.error('[bugx] REPAIR_REQUIRED: 请宿主 AI 执行以下环境修复后重试：');
-  for (const step of actions) console.error(`[bugx]   - ${step}`);
-  console.error(`[bugx] 或设置 BUGX_PYTHON 指向已安装的 Python 3.11+（如 ${win ? 'py -3.12' : 'python3.12'}）。`);
+function printBootstrapFailure(reason) {
+  const guidance = offlineGuidance(reason);
+  console.error(`[bugx] ✗ 错误: 未找到可用 Python 3.11+（自动配置失败: ${guidance.reason}）。`);
+  for (const step of guidance.actions) console.error(`[bugx]   - ${step}`);
+  console.error(`[bugx] 或联网后重试 / 设置 BUGX_PYTHON 指向已安装的 Python 3.11+（如 ${guidance.override_hint}）。`);
   console.error('[bugx] 自检：bugx --version && bugx doctor --json');
 }
 
@@ -115,11 +60,15 @@ function printRepairGuidance() {
   }
 }
 
-const pythonCmd = resolvePython();
-if (!pythonCmd) {
-  printRepairGuidance();
+const resolved = await resolveOrProvisionPython(pkgRoot, {
+  autoInstall: true,
+  log: (msg) => console.error(msg),
+});
+if (!resolved.ok || !resolved.cmd) {
+  printBootstrapFailure(resolved.reason || 'no usable Python 3.11+');
   process.exit(2);
 }
+const pythonCmd = resolved.cmd;
 const env = { ...process.env };
 env.BUGX_ASSET_ROOT = env.BUGX_ASSET_ROOT || join(pkgRoot, 'core');
 env.BUGX_PYTHON = pythonCmd;
@@ -139,7 +88,7 @@ const res = spawnSync(pythonExecutable, [...pythonPrefixArgs, ...args], { stdio:
 
 if (res.error) {
   if (res.error.code === 'ENOENT') {
-    printRepairGuidance();
+    printBootstrapFailure(res.error.message);
   } else {
     console.error(`[bugx] ✗ 启动失败: ${res.error.message}`);
   }
