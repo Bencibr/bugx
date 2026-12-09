@@ -320,7 +320,7 @@ def _process_cwd(pid: int) -> Path | None:
         try:
             result = subprocess.run(
                 ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
-                capture_output=True, text=True, timeout=0.5, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=0.5, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return None
@@ -338,7 +338,7 @@ def _process_list() -> list[tuple[int, str]]:
     try:
         result = subprocess.run(
             ["ps", "-axo", "pid=,ppid=,command="],
-            capture_output=True, text=True, timeout=1, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return []
@@ -418,7 +418,9 @@ def _process_matches_root(pid: int, command: list[str], root: Path) -> bool:
     if configured_root == ".":
         cwd = _process_cwd(pid)
         try:
-            return cwd is not None and cwd.resolve() == root
+            from core.infra.fs_walk import same_normalized_path
+
+            return cwd is not None and same_normalized_path(cwd, root)
         except (OSError, RuntimeError):
             return False
     candidate = Path(configured_root).expanduser()
@@ -428,7 +430,9 @@ def _process_matches_root(pid: int, command: list[str], root: Path) -> bool:
             return False
         candidate = cwd / candidate
     try:
-        return candidate.resolve() == root
+        from core.infra.fs_walk import same_normalized_path
+
+        return same_normalized_path(candidate, root)
     except (OSError, RuntimeError):
         return False
 

@@ -44,19 +44,19 @@ flowchart TD
 | `cloud_client.py` | 云端 OpenAPI 客户端，封装鉴权请求、协议序列化与异常转换 | `CloudClient`, `CloudClientError` |
 | `cloud_onboard.py` | 云端入网注册与登录控制器，处理授权状态与凭据绑定 | `onboard_project`, `CloudOnboardError` |
 | `cloud_schema.py` | 云端交互数据 Schema 强类型定义与结构校验器 | `validate_cloud_payload` |
-| `consent.py` | 隐私授权与合规授权控制器，记录并验证用户是否明确同意同步 | `ConsentManager` |
+| `consent.py` | 隐私授权与合规授权控制器，记录并验证用户是否明确同意同步及报错脱敏档位（DOC-025/DOC-026/DOC-027 默认 `minimal`） | `ConsentManager`, `auto_report_enabled`, `error_redaction_level` |
 | `device_identity.py` | 设备身份签名器，生成 ED25519 密钥对并管理全局唯一匿名设备 ID | `DeviceIdentity` |
 | `endpoint_router.py` | 云端服务端点动态路由器，支持公有云与企业私有化部署地址切换 | `EndpointRouter` |
 | `flywheel_client.py` | 飞轮系统业务客户端，封装模式上报、规则拉取与认证刷新 | `FlywheelClient` |
 | `INTERFACE.md` | 云同步子系统对外部提供的标准 API 接口与传输模型契约 | 同步接口契约说明 |
 | `network_transport.py` | 高可靠 HTTP/REST 网络传输层，支持 TLS 证书校验与重试熔断 | `NetworkTransport` |
 | `onboard_wizard.py` | 终端交互式入网向导，引导用户完成授权同意与凭据配置 | `OnboardWizard` |
-| `sensitive_filter.py` | 敏感信息过滤器，物理级扫描并剥离 API Key、私人绝对路径与敏感代码 | `SensitiveDataFilter` |
+| `sensitive_filter.py` | 敏感信息过滤器，统一全量 Token 计量与 `session_id` 豁免、赋值前缀保留与按需路径/秘钥清洗（DOC-026/DOC-027） | `redact_diagnostics_payload`, `redact_sensitive_text`, `prepare_records_for_sync` |
 | `SPEC.md` | 云端数据同步架构与安全加密设计规范文档 | 加密与脱敏规范 |
 | `sync_pull.py` | 增量拉取操作器，下载云端最新提炼的攻击特征与防御模式并合入本地 | `pull_cloud_updates` |
 | `sync_push.py` | 增量推送操作器，将本地脱敏后的成功防御经验加密推送至飞轮系统 | `push_local_lessons` |
 | `cloud_mcp_client.py` | 云端知识与文档 MCP 客户端封装 | `CloudMcpClient` |
-| `issue_uploader.py` | 脱敏诊断现场与问题工单打包上传器 | `upload_issue_bundle` |
+| `issue_uploader.py` | 最小脱敏诊断现场、CLI 崩溃及 AI 运行报错上报器（`minimal`/`strict` 档位 + 会话/30d `usage_summary` + Crash Outbox `<=50`）（DOC-025/DOC-027） | `upload_issue`, `auto_report_crash`, `auto_report_ai_error`, `compute_ai_error_fingerprint`, `flush_pending_crashes` |
 
 ---
 

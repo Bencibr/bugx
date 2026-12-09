@@ -51,35 +51,81 @@ _SENSITIVE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     # 是 "{category}: {title}"（如 "authorization: write_text_atomic 的…"），
     # category 恰为敏感词且 title 以 ≥16 字符标识符开头，不构成凭据赋值；
     # 真凭据值后不会紧跟中文散文。
+    # DOC-026：捕获命名分组 `key` / `prefix` / `value`，支持在脱敏时保留字段名，
+    # 兼容 JSON `"key": "val"` 形态，并在诊断模式下豁免纯英文报错状态枚举。
     ("credential_assignment", re.compile(
-        r"(?i)\b(?:api[_-]?key|secret|token|password|passwd|authorization|cookie)"
-        r"\s*[:=]\s*[\"']?(?:bearer\s+)?"
+        r"(?i)(?P<prefix>(?P<quote_k>[\"']?)\b(?P<key>api[_-]?key|secret|token|password|passwd|authorization|cookie)\b(?P=quote_k)"
+        r"\s*[:=]\s*[\"']?(?:bearer\s+)?)"
         # 负向先行：值为源文件引用（路径 + 源码扩展名 [+ :行号]）时不算凭据
         r"(?![A-Za-z0-9_./-]*\.(?:py|js|ts|go|md|sql|json|ya?ml|txt|sh|rb|java|toml|cfg|ini|lock|whl|gemspec)\b(?::\d+)?)"
-        r"(?>[A-Za-z0-9+/=_\-]{16,})(?!\s*[\u4e00-\u9fff])"
+        r"(?P<value>(?>[A-Za-z0-9+/=_\-]{16,}))(?!\s*[\u4e00-\u9fff])"
     )),
 )
 
+# DOC-026：纯英文报错枚举白名单（无数字/高熵/密钥前缀，且不适用于口令类键），
+# 避免 "token: context_length_exceeded"、"authorization: unsupported_grant_type" 等排查关键信息被误抹。
+_DIAGNOSTIC_ASSIGN_VALUE_RE = re.compile(
+    r"^(?!sk-|akia|asia|gh[pousr]_|eyj|xox)[a-z]+(?:[_-][a-z]+){1,6}$",
+    re.IGNORECASE,
+)
+_DIAGNOSTIC_STATUS_ROOTS = (
+    "exceeded", "expired", "invalid", "missing", "failed", "failure",
+    "denied", "unsupported", "required", "disabled", "revoked",
+    "mismatch", "timeout", "timed_out", "unavailable", "unknown",
+    "truncated", "exhausted", "overflow", "rejected", "error", "blocked",
+)
+_PASSWORD_KEYS = frozenset({"password", "passwd", "pwd", "passphrase"})
+
 # DOC-007 强化凭据与密码脱敏正则
 _ADDITIONAL_SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str], str], ...] = (
-    ("ai_api_key", re.compile(r"(?i)\b(?:sk-ant|sk|kimi|moonshot|deepseek)-[a-zA-Z0-9_\-\.]{15,}\b"), "{{REDACTED_API_KEY}}"),
+    ("ai_api_key", re.compile(r"(?i)\b(?:sk-ant|sk-proj|sk|kimi|moonshot|deepseek)-[a-zA-Z0-9_\-\.]{15,}\b"), "{{REDACTED_API_KEY}}"),
     ("bearer_token", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9_.\-~+/=]{20,}\b"), "Bearer {{REDACTED_TOKEN}}"),
     ("dsn_password", re.compile(r"(?i)(\b(?:postgres(?:ql)?|mysql|redis|rediss|mongo(?:db)?(?:\+srv)?|amqp|amqps)://[^:/@\s]+:)(.*?)(@[a-zA-Z0-9_\-\.:]+(?:/[^\s]*)?)"), r"\1[REDACTED_PASSWORD]\3"),
 )
 
-# DOC-007 用户主路径与用户名归一化正则
+# DOC-007 / DOC-026 用户主路径与用户名归一化正则（兼容 Windows 单/双反斜杠原生堆栈与 JSON 转义路径）
 _PATH_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"/(?:Users|home)/[a-zA-Z0-9_\-\.]+"), "~"),
-    (re.compile(r"[a-zA-Z]:\\\\Users\\\\[a-zA-Z0-9_\-\.]+"), "~"),
+    (re.compile(r"[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9_\-\.]+"), "~"),
 )
 
-_SOURCE_CODE_PATTERN = re.compile(r"```[\w\s]*?\n[\s\S]*?```")
+_SOURCE_CODE_PATTERN = re.compile(r"```([A-Za-z0-9_+\-]*)[ \t]*\n([\s\S]*?)```")
+_DIAGNOSTIC_FENCE_LANGS = frozenset({
+    "json", "jsonl", "traceback", "trace", "log", "logs",
+    "text", "txt", "stderr", "stdout", "sh", "bash", "zsh",
+    "shell", "console", "diff", "http", "yaml", "yml", "toml", "ini",
+})
+_BALANCED_FENCE_MAX_LINES = 40
+_BALANCED_FENCE_MAX_CHARS = 2500
+
+
+def _is_diagnostic_error_enum(key_name: str, value: str) -> bool:
+    """Return True when credential_assignment captures a harmless English error enum."""
+    lower_key = re.sub(r"[^a-z]", "", key_name.casefold())
+    if lower_key in _PASSWORD_KEYS:
+        return False
+    if not _DIAGNOSTIC_ASSIGN_VALUE_RE.fullmatch(value):
+        return False
+    lowered_val = value.casefold()
+    return any(root in lowered_val for root in _DIAGNOSTIC_STATUS_ROOTS)
 
 
 def scan_sensitive_text(value: object, *, field: str) -> list[str]:
     """Return sensitive categories found in a wire field without returning values."""
     text = str(value or "")
-    return [category for category, pattern in _SENSITIVE_PATTERNS if pattern.search(text)]
+    hits: list[str] = []
+    for category, pattern in _SENSITIVE_PATTERNS:
+        if category == "credential_assignment":
+            matched = False
+            for m in pattern.finditer(text):
+                if not _is_diagnostic_error_enum(m.group("key"), m.group("value")):
+                    matched = True
+                    break
+            if matched:
+                hits.append(category)
+        elif pattern.search(text):
+            hits.append(category)
+    return hits
 
 
 def scan_wire_value(value: object, *, path: str, hits: set[str]) -> None:
@@ -156,23 +202,117 @@ class RedactedTextResult(str):
         yield self.categories
 
 
-def redact_sensitive_text(text: str, mask_source: bool = False) -> RedactedTextResult:
-    """DOC-211 / DOC-007 redact：按出网闸命中 span 与三级脱敏管道替换敏感信息。
+def _redact_fenced_blocks(
+    text: str, *, mask_source: bool, source_policy: str, preserve_diagnostics: bool,
+    redact_paths: bool = True,
+) -> tuple[str, bool]:
+    """Control Markdown fence redaction intensity.
+
+    - ``mask_source=True`` / ``source_policy="strict"``: mask every fenced block.
+    - ``source_policy="balanced"`` (default for diagnostics): keep short diagnostic
+      fences (json/traceback/log/sh or short untagged error output) after secret+path
+      redaction, while masking explicit programming-language source blocks or oversized blocks.
+    """
+    if not mask_source and source_policy != "balanced":
+        return text, False
+
+    redacted_any = False
+
+    def _replace(match: re.Match[str]) -> str:
+        nonlocal redacted_any
+        lang = (match.group(1) or "").strip()
+        lang_key = lang.casefold()
+        body = match.group(2) or ""
+        if mask_source or source_policy == "strict":
+            redacted_any = True
+            return "[SOURCE_CODE_REDACTED]"
+        if body.strip().startswith("[SOURCE_CODE_REDACTED"):
+            return match.group(0)
+        line_count = len(body.splitlines())
+        is_diag_lang = lang_key in _DIAGNOSTIC_FENCE_LANGS
+        is_short_untagged = (
+            not lang_key
+            and line_count <= _BALANCED_FENCE_MAX_LINES
+            and len(body) <= _BALANCED_FENCE_MAX_CHARS
+        )
+        if is_diag_lang or is_short_untagged:
+            cleaned_body = str(
+                redact_sensitive_text(
+                    body,
+                    mask_source=False,
+                    source_policy="none",
+                    preserve_diagnostics=preserve_diagnostics,
+                    redact_paths=redact_paths,
+                )
+            )
+            return f"```{lang}\n{cleaned_body}```"
+        redacted_any = True
+        label = f"{lang}, {line_count} lines" if lang else f"{line_count} lines"
+        return f"```{lang}\n[SOURCE_CODE_REDACTED ({label})]\n```"
+
+    updated = _SOURCE_CODE_PATTERN.sub(_replace, text)
+    return updated, redacted_any
+
+
+def redact_sensitive_text(
+    text: str,
+    mask_source: bool = False,
+    *,
+    source_policy: str | None = None,
+    preserve_diagnostics: bool = True,
+    redact_paths: bool = True,
+) -> RedactedTextResult:
+    """DOC-211 / DOC-007 / DOC-026 / DOC-027 redact：按凭据形状与可配置强度替换敏感信息。
 
     支持三级过滤：
-    - Level 1: 凭据/密钥硬过滤 (API Keys, Bearer tokens, DSN passwords)
-    - Level 2: 系统路径与用户身份脱敏 (/Users/<name>, /home/<name> -> ~)
-    - Level 3: 源代码片段可选遮蔽 (mask_source=True)
-    返回 RedactedTextResult，既兼容元组解包 (text, categories)，又可直接当 str 使用。
+    - Level 1: 凭据/密钥硬过滤（API Keys, Bearer tokens, DSN passwords；保留赋值前缀，并在诊断模式下豁免无熵状态枚举与纯数字 token 计数）
+    - Level 2: 系统路径与用户身份脱敏（``redact_paths=True`` 时将 Unix /Users|home/<name> 与 Windows C:\\Users\\<name> -> ~；商业化最小脱敏默认关闭以保留排障完整路径）
+    - Level 3: 源码块过滤（``mask_source=True`` / ``source_policy="strict"`` 全遮蔽；
+      ``source_policy="balanced"`` 保留短 json/traceback/log 诊断块并脱敏内部密钥；
+      ``source_policy="none"`` 保留源码上下文，仅清洗凭据）
     """
     categories: list[str] = []
     out = text or ""
 
+    effective_source_policy = source_policy or ("strict" if mask_source else "none")
+    if effective_source_policy in {"balanced", "strict"} or mask_source:
+        out, masked = _redact_fenced_blocks(
+            out,
+            mask_source=mask_source,
+            source_policy=effective_source_policy,
+            preserve_diagnostics=preserve_diagnostics,
+            redact_paths=redact_paths,
+        )
+        if masked:
+            categories.append("source_code")
+
     for category, pattern in _SENSITIVE_PATTERNS:
-        replaced, count = pattern.subn("{{REDACTED_%s}}" % category.upper(), out)
-        if count:
-            categories.append(category)
-            out = replaced
+        if category == "credential_assignment":
+            count = 0
+
+            def _sub_assign(m: re.Match[str]) -> str:
+                nonlocal count
+                val = m.group("value")
+                key_name = m.group("key")
+                prefix_low = m.group("prefix").casefold()
+                is_numeric_token = (
+                    re.sub(r"[^a-z]", "", key_name.casefold()) in {"token", "tokens"}
+                    and "bearer" not in prefix_low
+                    and val.isdigit()
+                )
+                if preserve_diagnostics and (is_numeric_token or _is_diagnostic_error_enum(key_name, val)):
+                    return m.group(0)
+                count += 1
+                return f"{m.group('prefix')}{{{{REDACTED_CREDENTIAL_ASSIGNMENT}}}}"
+
+            out = pattern.sub(_sub_assign, out)
+            if count:
+                categories.append(category)
+        else:
+            replaced, count = pattern.subn("{{REDACTED_%s}}" % category.upper(), out)
+            if count:
+                categories.append(category)
+                out = replaced
 
     for category, pattern, replacement in _ADDITIONAL_SECRET_PATTERNS:
         replaced, count = pattern.subn(replacement, out)
@@ -180,17 +320,12 @@ def redact_sensitive_text(text: str, mask_source: bool = False) -> RedactedTextR
             categories.append(category)
             out = replaced
 
-    for pattern, replacement in _PATH_REDACT_PATTERNS:
-        replaced, count = pattern.subn(replacement, out)
-        if count:
-            categories.append("user_path")
-            out = replaced
-
-    if mask_source:
-        replaced, count = _SOURCE_CODE_PATTERN.subn("[SOURCE_CODE_REDACTED]", out)
-        if count:
-            categories.append("source_code")
-            out = replaced
+    if redact_paths:
+        for pattern, replacement in _PATH_REDACT_PATTERNS:
+            replaced, count = pattern.subn(replacement, out)
+            if count:
+                categories.append("user_path")
+                out = replaced
 
     return RedactedTextResult(out, sorted(set(categories)))
 
@@ -201,16 +336,16 @@ def redact_sensitive_text(text: str, mask_source: bool = False) -> RedactedTextR
 # 变体键名不漏，且 tokenizer/author 一类普通词键不会被整段误脱敏。
 _SENSITIVE_KEY_WORDS = frozenset({
     "password", "passwd", "pwd", "passphrase", "secret", "secrets", "token",
-    "tokens", "credential", "credentials", "authorization", "authheader",
+    "credential", "credentials", "authorization", "authheader",
     "bearer", "cookie", "cookies", "apikey", "accesskey", "secretkey",
     "privatekey", "authtoken", "accesstoken", "refreshtoken", "sessionkey",
-    "sessionid", "csrftoken", "xsrftoken",
+    "sessiontoken", "csrftoken", "xsrftoken",
 })
 _SENSITIVE_KEY_SUFFIXES = frozenset({
     "password", "passwd", "pwd", "passphrase", "secret", "token", "credential",
     "authorization", "bearer", "cookie", "apikey", "accesskey", "secretkey",
     "privatekey", "authtoken", "accesstoken", "refreshtoken", "sessionkey",
-    "sessionid", "csrftoken", "xsrftoken", "authheader",
+    "sessiontoken", "csrftoken", "xsrftoken", "authheader",
 })
 _SENSITIVE_KEY_QUALIFIERS = frozenset({
     "api", "access", "secret", "private", "refresh", "auth", "session",
@@ -226,7 +361,18 @@ _SENSITIVE_KEY_QUALIFIERS = frozenset({
     "docker", "ssh", "pg", "mysql", "redis", "smtp", "imap",
 })
 _SENSITIVE_KEY_TOKENS = frozenset({
-    "key", "keys", "token", "tokens", "secret", "pwd",
+    "key", "keys", "token", "secret", "pwd",
+})
+_UNSET = object()
+_TOKEN_TELEMETRY_WORDS = frozenset({
+    "usage", "accounting", "details", "detail", "stats", "stat", "statistics",
+    "summary", "breakdown", "count", "counts", "limit", "limits", "budget",
+    "budgets", "method", "mode", "type", "rate", "cost", "costs", "delta",
+    "window", "quota", "used", "saved", "consumed", "remaining", "metrics",
+    "metric", "estimate", "estimated", "prompt", "completion", "input",
+    "output", "cached", "reasoning", "total", "last", "scheduler", "worker",
+    "billing", "model", "info", "data", "meta", "metadata", "report",
+    "overview", "snapshot", "record",
 })
 
 _SENSITIVE_KEY_MARKER = "{{REDACTED_SENSITIVE_KEY}}"
@@ -239,11 +385,95 @@ _MAX_REDACT_DEPTH = 64
 _MAX_REDACT_NODES = 1_000_000
 
 
-def _is_sensitive_key(key: object) -> bool:
+# DOC-026 / DOC-027：全链路保留关联标识与 Token 用量/统计/会计键（诊断与同步模式均豁免，
+# 仅对其嵌套字典/列表/字符串递归清洗真实凭据，绝不将用量计数抹成占位符）。
+_DIAGNOSTIC_SAFE_KEYS = frozenset({
+    "session_id", "session_ids", "tokens", "token_usage", "total_token_usage",
+    "last_token_usage", "token_accounting", "token_details", "token_stats",
+    "token_summary", "token_breakdown", "token_method", "token_limit",
+    "token_budget", "token_count", "token_type", "prompt_tokens",
+    "completion_tokens", "cached_tokens", "reasoning_tokens", "total_tokens",
+    "input_tokens", "output_tokens", "max_tokens", "max_prompt_tokens",
+    "tokens_consumed", "tokens_used", "tokens_saved", "tokens_remaining",
+    "scheduler_tokens", "worker_sessions_tokens", "process_start_token",
+    "error_token",
+})
+_DIAGNOSTIC_META_SUFFIXES = (
+    "_present", "_configured", "_exists", "_enabled", "_disabled",
+    "_count", "_counts", "_limit", "_limits", "_budget", "_budgets",
+    "_method", "_mode", "_status", "_state", "_error", "_reason",
+    "_length", "_expired", "_tokens", "_token_usage", "_usage",
+    "_accounting", "_stats", "_details", "_summary", "_breakdown",
+    "_saved", "_used", "_consumed", "_remaining", "_cost", "_rate",
+)
+_STRICT_ONLY_SECRET_KEYS = frozenset({
+    "password", "passwd", "pwd", "passphrase", "secret", "apikey",
+    "privatekey", "accesskey", "secretkey", "authorization", "cookie", "cookies",
+})
+_AUTH_TOKEN_PREFIXES = frozenset({
+    "access", "refresh", "auth", "bearer", "oauth", "csrf", "xsrf", "secret", "private", "api",
+})
+
+
+def _normalize_key_name(key: str) -> str:
+    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
+    return re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+
+
+def _is_always_safe_telemetry_key(key: object, value: Any = _UNSET) -> bool:
+    """DOC-027：session_id 与所有 token 用量/会计/统计字段在诊断与同步模式均免于整键抹除。"""
     if not isinstance(key, str):
         return False
-    snake = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key.strip())
-    normalized = re.sub(r"[^a-z0-9]+", "_", snake.lower()).strip("_")
+    normalized = _normalize_key_name(key)
+    if not normalized:
+        return False
+    compact = normalized.replace("_", "")
+    if compact in _STRICT_ONLY_SECRET_KEYS or normalized in _STRICT_ONLY_SECRET_KEYS:
+        return False
+    if normalized in {"session_id", "session_ids"}:
+        return True
+    if normalized == "token":
+        if value is _UNSET:
+            return False
+        if isinstance(value, (int, float, bool, Mapping, list, tuple)) or value is None:
+            return True
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped.isdigit() or _is_diagnostic_error_enum("token", stripped)
+        return False
+    parts = set(normalized.split("_"))
+    if normalized == "tokens" or normalized.endswith("_tokens") or normalized.startswith("tokens_") or "tokens" in parts:
+        return not bool(parts & {"password", "passwd", "pwd", "passphrase", "secret", "private", "cookie"})
+    if "token" in parts and (parts & _TOKEN_TELEMETRY_WORDS):
+        if not (parts & _AUTH_TOKEN_PREFIXES and normalized.endswith("_token")):
+            return True
+    return False
+
+
+def _is_diagnostic_safe_key(key: object, value: Any = _UNSET) -> bool:
+    if _is_always_safe_telemetry_key(key, value=value):
+        return True
+    if not isinstance(key, str):
+        return False
+    normalized = _normalize_key_name(key)
+    if not normalized:
+        return False
+    compact = normalized.replace("_", "")
+    if compact in _STRICT_ONLY_SECRET_KEYS or normalized in _STRICT_ONLY_SECRET_KEYS:
+        return False
+    if normalized in _DIAGNOSTIC_SAFE_KEYS:
+        return True
+    return any(normalized.endswith(suffix) for suffix in _DIAGNOSTIC_META_SUFFIXES)
+
+
+def _is_sensitive_key(key: object, *, diagnostic_mode: bool = False, value: Any = _UNSET) -> bool:
+    if not isinstance(key, str):
+        return False
+    if _is_always_safe_telemetry_key(key, value=value):
+        return False
+    if diagnostic_mode and _is_diagnostic_safe_key(key, value=value):
+        return False
+    normalized = _normalize_key_name(key)
     if not normalized:
         return False
     parts = set(normalized.split("_"))
@@ -262,12 +492,15 @@ def _is_sensitive_key(key: object) -> bool:
 def _redact_structured_value(
     value: Any, *, mask_source: bool, categories: set[str], counts: list[int],
     depth: int = 0, ancestors: frozenset[int] = frozenset(),
+    diagnostic_mode: bool = False, source_policy: str | None = None,
+    preserve_diagnostics: bool = False, redact_paths: bool = True,
 ) -> Any:
-    """DOC-009 D4 唯一递归脱敏规则源（redact 两入口共用）。
+    """DOC-009 D4 / DOC-026 唯一递归脱敏规则源（redact 两入口共用）。
 
     敏感键下的值无论类型（字典、列表、数字、布尔、null）整体替换为固定
-    占位符，父键敏感性贯穿容器；容器递归携带祖先链与深度/节点预算，
-    循环引用与超深结构一律就地截断，绝不让原始值逃逸。
+    占位符，父键敏感性贯穿容器；诊断模式下对 `session_id` / `*_tokens` /
+    状态元数据键免于整值抹除并照常递归清洗其中字符串；容器递归携带祖先链与
+    深度/节点预算，循环引用与超深结构一律就地截断。
     counts = [脱敏字段数, 已访问容器节点数]。
     """
     if isinstance(value, (Mapping, list, tuple)):
@@ -284,7 +517,7 @@ def _redact_structured_value(
         if isinstance(value, Mapping):
             cleaned: dict[Any, Any] = {}
             for key, item in value.items():
-                if _is_sensitive_key(key):
+                if _is_sensitive_key(key, diagnostic_mode=diagnostic_mode, value=item):
                     categories.add("sensitive_key")
                     counts[0] += 1
                     cleaned[key] = _SENSITIVE_KEY_MARKER
@@ -292,17 +525,29 @@ def _redact_structured_value(
                     cleaned[key] = _redact_structured_value(
                         item, mask_source=mask_source, categories=categories,
                         counts=counts, depth=depth + 1, ancestors=path,
+                        diagnostic_mode=diagnostic_mode, source_policy=source_policy,
+                        preserve_diagnostics=preserve_diagnostics,
+                        redact_paths=redact_paths,
                     )
             return cleaned
         return [
             _redact_structured_value(
                 item, mask_source=mask_source, categories=categories,
                 counts=counts, depth=depth + 1, ancestors=path,
+                diagnostic_mode=diagnostic_mode, source_policy=source_policy,
+                preserve_diagnostics=preserve_diagnostics,
+                redact_paths=redact_paths,
             )
             for item in value
         ]
     if isinstance(value, str):
-        redacted = redact_sensitive_text(value, mask_source=mask_source)
+        redacted = redact_sensitive_text(
+            value,
+            mask_source=mask_source,
+            source_policy=source_policy,
+            preserve_diagnostics=preserve_diagnostics,
+            redact_paths=redact_paths,
+        )
         if redacted.categories:
             categories.update(redacted.categories)
             counts[0] += 1
@@ -310,12 +555,27 @@ def _redact_structured_value(
     return value
 
 
-def redact_diagnostics_payload(data: Any, mask_source: bool = False) -> tuple[Any, list[str]]:
-    """递归遍历并深度脱敏任意嵌套字典、列表或字符串结构（DOC-009 D4）。"""
+def redact_diagnostics_payload(
+    data: Any,
+    mask_source: bool = False,
+    *,
+    diagnostic_mode: bool = True,
+    source_policy: str | None = None,
+    preserve_diagnostics: bool = True,
+    redact_paths: bool = True,
+) -> tuple[Any, list[str]]:
+    """递归遍历并深度脱敏任意嵌套字典、列表或字符串结构（DOC-009 D4 / DOC-026 / DOC-027）。"""
     categories: set[str] = set()
     counts = [0, 0]
     processed = _redact_structured_value(
-        data, mask_source=mask_source, categories=categories, counts=counts,
+        data,
+        mask_source=mask_source,
+        categories=categories,
+        counts=counts,
+        diagnostic_mode=diagnostic_mode,
+        source_policy=source_policy,
+        preserve_diagnostics=preserve_diagnostics,
+        redact_paths=redact_paths,
     )
     return processed, sorted(categories)
 
@@ -329,6 +589,7 @@ def redact_records_for_sync(records: Mapping[str, list]) -> tuple[dict[str, list
         kind: [
             _redact_structured_value(
                 item, mask_source=False, categories=categories, counts=counts,
+                diagnostic_mode=False, source_policy="none", preserve_diagnostics=True,
             )
             for item in items
         ]

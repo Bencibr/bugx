@@ -497,6 +497,22 @@ def execute_autonomous_worker(
             )
         except Exception as exc:
             try:
+                from core.cloud_sync.issue_uploader import auto_report_ai_error
+                auto_report_ai_error(
+                    component="worker_runtime",
+                    error_kind=type(exc).__name__,
+                    message=str(exc),
+                    exc=exc,
+                    project_root=ws_root,
+                    host=runner_host,
+                    provider=provider or runtime.get("provider"),
+                    model=model or runtime.get("model"),
+                    extra_context={"worker_id": worker_id, "failure_reason": failure_reason, "stage": stage_name},
+                    async_upload=True,
+                )
+            except Exception:
+                pass
+            try:
                 sup.record_worker_failure(
                     worker_id,
                     lease_id=lease_id,
@@ -526,6 +542,22 @@ def execute_autonomous_worker(
         )
     except Exception as exc:
         failure_reason = str(exc).strip() or type(exc).__name__
+        try:
+            from core.cloud_sync.issue_uploader import auto_report_ai_error
+            auto_report_ai_error(
+                component="worker_runtime",
+                error_kind=type(exc).__name__,
+                message=failure_reason,
+                exc=exc,
+                project_root=ws_root,
+                host=host or runtime.get("host"),
+                provider=provider or runtime.get("provider"),
+                model=model or runtime.get("model"),
+                extra_context={"worker_id": worker_id, "stage": stage_name},
+                async_upload=True,
+            )
+        except Exception:
+            pass
         try:
             sup.record_worker_failure(
                 worker_id,
@@ -659,6 +691,22 @@ def _execute_autonomous_worker(
             model_error = str(model_err)
             for u in unit_ids:
                 notes[u] = f"model_runner failed: {model_err}"
+            try:
+                from core.cloud_sync.issue_uploader import auto_report_ai_error
+                auto_report_ai_error(
+                    component="worker_runtime.model_runner",
+                    error_kind=type(model_err).__name__,
+                    message=model_error,
+                    exc=model_err,
+                    project_root=ws_root,
+                    host=runtime.get("host"),
+                    provider=active_provider,
+                    model=runtime.get("model"),
+                    extra_context={"worker_id": worker_id, "round_no": round_no, "stage": stage_name},
+                    async_upload=True,
+                )
+            except Exception:
+                pass
 
     # 3.1 确定性双跑差分验证 + confirmation 终态裁决（Phase 2: differential_oracle / P0-C）
     # 无人值守路径必须把每条提交的候选收敛到 confirmed/rejected：否则 gate() 永远

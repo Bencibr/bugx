@@ -190,7 +190,9 @@ def _candidate_files(root: Path, context_hint: str) -> _CandidateScan:
             truncated = False
             rejected_out_of_scope = False
     if not files:
-        for path in root.rglob("*"):
+        from core.infra.fs_walk import walk_filtered
+
+        for path in walk_filtered(root, follow_symlinks=False, max_files=MAX_CANDIDATE_FILES * 2):
             if not add_candidate(path):
                 break
     return _CandidateScan(tuple(files), truncated, rejected_out_of_scope)

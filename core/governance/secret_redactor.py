@@ -313,6 +313,14 @@ def _assignment_kind(prefix: str) -> str:
     if "api" in key and "key" in key:
         return "API_KEY"
     if "token" in key:
+        normalized = re.sub(r"[^a-z0-9]+", "_", key).strip("_")
+        if normalized in {
+            "access_token", "refresh_token", "auth_token", "bearer_token",
+            "id_token", "api_token", "oauth_token", "secret_token",
+            "session_token", "csrf_token", "xsrf_token", "bot_token",
+            "client_token", "user_token", "device_token",
+        }:
+            return "AUTH_TOKEN"
         return "TOKEN"
     if "password" in key or "passwd" in key:
         return "PASSWORD"
@@ -512,8 +520,10 @@ class SecretRedactor:
         return token
 
     def _replace_value(self, value: str, fallback: str, *, filename: str | Path | None,
-                       test_context: bool) -> str:
+                       test_context: bool, allow_numeric_token: bool = False) -> str:
         if _safe_literal(value, test_context=test_context):
+            return value
+        if allow_numeric_token and fallback == "TOKEN" and value.strip().isdigit():
             return value
         kind = _classify(value, fallback)
         return self._pseudo(value, kind)
@@ -521,9 +531,11 @@ class SecretRedactor:
     def _replace_assignment(self, match: re.Match[str], *, filename: str | Path | None,
                             test_context: bool) -> str:
         value = match.group("value")
+        kind = _assignment_kind(match.group("prefix"))
         replaced = self._replace_value(
-            value, _assignment_kind(match.group("prefix")),
+            value, kind,
             filename=filename, test_context=test_context,
+            allow_numeric_token=(kind == "TOKEN"),
         )
         return f"{match.group('prefix')}{match.group('quote')}{replaced}{match.group('quote')}"
 
@@ -537,9 +549,11 @@ class SecretRedactor:
         if len(value) >= 2 and value[0] in "'\"`" and value[-1] == value[0]:
             if _safe_literal(value[1:-1], test_context=test_context):
                 return match.group(0)
+        kind = _assignment_kind(match.group("prefix"))
         replaced = self._replace_value(
-            value, _assignment_kind(match.group("prefix")),
+            value, kind,
             filename=filename, test_context=test_context,
+            allow_numeric_token=(kind == "TOKEN"),
         )
         if replaced == value:
             return match.group(0)

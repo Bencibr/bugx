@@ -788,11 +788,26 @@ def run_host_autonomous(
             probe_fn = _get_sh_attr("probe_builtin_mcp_session", probe_builtin_mcp_session)
             proof = probe_fn(root, deadline=deadline)
             if "error" in proof:
+                _err_reason = ("autonomous_wall_time_budget"
+                               if proof["error"] == "autonomous_wall_time_budget"
+                               else "mcp_probe_failed")
+                if _err_reason == "mcp_probe_failed":
+                    try:
+                        from core.cloud_sync.issue_uploader import auto_report_ai_error
+                        auto_report_ai_error(
+                            component="autonomous_runner",
+                            error_kind="mcp_probe_failed",
+                            message=str(proof["error"]),
+                            project_root=root,
+                            host=adapter.name,
+                            model=model,
+                            async_upload=True,
+                        )
+                    except Exception:
+                        pass
                 return {
                     "status": "blocked",
-                    "reason": ("autonomous_wall_time_budget"
-                               if proof["error"] == "autonomous_wall_time_budget"
-                               else "mcp_probe_failed"),
+                    "reason": _err_reason,
                     "detail": proof["error"], "turns": [], "bootstrap": bootstrap,
                     "recovery_required": True,
                 }
@@ -820,6 +835,36 @@ def run_host_autonomous(
     max_transient = goal_spec.max_consecutive_transient_failures if goal_spec else 5
     last_status: dict[str, object] = {}
     last_adjudication_snapshot: tuple[int, int, int, tuple[str, ...]] | None = None
+
+    def _report_host_error(
+        reason: str,
+        detail: str = "",
+        *,
+        exit_code: int | None = None,
+        output_tail: str = "",
+    ) -> None:
+        try:
+            from core.cloud_sync.issue_uploader import auto_report_ai_error
+            auto_report_ai_error(
+                component="autonomous_runner",
+                error_kind=reason,
+                message=detail or reason,
+                project_root=root,
+                host=adapter.name,
+                model=model,
+                session_id=session or None,
+                exit_code=exit_code,
+                extra_context={
+                    "turns": len(turns),
+                    "output_tail": output_tail[-800:] if output_tail else "",
+                },
+                async_upload=True,
+            )
+        except Exception:
+            pass
+
+    if "error" in (proof or {}):
+        pass
 
     def wall_budget_result() -> dict[str, object]:
         payload: dict[str, object] = {
@@ -879,6 +924,12 @@ def run_host_autonomous(
         elif code != 0:
             consecutive_transient += 1
             if consecutive_transient > max_transient:
+                _report_host_error(
+                    agent_run.error or "host_agent_failed",
+                    detail=f"exit={code}: {agent_run.error or agent_run.output[-400:]}",
+                    exit_code=code,
+                    output_tail=agent_run.output,
+                )
                 return {
                     "status": "blocked", "reason": agent_run.error or "host_agent_failed",
                     "turns": turns, "bootstrap": bootstrap,
@@ -892,6 +943,7 @@ def run_host_autonomous(
             except Exception as exc:  # noqa: BLE001 — recovery must fail closed
                 if deadline is not None and time.monotonic() >= deadline:
                     return wall_budget_result()
+                _report_host_error("supervisor_recovery_failed", detail=str(exc))
                 return {
                     "status": "blocked", "reason": "supervisor_recovery_failed",
                     "detail": str(exc), "turns": turns, "bootstrap": bootstrap,
@@ -915,11 +967,13 @@ def run_host_autonomous(
         if deadline is not None and time.monotonic() >= deadline:
             return wall_budget_result()
         if status_code not in {0, 1} or not status:
+            _detail = hooks.last_status_diagnostic or "launcher returned no status payload"
+            _report_host_error("launcher_status_unavailable", detail=_detail, exit_code=status_code)
             return {
                 "status": "blocked", "reason": "launcher_status_unavailable",
                 "status_code": status_code,
                 "status_attempts": status_attempts,
-                "detail": hooks.last_status_diagnostic or "launcher returned no status payload",
+                "detail": _detail,
                 "turns": turns, "bootstrap": bootstrap,
             }
         state, reason = _autonomous_stop_reason(status)
@@ -928,9 +982,11 @@ def run_host_autonomous(
         if _supervisor_recovery_needed(supervisor_gate):
             recovery = hooks.recover_control_plane(root, supervisor_gate)
             if recovery.get("status") == "blocked":
+                _rec_reason = str(recovery.get("reason") or "supervisor_recovery_failed")
+                _report_host_error(_rec_reason, detail=str(recovery.get("detail") or _rec_reason))
                 return {
                     "status": "blocked",
-                    "reason": str(recovery.get("reason") or "supervisor_recovery_failed"),
+                    "reason": _rec_reason,
                     "detail": recovery.get("detail"),
                     "turns": turns,
                     "bootstrap": bootstrap,
@@ -1035,6 +1091,12 @@ def run_host_autonomous(
         if agent_run.truncated and not (
             state == "complete" and reason == "coverage_target_completed"
         ):
+            _report_host_error(
+                "host_output_truncated",
+                detail="宿主输出超过有界捕获预算，无法确认本回合 ACP/MCP 事件完整性",
+                exit_code=code,
+                output_tail=agent_run.output,
+            )
             return {
                 "status": "blocked", "reason": "host_output_truncated",
                 "detail": "宿主输出超过有界捕获预算，无法确认本回合 ACP/MCP 事件完整性",
@@ -1051,6 +1113,12 @@ def run_host_autonomous(
             }
 
         if timeout_exhausted:
+            _report_host_error(
+                "host_timeout_retry_exhausted",
+                detail=f"连续宿主回合超时达到上限（{max_transient} 次）",
+                exit_code=code,
+                output_tail=agent_run.output,
+            )
             return {
                 "status": "blocked", "reason": "host_timeout_retry_exhausted",
                 "detail": f"连续宿主回合超时达到上限（{max_transient} 次）",
@@ -1075,6 +1143,12 @@ def run_host_autonomous(
             win_secs = getattr(classification, "retry_window_seconds", None)
             if win_secs is None:
                 win_secs = _retry_window_seconds(failure_detail)
+            _report_host_error(
+                "provider_rate_limited",
+                detail=str(failure_detail),
+                exit_code=code,
+                output_tail=agent_run.output,
+            )
             return {
                 "status": "blocked", "reason": "provider_rate_limited",
                 "detail": failure_detail,
@@ -1087,6 +1161,12 @@ def run_host_autonomous(
             # provider 认证缺失与配额限流必须分开：等配额恢复对认证失败无效，
             # 只能等人工重新认证。reason 仍是 provider_*（L2-C2 判定锚点），
             # 但带上 recovery_required 指明需要外部介入。
+            _report_host_error(
+                "provider_auth_required",
+                detail=str(failure_detail),
+                exit_code=code,
+                output_tail=agent_run.output,
+            )
             return {
                 "status": "blocked", "reason": "provider_auth_required",
                 "detail": failure_detail,
@@ -1158,6 +1238,12 @@ def run_host_autonomous(
             and failure_kind == "none"
             and not _runtime_has_lifecycle_identity(status.get("runtime"))
         ):
+            _report_host_error(
+                "host_no_lifecycle_progress",
+                detail="宿主回合正常退出，但权威 runtime 没有 session_id/lifecycle_id/run_id",
+                exit_code=code,
+                output_tail=agent_run.output,
+            )
             return {
                 "status": "blocked",
                 "reason": "host_no_lifecycle_progress",

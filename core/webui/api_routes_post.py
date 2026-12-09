@@ -138,6 +138,30 @@ def handle_api_post(self, path: str, req_handler: Any, body_bytes: bytes) -> boo
             self.dispatcher.unregister_client(sid, q)
         return True
 
+    if p == "/btw":
+        question = str(data.get("question") or data.get("message") or "").strip()
+        if not question:
+            self._send_json(req_handler, {"error": "question 不能为空"}, status=400)
+            return True
+        sid = str(data.get("session_id") or "session-default-01")
+        if data.get("working_dir"):
+            try:
+                target_dir = _ws.resolve_confined_workspace(
+                    self.workspace, data["working_dir"]
+                )
+            except _ws.WorkspaceConfinementError as exc:
+                self._send_json(req_handler, {"error": str(exc)}, status=403)
+                return True
+        else:
+            target_dir = self._resolve_target_project_dir(data.get("project_hash"))
+        snapshot = self.dispatcher.answer_btw_snapshot(
+            session_id=sid,
+            question=question,
+            working_dir=target_dir,
+        )
+        self._send_json(req_handler, snapshot)
+        return True
+
     if p == "/live/message":
         msg = data.get("message", "")
         provider = data.get("provider", "codex")

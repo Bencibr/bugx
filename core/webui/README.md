@@ -38,8 +38,8 @@ flowchart TD
 | :--- | :--- | :--- |
 | `__init__.py` | Python 包初始化与核心模块符号导出 | `__all__` |
 | `adapters/` | 外部第三方前端组件与可视化适配器目录 | 子目录适配组件 |
-| `api_routes_post.py` | 处理状态变更相关的 POST 请求（启动审计、确认 Finding、触发测试等） | `handle_post_api` |
-| `dispatcher.py` | WebUI 路由分发中心，实现类似微框架的 URL 映射与中间件过滤 | `WebUIDispatcher` |
+| `api_routes_post.py` | 处理 POST 请求（含 `/live/*` 与工作区隔离的只读快照 `/btw` 旁路问答） | `handle_post_api` |
+| `dispatcher.py` | WebUI 路由分发、跨平台进程树停机与只读 `/btw` 快照问答封装 | `WebUIDispatcher`, `LiveSessionDispatcher`, `answer_btw_snapshot` |
 | `docs_session_service.py` | 文档会话服务，支撑开发者在 Web 界面上实时浏览与治理工程文档 | `DocsSessionService` |
 | `handler.py` | 基于 Python 标准库 `http.server` 的高可靠零第三方依赖 HTTP 服务处理器 | `WebUIRequestHandler` |
 | `ide_cloud_service.py` | IDE 云端同步与远程工作空间配对管理服务 | `IDECloudService` |

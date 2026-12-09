@@ -53,7 +53,15 @@ PROBE_TIMEOUT_BUDGET: dict[str, float] = {
     "openwiki": 10.0,
     "default": 5.0,
 }
-PROBE_TIMEOUT_MAX_SECONDS = 120.0
+PROBE_TIMEOUT_MAX_SECONDS = 1800.0
+
+
+def scale_adjusted_timeout(base: float, file_count: int | None = None, *,
+                           max_seconds: float = PROBE_TIMEOUT_MAX_SECONDS) -> float:
+    """Scale a probe/CLI timeout cleanly for large (700k to 2M+ LoC) codebases."""
+    if not file_count or file_count < 500:
+        return min(max_seconds, base)
+    return min(max_seconds, max(base, base + (file_count * 0.035)))
 
 
 def normalized_tool_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
@@ -98,8 +106,13 @@ def _positive_timeout(value: object) -> float | None:
     return parsed
 
 
-def probe_timeout_budget(name: str, previous_duration: float | None = None) -> float:
-    """Choose a bounded timeout from a cold-start floor and prior telemetry."""
+def probe_timeout_budget(
+    name: str,
+    previous_duration: float | None = None,
+    *,
+    file_count: int | None = None,
+) -> float:
+    """Choose a bounded timeout from a cold-start floor, repo scale, and prior telemetry."""
     normalized = name.upper().replace("-", "_")
     override = (
         os.environ.get(f"BUGX_PROBE_TIMEOUT_{normalized}")
@@ -108,6 +121,8 @@ def probe_timeout_budget(name: str, previous_duration: float | None = None) -> f
     budget = _positive_timeout(override)
     if budget is None:
         budget = PROBE_TIMEOUT_BUDGET.get(name, PROBE_TIMEOUT_BUDGET["default"])
+        if name in {"codebase-memory", "sast"} and file_count:
+            budget = scale_adjusted_timeout(budget, file_count)
         if previous_duration and previous_duration > 0:
             budget = max(budget, previous_duration * 2.0 + 2.0)
     minimum = 5.0 if name == "codebase-memory" else 2.0
@@ -256,6 +271,18 @@ _BUILTIN_PROBES: tuple[ProbeDescriptor, ...] = (
         lifecycle="runtime",
         readiness_args=("check",),
         required=False,
+    ),
+    ProbeDescriptor(
+        name="java_deps",
+        script="java_deps_probe.py",
+        domain="dependencies",
+        accepts_root=True,
+        description="Java 按需 JAR 依赖类索引与单类反编译探针",
+        priority=65,
+        lifecycle="runtime",
+        readiness_args=("check",),
+        required=False,
+        critical=False,
     ),
     ProbeDescriptor(
         name="ui",
@@ -1554,6 +1581,7 @@ def run_preflight_probes(
     project_targets: set[str] = set()
     project_frameworks: set[str] = set()
     project_fingerprint: str | None = None
+    project_file_count: int | None = None
     try:
         from core.runtime import project_profile
         profile = (
@@ -1561,6 +1589,16 @@ def run_preflight_probes(
             if isinstance(project_profile_data, Mapping)
             else project_profile.detect_project_profile(root)
         )
+        scale_est = profile.get("scale_estimation") if isinstance(profile, Mapping) else None
+        if isinstance(scale_est, Mapping):
+            raw_fc = scale_est.get("file_count") or scale_est.get("source_files")
+            if isinstance(raw_fc, int) and raw_fc > 0:
+                project_file_count = raw_fc
+        metrics = profile.get("metrics") if isinstance(profile, Mapping) else None
+        if project_file_count is None and isinstance(metrics, Mapping):
+            raw_fc = metrics.get("file_count") or metrics.get("source_files")
+            if isinstance(raw_fc, int) and raw_fc > 0:
+                project_file_count = raw_fc
         project_forms = set(profile.get("forms", []))
         project_languages = {str(lang).casefold() for lang in profile.get("languages", [])}
         project_targets = {str(t).casefold() for t in (profile.get("declared_targets") or [])}
@@ -1662,7 +1700,11 @@ def run_preflight_probes(
 
     previous_durations = _previous_probe_durations(root)
     per_probe_timeout_by_name = {
-        probe.name: probe_timeout_budget(probe.name, previous_durations.get(probe.name))
+        probe.name: probe_timeout_budget(
+            probe.name,
+            previous_durations.get(probe.name),
+            file_count=project_file_count,
+        )
         for probe in probes_to_run
     }
     reports_by_name: dict[str, dict[str, Any]] = dict(cached_ready)

@@ -1489,8 +1489,8 @@ def auto_settle(
     result = None
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, cwd=str(resolve_project_root()),
-            timeout=30, env=child_environment(),
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            cwd=str(resolve_project_root()), timeout=30, env=child_environment(),
         )
     except subprocess.TimeoutExpired:
         print("[auto-settle] ✗ settle 子进程超时（30s），拒绝结算")

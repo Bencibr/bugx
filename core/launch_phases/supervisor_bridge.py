@@ -946,7 +946,8 @@ def _install_supervisor_mcp(status: dict[str, object]) -> bool:
             install_cmd.append("--force")
         result = subprocess.run(
             install_cmd,
-            cwd=str(resolve_project_root()), capture_output=True, text=True, timeout=90,
+            cwd=str(resolve_project_root()), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=90,
             check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:

@@ -46,13 +46,13 @@ flowchart TD
 | 文件名 | 职责与功能定位 | 关键类 / 函数 |
 | :--- | :--- | :--- |
 | `__init__.py` | Python 包初始化与核心模块符号导出 | `__all__` |
-| `contract_discovery.py` | 同仓 API 契约 provider/consumer 归一化与悬空调用候选扫描（DOC-011） | `discover_contracts`, `normalize_route`, `route_matches` |
+| `contract_discovery.py` | 同仓 API 契约 provider/consumer 归一化、6 档权限错配与独立路由分母对账（DOC-011 / DOC-024） | `discover_contracts`, `reconcile_route_coverage`, `detect_permission_mismatches`, `build_retest_packet_templates` |
 | `coverage_ai_review.py` | 利用大模型分析未覆盖逻辑，推导潜在漏洞场景与复核评审 | `apply_verdicts`, `write_review_packages` |
 | `coverage_backfill.py` | 自动补齐历史测试未覆盖区域，在 auto 模式下诚实回填计划字段 | `auto_backfill_rows` |
-| `coverage_bootstrap.py` | 覆盖率引擎启动引导，动态注入探针与追踪拦截器，初始化两阶段清单 | `CoverageBootstrapError`, `bootstrap`, `inspect` |
+| `coverage_bootstrap.py` | 覆盖率引擎启动引导，支持 `symbols\|files\|auto` 自适应粒度与两阶段清单初始化（DOC-025） | `CoverageBootstrapError`, `bootstrap`, `inspect`, `DEFAULT_AUTO_FILE_GRANULARITY_THRESHOLD` |
 | `coverage_business.py` | 业务覆盖率分析，抽取特征面与跨模块业务逻辑链路 | `business_discovery`, `extract_feature_surface` |
 | `coverage_cli.py` | 覆盖率分析 CLI 子命令封装（`check`, `final-check`, `status`, `suggest_hits`） | `main`, `check`, `status` |
-| `coverage_discovery.py` | 运行时动态发现新加载模块与代码执行路径，递归枚举源码并生成最小单元清单 | `discover_minimum_unit_paths`, `discovery_rows` |
+| `coverage_discovery.py` | 运行时动态发现源码与端点路径、Spring/Django 路由与 6 档权限分类，生成最小单元清单 | `discover_minimum_unit_paths`, `discovery_rows`, `PERMISSION_TIERS`, `classify_endpoint_permission` |
 | `coverage_evidence.py` | 收集并打包覆盖率证据链，管理证据存储库，附加时间戳与 SHA-256 签名 | `EvidenceStore`, `attach_attack_graph_snapshot` |
 | `coverage_forensics.py` | 差量覆盖率溯源，准确定位未被测试触达的薄弱分支与代码覆盖债务 | `converge_forensics`, `coverage_debt_units` |
 | `coverage_gate.py` | 覆盖率防恶化棘轮门禁，阻止测试覆盖率指标倒退并校验清单哈希 | `manifest_gate_errors`, `startup_gate_errors` |

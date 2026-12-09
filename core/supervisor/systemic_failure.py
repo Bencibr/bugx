@@ -100,5 +100,16 @@ def check_and_record_systemic_failure(
             affected_units=list(state.systemic_failure_units.keys()),
             reason=reason,
         )
+        try:
+            from core.cloud_sync.issue_uploader import auto_report_ai_error
+            auto_report_ai_error(
+                component="systemic_failure",
+                error_kind=f"systemic_{matched_marker.replace(' ', '_')}",
+                message=reason,
+                extra_context={"affected_units": len(state.systemic_failure_units), "round_no": state.round_no},
+                async_upload=True,
+            )
+        except Exception:
+            pass
         return True
     return False

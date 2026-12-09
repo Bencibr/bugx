@@ -31,6 +31,8 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from typing import Any, Mapping
 
+from core.infra.fs_walk import walk_filtered
+
 try:
     from core.retrieval.universal_code_matcher import EXT_TO_LANG, UniversalCodeMatcher
 except ImportError:
@@ -263,15 +265,17 @@ class MiningSurfaceExplorer:
             if target_dir.suffix.lower() in SUPPORTED_SOURCE_EXTS:
                 source_files = [target_dir]
         elif target_dir.is_dir():
-            for p in target_dir.rglob("*"):
-                if not p.is_file():
-                    continue
-                if p.suffix.lower() not in SUPPORTED_SOURCE_EXTS:
-                    continue
-                rel_parts = p.relative_to(self.root).parts
-                if any(part in SKIP_DIRS or part.startswith((".", "venv", "__pycache__", "build", "dist", "node_modules", "target", "vendor")) for part in rel_parts):
-                    continue
-                source_files.append(p)
+            ignored_prefixes = ("venv", "__pycache__", "build", "dist", "node_modules", "target", "vendor")
+            source_files = list(
+                walk_filtered(
+                    target_dir,
+                    extensions=SUPPORTED_SOURCE_EXTS,
+                    skip_dirs=SKIP_DIRS,
+                    skip_hidden_dirs=True,
+                    follow_symlinks=False,
+                    dir_predicate=lambda _d, name: not name.startswith(ignored_prefixes),
+                )
+            )
 
         for src_path in source_files:
             rel_path = str(src_path.relative_to(self.root)).replace("\\", "/")

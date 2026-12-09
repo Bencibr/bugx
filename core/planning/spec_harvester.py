@@ -17,6 +17,8 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from core.infra.fs_walk import walk_filtered
+
 SCHEMA_VERSION = "1.0.0"
 
 # 显式不变量规则词根提取模式 (覆盖身份、尺寸、速率、只读、角色权限与状态机单向约束)
@@ -247,10 +249,13 @@ def _scan_source_code_facts(project_root: Path) -> tuple[list[dict[str, Any]], l
     detected_facts: list[dict[str, Any]] = []
     ast_routes: list[dict[str, Any]] = []
 
-    # 扫描常见 python 源码路由与关键认证函数
-    for py_file in project_root.rglob("*.py"):
-        if any(ignored in py_file.parts for ignored in {".git", ".bugx", "venv", ".venv", "node_modules", "tests"}):
-            continue
+    # 扫描常见 python 源码路由与关键认证函数（早剪枝忽略构建与依赖目录）
+    for py_file in walk_filtered(
+        project_root,
+        extensions=frozenset({".py"}),
+        skip_dirs={".git", ".bugx", "venv", ".venv", "node_modules", "tests", "__pycache__", "dist", "build"},
+        follow_symlinks=False,
+    ):
         code_text = _safe_read_text(py_file, max_bytes=256 * 1024)
         if not code_text:
             continue

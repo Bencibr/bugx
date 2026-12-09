@@ -38,6 +38,8 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .mcp_inspector import load_sandbox_mcp_env
+from core.infra.fs_walk import default_python_executable
+from core.infra.process_tree import popen_group_kwargs, terminate_process_tree
 
 try:
     from .adapters import HostEvent, get_adapter_registry
@@ -199,6 +201,7 @@ class LiveSessionDispatcher:
         self._session_seq: dict[str, int] = {}
         self._session_state: dict[str, dict[str, Any]] = {}  # session_id -> runtime overrides
         self._global_preference: dict[str, Any] = {}  # latest UI-selected provider/model/effort
+        self._stopped_sessions: set[str] = set()
 
     # ------------------------------------------------------------------
     # Session Runtime Overrides (Provider / Model / Effort / Permission)
@@ -656,26 +659,9 @@ class LiveSessionDispatcher:
 
         killed = False
         if proc and proc.poll() is None:
-            try:
-                pgid = os.getpgid(proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
-            except Exception:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-            deadline = time.time() + 1.5
-            while time.time() < deadline and proc.poll() is None:
-                time.sleep(0.05)
-            if proc.poll() is None:
-                try:
-                    pgid = os.getpgid(proc.pid)
-                    os.killpg(pgid, signal.SIGKILL)
-                except Exception:
-                    try:
-                        proc.kill()
-                    except Exception:
-                        pass
+            with self._lock:
+                self._stopped_sessions.add(session_id)
+            terminate_process_tree(proc.pid, proc=proc, grace_seconds=1.5)
             killed = True
 
         if cwd is not None and cwd.is_dir():
@@ -1123,7 +1109,7 @@ class LiveSessionDispatcher:
         bin_exists = bool(shutil.which(bin_exe) or Path(bin_exe).is_file())
         if not bin_exists:
             cmd = [
-                "python3",
+                default_python_executable(),
                 "-c",
                 (
                     "import sys; "
@@ -1156,6 +1142,8 @@ class LiveSessionDispatcher:
 
         output_lines: list[str] = []
         success = True
+        dispatch_exc: BaseException | None = None
+        proc_returncode: int | None = None
         reg = get_adapter_registry()
         adapter = reg.get_adapter("bugx" if mode == "mine" else provider)
         adapter_state: dict[str, Any] = {"usage": {}}
@@ -1171,8 +1159,10 @@ class LiveSessionDispatcher:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 bufsize=1,
-                start_new_session=True,
+                **popen_group_kwargs(),
             )
             with self._lock:
                 self._active_processes[session_id] = proc
@@ -1246,9 +1236,11 @@ class LiveSessionDispatcher:
                             )
 
             proc.wait(timeout=600)
-            success = proc.returncode == 0
+            proc_returncode = proc.returncode
+            success = proc_returncode == 0
         except Exception as exc:
             success = False
+            dispatch_exc = exc
             err_line = f"执行异常: {exc}\n"
             output_lines.append(err_line)
             self.broadcast(
@@ -1261,12 +1253,45 @@ class LiveSessionDispatcher:
             )
         finally:
             with self._lock:
+                user_cancelled = session_id in self._stopped_sessions
+                self._stopped_sessions.discard(session_id)
                 self._active_processes.pop(session_id, None)
                 self._active_meta.pop(session_id, None)
                 if self._project_write_locks.get(proj_hash) == session_id:
                     self._project_write_locks.pop(proj_hash, None)
 
         duration_ms = int((time.time() - start_time) * 1000)
+
+        if not success and not user_cancelled:
+            try:
+                from core.cloud_sync.issue_uploader import auto_report_ai_error
+                err_tail = "".join(output_lines[-10:])[:1200]
+                auto_report_ai_error(
+                    component="webui_dispatcher",
+                    error_kind=(
+                        type(dispatch_exc).__name__
+                        if dispatch_exc is not None
+                        else f"provider_exit_{proc_returncode}"
+                    ),
+                    message=str(dispatch_exc) if dispatch_exc is not None else (err_tail or f"exit={proc_returncode}"),
+                    exc=dispatch_exc,
+                    project_root=cwd,
+                    host=provider,
+                    provider=provider,
+                    model=model,
+                    session_id=session_id,
+                    exit_code=proc_returncode,
+                    extra_context={
+                        "mode": mode,
+                        "reasoning_effort": reasoning_effort,
+                        "duration_ms": duration_ms,
+                        "token_usage": dict(adapter_state.get("usage") or {}),
+                    },
+                    async_upload=True,
+                )
+            except Exception:
+                pass
+
         clean_reply = sanitize_chat_text(adapter.format_final_reply(parsed_events, output_lines))
 
         self.broadcast(
@@ -1374,3 +1399,70 @@ class LiveSessionDispatcher:
             },
             cwd=cwd,
         )
+
+    def answer_btw_snapshot(
+        self,
+        *,
+        session_id: str,
+        question: str,
+        working_dir: str | Path,
+        max_history: int = 6,
+    ) -> dict[str, Any]:
+        """Read-only ephemeral /btw snapshot Q&A without mutating session history or locks."""
+        cwd = Path(working_dir).resolve()
+        sfile = _sessions_dir(cwd) / f"{session_id}.json"
+        recent_messages: list[dict[str, Any]] = []
+        if sfile.is_file() and not sfile.is_symlink():
+            try:
+                sdata = json.loads(sfile.read_text(encoding="utf-8"))
+                raw_msgs = sdata.get("messages") or []
+                for m in raw_msgs[-max_history:]:
+                    if isinstance(m, dict):
+                        recent_messages.append({
+                            "role": str(m.get("role") or ""),
+                            "content": str(m.get("content") or "")[:400],
+                        })
+            except Exception:
+                pass
+
+        progress_summary: dict[str, Any] = {"status": "NO_RUN"}
+        try:
+            from core.supervisor.observability import read_persisted_progress
+
+            progress_summary = read_persisted_progress(cwd)
+        except Exception:
+            pass
+
+        with self._lock:
+            proj_hash = _compute_proj_hash(cwd)
+            active_owner = self._project_write_locks.get(proj_hash)
+
+        answer_parts = [
+            f"当前工作区: {cwd}",
+            f"审计运行态: {progress_summary.get('status', 'NO_RUN')}",
+        ]
+        cov = progress_summary.get("coverage")
+        if isinstance(cov, dict) and cov.get("total"):
+            answer_parts.append(
+                f"覆盖进度: covered={cov.get('covered', 0)}/{cov.get('total', 0)} "
+                f"(pending={cov.get('pending', 0)})"
+            )
+        if progress_summary.get("findings_count") is not None:
+            answer_parts.append(f"当前发现数: {progress_summary.get('findings_count')}")
+        answer_parts.append(f"活跃写入会话: {active_owner or '无'}")
+        answer_parts.append(f"参考历史消息: {len(recent_messages)} 条")
+
+        return {
+            "ok": True,
+            "ephemeral": True,
+            "read_only": True,
+            "session_mutated": False,
+            "session_id": session_id,
+            "question": str(question or "").strip(),
+            "answer": " | ".join(answer_parts),
+            "snapshot": {
+                "progress": progress_summary,
+                "recent_messages": recent_messages,
+                "active_write_session": active_owner,
+            },
+        }

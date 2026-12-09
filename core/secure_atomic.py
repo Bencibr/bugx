@@ -618,7 +618,20 @@ def _write_path_based(
         else:
             os.close(fd)
             fd = -1
-        os.replace(str(temp_path), str(target))
+        # Windows Defender / Search / concurrent readers can transiently hold
+        # target with WinError 5 (Access Denied) or WinError 32 (Sharing Violation).
+        retry_delays = (0.02, 0.04, 0.08, 0.16) if os.name == "nt" else ()
+        attempt = 0
+        while True:
+            try:
+                os.replace(str(temp_path), str(target))
+                break
+            except PermissionError as exc:
+                if os.name == "nt" and getattr(exc, "winerror", None) in {5, 32} and attempt < len(retry_delays):
+                    time.sleep(retry_delays[attempt])
+                    attempt += 1
+                    continue
+                raise
     except BaseException:
         if fd != -1:
             try:

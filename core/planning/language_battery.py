@@ -1019,7 +1019,7 @@ def _tool_version(spec: CheckSpec, env: dict[str, str]) -> str:
             argv = list(spec.argv[:prefix_len]) + ["--version"]
         proc = subprocess.run(
             argv, cwd=str(spec.cwd), env=env, capture_output=True, text=True,
-            timeout=30, check=False,
+            encoding="utf-8", errors="replace", timeout=30, check=False,
         )
     except (OSError, ValueError, IndexError, subprocess.SubprocessError):
         return ""
@@ -1029,8 +1029,10 @@ def _tool_version(spec: CheckSpec, env: dict[str, str]) -> str:
 
 def _kill_group(proc: subprocess.Popen) -> None:
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except OSError:
+        from core.infra.process_tree import terminate_process_tree
+
+        terminate_process_tree(getattr(proc, "pid", None), proc=proc, grace_seconds=0.2)
+    except ImportError:
         try:
             proc.kill()
         except OSError:

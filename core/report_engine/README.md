@@ -44,7 +44,7 @@ flowchart TD
 | `attestation.py` | **报告会签门禁**：把「实际测量的指标」翻译成 PASS/FAIL/NOT-EXERCISED，决定报告能否出具官方会签印章；零变异、零已验证发现或门禁阻断时一律拒绝会签 | `Attestation`, `from_bundle` |
 | `authority.py` | **权威状态加载器**：只从当前生命周期的 Supervisor 状态读取已确认发现与验证执行次数；状态缺失时显式报错而不是回退到任何演示数据 | `Authority`, `load`, `AuthorityUnavailable` |
 | `sast_bridge.py` | SAST 命中到报告发现条目的唯一映射，只搬运扫描器给出的字段（不补 CVE/CVSS/PoC），状态固定为 `SAST-REPORTED` | `finding_from_sast` |
-| `finding_report.py` | 缺陷结果格式化器，组装标准化漏洞生命周期与收据报告报文 | `final_payload`, `normalized_payload` |
+| `finding_report.py` | 缺陷结果格式化器，组装标准化漏洞生命周期、收据报文与 `static_template_non_evidence` 重测模板 | `final_payload`, `normalized_payload`, `attach_retest_packets` |
 | `formal_report_builder.py` | 针对合规、管理层与客户交付的正式审计报告生成器，输出标准章节与整改建议 | `FormalReportBuilder` |
 | `html_renderers.py` | 现代化 HTML5 报告渲染引擎，内嵌所有 CSS/JS，生成单文件开箱即用的交互报告 | `HTMLReportRenderer` |
 | `INTERFACE.md` | 报告引擎数据结构与渲染器扩展契约说明 | 报告结构契约 |

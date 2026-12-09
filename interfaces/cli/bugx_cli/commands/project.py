@@ -262,7 +262,9 @@ def command_project(args: argparse.Namespace) -> int:
                 print(f"[bugx project] ✓ {title}全局受管项目列表 (~/.bugx/projects.json)，共 {len(projects)} 个项目：")
                 print("=" * 72)
                 for idx, p in enumerate(projects, 1):
-                    is_active = (Path(p["working_dir"]).resolve() == root.resolve())
+                    from core.infra.fs_walk import same_normalized_path
+
+                    is_active = same_normalized_path(p["working_dir"], root)
                     tag = " [当前工作区]" if is_active else ""
                     cloud_tag = f" (云端 ID: {p['cloud_project_id']})" if p.get("cloud_project_id") else ""
                     sessions = p.get("session_count", 1)

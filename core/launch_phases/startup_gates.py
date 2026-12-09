@@ -279,7 +279,7 @@ def git_startup_gate(environment=None, *, auto_init: bool = False) -> bool:
             ):
                 probe = subprocess.run(
                     ["git", "config", "--get", key],
-                    cwd=root, capture_output=True, text=True,
+                    cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace",
                 )
                 if probe.returncode != 0 or not probe.stdout.strip():
                     subprocess.run(

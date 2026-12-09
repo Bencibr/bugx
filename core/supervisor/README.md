@@ -1,6 +1,6 @@
 # BugX Supervisor (并发协调与智能体调度仲裁中心)
 
-> **版本契约**: `0.1.22` | **所属分层**: `Layer 3: 并发协调、智能体编排与账本`
+> **版本契约**: `0.1.23` | **所属分层**: `Layer 3: 并发协调、智能体编排与账本`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 物理条目索引覆盖)
 
@@ -18,7 +18,7 @@ core/supervisor/
 │   ├── round_governor.py        # 攻防多轮迭代控制机，基于收益衰减曲线动态决策轮数
 │   ├── finish_policy.py         # 完工状态与终止判定规则（完备覆盖/预算耗尽/零未决）
 │   ├── finish_sync.py           # 会话完工结算同步器，协调所有子任务平稳退出并释放锁
-│   ├── systemic_failure.py      # 系统级灾难熔断器（全量超时、宿主失联、磁盘耗尽保护）
+│   ├── systemic_failure.py      # 系统级灾难熔断器（全量超时、宿主失联、磁盘耗尽保护及 AI 报错主动上报，DOC-025）
 │   └── serial_authorization.py  # 串行关键区（如写文件、跑测试）许可授权管理器
 │
 ├── 2. Worker 租约与生命周期 (Lease & Worker Lifecycle)
@@ -141,7 +141,7 @@ flowchart TD
 | `lifecycle_history.py` | 跨 Session 与 Round 的只读历史视图：只读取 lifecycle 目录下的小文件，不读取可能很大的 Supervisor 快照 | `collect_lifecycle_history` |
 | `lifecycle_state.py` | 生命周期目录下 state.json 的终态权威读写：封存并校验每个 Round 的终结结果，已终结的 lifecycle 不得再次启动 | `LifecycleStateError`, `read`, `is_terminal`, `seal` |
 | `next_round_sync.py` | 轮次迭代递进同步器，重置临时租约并计算下一轮探索种子 | `NextRoundSynchronizer` |
-| `observability.py` | Supervisor 全链路可观测性打点，记录任务耗时、心跳与异常度量 | `SupervisorObservability` |
+| `observability.py` | Supervisor 全链路可观测性打点、只读进度快照与冷节点覆盖分桶折叠 | `SupervisorObservability`, `read_persisted_progress`, `fold_cold_coverage`, `summarize_coverage` |
 | `recovery_sync.py` | 进程崩溃或强杀后的状态自愈与现场恢复同步器 | `RecoverySynchronizer` |
 | `rejection_remedies.py` | 被拒 Finding 的补救与二次验证启发式策略生成器 | `RejectionRemedyPlanner` |
 | `round_governor.py` | 攻防多轮迭代控制机，基于收益衰减曲线与探索增量动态决策轮数 | `RoundGovernor` |
@@ -150,16 +150,16 @@ flowchart TD
 | `shared_coverage.py` | 多宿主/跨 Lifecycle 实时共享覆盖进度存储，防覆盖割裂与重复派发 | `record_shared_coverage`, `load_valid_shared_coverage` |
 | `SPEC.md` | Supervisor 核心机制详细技术设计规范 | 状态机模型与租约数学模型 |
 | `start_sync.py` | Worker 启动同步器，建立子进程环境与通信管道连接 | `StartSynchronizer` |
-| `state_store.py` | 会话状态持久化存储库底层实现，提供带锁读写与原子更新 | `StateStore` |
+| `state_store.py` | 会话状态持久化存储库，带锁原子更新及 `_coverage_content_digest` + SHA-256 sidecar 去重校验 | `StateStore`, `reanchor_fence` |
 | `supervisor_host.py` | 宿主交互治理与 MCP 服务生命周期调度器 | `SupervisorHostManager` |
 | `supervisor_models.py` | Supervisor 统一数据结构定义、状态枚举与序列化协议 | `RunState`, `WorkerClaim`, `Status` |
 | `systemic_failure.py` | 系统级灾难熔断器（全量超时、宿主失联、磁盘耗尽），提供紧急保护 | `SystemicFailureGuard` |
 | `task_scheduler.py` | 任务执行优先级调度器，按敏感攻击面与覆盖度动态排期 | `TaskScheduler` |
 | `worker_checkpoint.py` | Worker 检查点快照提交与前置合法性校验入口 | `submit_checkpoint` |
-| `worker_execution.py` | Worker 进程沙箱执行器，提供超时控制与优雅终止管道 | `run_bounded`, `terminate_group` |
+| `worker_execution.py` | Worker 进程沙箱执行器（POSIX selectors / Windows 线程流字节上限与 `taskkill` 整树清理） | `run_bounded`, `terminate_group` |
 | `worker_handoff.py` | 智能体 Worker 移交协议与任务数据包分发 | `prepare_handoff` |
 | `worker_lifecycle.py` | 单个 Worker 实例状态追踪与异常捕获容器 | `WorkerLifecycleTracker` |
-| `worker_runtime.py` | Worker 运行时环境管控与执行环境隔离保障 | `WorkerRuntime` |
+| `worker_runtime.py` | Worker 运行时环境管控、隔离保障及失败脱敏上报接入（DOC-025） | `WorkerRuntime`, `execute_autonomous_worker` |
 | `worker_sync.py` | Worker 总体运行拓扑同步器，维护全局活跃 Worker 池视图 | `WorkerSynchronizer` |
 | `host_registry.py` | 多宿主并发注册表（`hosts.json`）与活跃域/模块状态维护 | `HostRegistry` |
 | `multi_host_scheduler.py` | 多宿主微批拉取、域粘性组团与 Peer Barrier 调度器 | `pull_units_for_host` |

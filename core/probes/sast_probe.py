@@ -46,6 +46,7 @@ for _p in (str(_REPO_ROOT), str(_CORE_DIR), str(_CURRENT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from core.infra.fs_walk import text_subprocess_kwargs, walk_filtered
 from core.probes.sast_rules import BUILTIN_RULES, SASTRuleMatcher
 from core.probes.sca_scanner import SCAScanner
 
@@ -252,9 +253,28 @@ def _skipped(relative: Path, ignore: PathIgnoreSpec | None = None) -> bool:
 #: ``unreadable``/``scanner_error`` 属读取或扫描期失败；两者都必须带 file+reason
 #: 出现在 ``run_scan`` 的 ``skipped_files`` 里，不能与「文件无缺陷」同形。
 _PARSE_FAILURE_REASONS = frozenset({"syntax_error", "parse_error"})
+_DEFAULT_SAST_MAX_FILE_BYTES = 2 * 1024 * 1024
+
+
+class _FileTooLargeError(OSError):
+    """Sentinel exception for source files exceeding SAST byte ceiling."""
+
+
+def _effective_sast_max_file_bytes() -> int:
+    raw = os.environ.get("BUGX_SAST_MAX_FILE_BYTES")
+    if raw:
+        try:
+            parsed = int(raw.strip())
+            if parsed >= 1024:
+                return parsed
+        except ValueError:
+            pass
+    return _DEFAULT_SAST_MAX_FILE_BYTES
 
 
 def _skip_reason(exc: BaseException) -> str:
+    if isinstance(exc, _FileTooLargeError):
+        return "file_too_large"
     if isinstance(exc, SyntaxError):
         return "syntax_error"
     if isinstance(exc, ValueError):
@@ -772,8 +792,71 @@ class BuiltinAstScanner(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _effective_sast_max_files(explicit: int | None, env_name: str, default: int) -> int:
+    if explicit is not None:
+        return max(1, int(explicit))
+    raw = os.environ.get(env_name) or os.environ.get("BUGX_SAST_MAX_FILES")
+    if raw:
+        try:
+            parsed = int(raw.strip())
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return default
+
+
+def _discover_sast_paths(
+    root: Path,
+    *,
+    extensions: frozenset[str] | set[str],
+    max_files: int,
+    ignore: PathIgnoreSpec | None = None,
+) -> tuple[list[Path], bool]:
+    """Single-pass pruned traversal honoring ``SKIP_DIRS``, ``.bugx*``, and ``ignore``."""
+    from core.retrieval.symbol_index import is_engine_namespace_segment
+
+    has_negation = bool(
+        ignore is not None and any(neg for neg, _ in getattr(ignore, "_rules", ()))
+    )
+
+    def _dir_ok(candidate_dir: Path, name: str) -> bool:
+        if is_engine_namespace_segment(name):
+            return False
+        if ignore is not None and not has_negation:
+            try:
+                rel = candidate_dir.relative_to(root).as_posix()
+            except ValueError:
+                rel = str(candidate_dir)
+            if ignore.matches(rel):
+                return False
+        return True
+
+    def _file_ok(candidate: Path) -> bool:
+        try:
+            rel_path = candidate.relative_to(root)
+        except ValueError:
+            rel_path = candidate
+        return not _skipped(rel_path, ignore)
+
+    discovered = list(
+        walk_filtered(
+            root,
+            extensions=extensions,
+            skip_dirs=SKIP_DIRS,
+            follow_symlinks=False,
+            max_files=max_files + 1,
+            sort_entries=True,
+            dir_predicate=_dir_ok,
+            file_predicate=_file_ok,
+        )
+    )
+    truncated = len(discovered) > max_files
+    return discovered[:max_files], truncated
+
+
 def scan_source_ast(
-    root: Path, max_files: int = 1000, stats: dict[str, Any] | None = None,
+    root: Path, max_files: int | None = None, stats: dict[str, Any] | None = None,
     ignore: PathIgnoreSpec | None = None,
 ) -> list[dict[str, Any]]:
     """扫描 Python 源码（BuiltinAstScanner，保持向前兼容）。
@@ -788,19 +871,23 @@ def scan_source_ast(
     条规则顶上来，用户抑制掉一条、报告里换个规则名继续报。
     """
     findings: list[dict[str, Any]] = []
+    limit = _effective_sast_max_files(max_files, "BUGX_SAST_AST_MAX_FILES", 10000)
+    max_file_bytes = _effective_sast_max_file_bytes()
+    paths, truncated = _discover_sast_paths(
+        root, extensions=frozenset({".py"}), max_files=limit, ignore=ignore,
+    )
     scanned = 0
-    for path in sorted(root.rglob("*.py")):
-        if scanned >= max_files:
-            break
-        if path.is_symlink() or not path.is_file():
-            continue
+    for path in paths:
         try:
             rel = path.relative_to(root).as_posix()
         except ValueError:
             rel = str(path)
-        if _skipped(Path(rel), ignore):
-            continue
         try:
+            file_size = path.stat().st_size
+            if file_size > max_file_bytes:
+                raise _FileTooLargeError(
+                    f"单文件大小超过 SAST 上限 ({file_size} > {max_file_bytes} 字节)"
+                )
             content = path.read_text(encoding="utf-8", errors="replace")
             source_lines = content.splitlines()
             tree = ast.parse(content, filename=str(path))
@@ -813,54 +900,53 @@ def scan_source_ast(
         scanned += 1
     if stats is not None:
         stats["files"] = stats.get("files", 0) + scanned
+        stats["file_limit"] = max(int(stats.get("file_limit", 0)), limit)
+        if truncated:
+            stats["truncated"] = True
     return findings
 
 
 def scan_multilang_sources(
-    root: Path, max_files: int = 2000, stats: dict[str, Any] | None = None,
+    root: Path, max_files: int | None = None, stats: dict[str, Any] | None = None,
     ignore: PathIgnoreSpec | None = None,
 ) -> list[dict[str, Any]]:
     """使用 UniversalCodeMatcher 与 SASTRuleMatcher 对多语言源码（含 Python）执行扫描。"""
     matcher = SASTRuleMatcher(BUILTIN_RULES)
     findings: list[dict[str, Any]] = []
+    limit = _effective_sast_max_files(max_files, "BUGX_SAST_MULTILANG_MAX_FILES", 20000)
+    max_file_bytes = _effective_sast_max_file_bytes()
+    paths, truncated = _discover_sast_paths(
+        root, extensions=set(EXT_TO_LANG), max_files=limit, ignore=ignore,
+    )
     scanned = 0
 
     # 必须覆盖 Python：``BUILTIN_RULES`` 里有 10 条规则声明了 ``python`` 规格
     # （SQLi / 反序列化 / 路径穿越 / SSRF / 弱加密 / 临时文件 / SSTI …），而
-    # ``BuiltinAstScanner`` 只覆盖命令注入、动态执行、硬编码凭据三类。早先这里
-    # 跳过 ``.py`` 让那 10 条规则的 Python 规格成了永不执行的死代码——靶场种子
-    # 「pathlib 拼接式路径穿越」因此完全漏检（F-RSI-20261110-010）。AST 扫描器
-    # 与规则引擎对同一处命令注入/eval 的重叠命中由 ``_dedupe_cross_tool`` 合并。
-    for ext in EXT_TO_LANG:
-        for path in root.rglob(f"*{ext}"):
-            if scanned >= max_files:
-                break
-            if path.is_symlink() or not path.is_file():
-                continue
-            try:
-                rel = path.relative_to(root).as_posix()
-            except ValueError:
-                rel = str(path)
-            if _skipped(Path(rel), ignore):
-                continue
+    # ``BuiltinAstScanner`` 只覆盖命令注入、动态执行、硬编码凭据三类。
+    # 改为单趟裁剪遍历全扩展名集合，消除旧版按扩展名循环 rglob 25+ 遍磁盘的 70w 行瓶颈。
+    for path in paths:
+        try:
+            rel = path.relative_to(root).as_posix()
+        except ValueError:
+            rel = str(path)
 
-            try:
-                content = path.read_text(encoding="utf-8", errors="replace")
-                parsed = UniversalCodeMatcher.parse_file(path, rel_path=rel, content=content)
-                # 抑制不在收集期判：清空解析出的抑制表，统一交给 ``run_scan`` 在
-                # 去重之后过滤。否则 ``sast_rules`` 会先吃掉多语言命中，同源的
-                # AST 规则在去重时无从得知它被合并（``merged_rule_ids`` 为空），
-                # 用户按规则目录写 ``# bugx-ignore: SEC-CMD-001`` 就静默失效。
-                parsed.suppressions = {}
-                file_findings = matcher.match_file(parsed)
-                findings.extend(file_findings)
-                scanned += 1
-            except Exception as exc:  # noqa: BLE001 - 结构化记录，不再静默 continue
-                # 逐文件失败不再裸 ``continue``：记录 file+reason 后由 ``run_scan``
-                # 汇总为 ``skipped_files``。单文件失败不中断整轮扫描，但必须在
-                # 证据上可区分（F-207）。
-                _record_skip(stats, rel=rel, stage="multilang", exc=exc)
-                continue
+        try:
+            file_size = path.stat().st_size
+            if file_size > max_file_bytes:
+                raise _FileTooLargeError(
+                    f"单文件大小超过 SAST 上限 ({file_size} > {max_file_bytes} 字节)"
+                )
+            content = path.read_text(encoding="utf-8", errors="replace")
+            parsed = UniversalCodeMatcher.parse_file(path, rel_path=rel, content=content)
+            # 抑制不在收集期判：清空解析出的抑制表，统一交给 ``run_scan`` 在
+            # 去重之后过滤。
+            parsed.suppressions = {}
+            file_findings = matcher.match_file(parsed)
+            findings.extend(file_findings)
+            scanned += 1
+        except Exception as exc:  # noqa: BLE001 - 结构化记录，不再静默 continue
+            _record_skip(stats, rel=rel, stage="multilang", exc=exc)
+            continue
 
     # Python 文件的 AST 专有规则由 ``matcher._scan_python_specifics`` 内部记录
     # 解析失败（matcher 层维护 parse_error 清单），这里并入同一份聚合结果，
@@ -868,6 +954,9 @@ def scan_multilang_sources(
     if stats is not None:
         stats.setdefault("skipped_files", []).extend(matcher.parse_errors)
         stats["files"] = stats.get("files", 0) + scanned
+        stats["file_limit"] = max(int(stats.get("file_limit", 0)), limit)
+        if truncated:
+            stats["truncated"] = True
     return findings
 
 
@@ -889,8 +978,8 @@ def scan_external_bandit(
         if ignore is not None:
             excludes.extend(str(root / literal) for literal in ignore.literal_excludes())
         cmd = [exe, "-r", str(root), "-f", "json", "-q", "-x", ",".join(excludes)]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                             check=False, env=environment)
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                             check=False, env=environment, **text_subprocess_kwargs())
         if res.returncode not in (0, 1):
             return []
         if not res.stdout.strip():
@@ -943,8 +1032,8 @@ def scan_external_semgrep(
             for literal in ignore.literal_excludes():
                 cmd.extend(["--exclude", literal])
         cmd.append(str(root))
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                             check=False, env=environment)
+        res = subprocess.run(cmd, capture_output=True, timeout=timeout,
+                             check=False, env=environment, **text_subprocess_kwargs())
         if res.returncode not in (0, 1):
             return []
         data = json.loads(res.stdout)
@@ -1331,6 +1420,9 @@ def run_scan(
         "total_findings": len(findings),
         "suppressed_by_baseline": suppressed_baseline,
         "budget_exhausted": budget_exhausted,
+        "truncated": bool(file_stats.get("truncated", False)),
+        "file_limit": int(file_stats.get("file_limit", 0)),
+        "max_file_bytes": _effective_sast_max_file_bytes(),
         "elapsed_seconds": round(time.monotonic() - started_at, 3),
         "findings": findings,
     }

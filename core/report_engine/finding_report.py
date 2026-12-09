@@ -369,6 +369,24 @@ def diff_reports(payload_a: dict, payload_b: dict) -> dict:
     return diff_res
 
 
+def attach_retest_packets(
+    payload: dict,
+    routes: list[dict[str, Any]],
+    *,
+    base_url: str = "http://localhost:8080",
+    max_packets: int = 50,
+) -> dict:
+    """Attach sanitized non-evidence HTTP retest templates without forging findings."""
+    from core.coverage import contract_discovery
+
+    updated = dict(payload)
+    updated["finding_packets"] = contract_discovery.build_retest_packet_templates(
+        routes, base_url=base_url, max_packets=max_packets,
+    )
+    updated["finding_packets_status"] = "static_template_non_evidence"
+    return updated
+
+
 def render(payload: dict, output_format: str) -> str:
     if output_format == "markdown":
         return to_markdown(payload)

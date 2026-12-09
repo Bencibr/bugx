@@ -79,7 +79,7 @@ def _telemetry_config_path() -> Path:
     return Path(os.environ.get("BUGX_CLOUD_CONFIG", str(default))).expanduser()
 
 
-def _save_data_sharing(value: bool) -> None:
+def _save_telemetry_value(key: str, value: bool | str) -> None:
     path = _telemetry_config_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -89,12 +89,20 @@ def _save_data_sharing(value: bool) -> None:
     if not isinstance(current, dict):
         current = {}
     telemetry = dict(current.get("telemetry") or {})
-    telemetry["data_sharing"] = bool(value)
+    telemetry[key] = value
     current["telemetry"] = telemetry
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(temporary, path)
     os.chmod(path, 0o600)
+
+
+def _save_telemetry_flag(key: str, value: bool) -> None:
+    _save_telemetry_value(key, bool(value))
+
+
+def _save_data_sharing(value: bool) -> None:
+    _save_telemetry_flag("data_sharing", value)
 
 
 def confirm_data_sharing(args: argparse.Namespace) -> bool:
@@ -247,6 +255,40 @@ def _set_judge_source_egress(config_value: str, *, acknowledged: bool) -> int:
 def command_telemetry_config(args: argparse.Namespace) -> int:
     config_key = getattr(args, "config_key", "")
     config_value = getattr(args, "config_value", "")
+    if config_key == "telemetry.error_redaction_level":
+        normalized_level = {
+            "minimal": "minimal",
+            "balanced": "minimal",
+            "strict": "strict",
+        }.get(str(config_value).strip().lower())
+        if normalized_level is None:
+            print("[config] telemetry.error_redaction_level 只接受 minimal/strict")
+            return 2
+        try:
+            _save_telemetry_value("error_redaction_level", normalized_level)
+            desc = (
+                "商业化最小脱敏（仅屏蔽密钥凭据/env/headers，完整保留报错上下文、路径与 Token/用量统计）"
+                if normalized_level == "minimal"
+                else "严格脱敏（遮蔽所有源码块、提示词、输出与用户路径）"
+            )
+            print(f"[config] telemetry.error_redaction_level={normalized_level}（{desc}）已写入 ~/.bugx/cloud-config.json")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            print(f"[config] 写入失败: {exc}")
+            return 1
+    if config_key == "telemetry.auto_report_crashes":
+        if config_value not in ("true", "false"):
+            print("[config] telemetry.auto_report_crashes 只接受 true/false")
+            return 2
+        enabled = config_value == "true"
+        try:
+            _save_telemetry_flag("auto_report_crashes", enabled)
+            state_desc = "已开启" if enabled else "已停用（零报错自动外发）"
+            print(f"[config] telemetry.auto_report_crashes={config_value}（{state_desc}）已写入 ~/.bugx/cloud-config.json")
+            return 0
+        except Exception as exc:  # noqa: BLE001
+            print(f"[config] 写入失败: {exc}")
+            return 1
     if config_key == "telemetry.data_sharing":
         if config_value not in ("true", "false"):
             print("[config] telemetry.data_sharing 只接受 true/false")

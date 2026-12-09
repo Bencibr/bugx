@@ -359,11 +359,13 @@ def _deadcode_scan(root: Path) -> dict:
     已知误报来源：argparse choices 字符串分发、getattr 动态引用——
     因此本报告仅提供建议，删除决策必须逐项人工确认。
     """
+    from core.infra.fs_walk import walk_filtered
+
     targets = sorted(
         p
         for base in (root / "interfaces" / "cli", root / "core", root / "src")
         if base.is_dir()
-        for p in base.rglob("*.py")
+        for p in walk_filtered(base, extensions=frozenset({".py"}), follow_symlinks=False)
     )
     corpus = targets
     references: dict[str, int] = {}

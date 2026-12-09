@@ -1097,7 +1097,7 @@ def _installed_engine_version(destination: Path) -> str | None:
         except (OSError, ValueError):
             payload = None
         version = payload.get("bugx_version") if isinstance(payload, dict) else None
-        if version == "0.1.22":
+        if version == "0.1.23":
             version = os.environ.get("BUGX_VERSION", __version__)
         if isinstance(version, str) and version.strip():
             return _full_engine_version(version.strip(), destination)
@@ -1110,7 +1110,7 @@ def _installed_engine_version(destination: Path) -> str | None:
         match = re.search(r'bugx_version:\s*"([^"]+)"', content)
         if match:
             version = match.group(1)
-            if version == "0.1.22":
+            if version == "0.1.23":
                 version = os.environ.get("BUGX_VERSION", __version__)
             return _full_engine_version(version, destination)
     return None
@@ -1528,11 +1528,14 @@ def _engine_basename_index(root: Path) -> dict[str, list[Path]]:
         return cached
     index: dict[str, list[Path]] = {}
     try:
-        for path in root.rglob("*"):
-            if path.is_symlink() or not path.is_file():
-                continue
-            if "__pycache__" in path.parts:
-                continue
+        from core.infra.fs_walk import walk_filtered
+
+        for path in walk_filtered(
+            root,
+            skip_dirs=frozenset({"__pycache__", ".git", ".bugx"}),
+            follow_symlinks=False,
+            sort_entries=True,
+        ):
             index.setdefault(path.name, []).append(path)
     except OSError:
         index = {}
@@ -1852,7 +1855,7 @@ def _version_marker(path: Path, pattern: re.Pattern[str], *, allow_symlink: bool
     except (OSError, UnicodeError, CliError):
         return None
     value = match.group(1) if match else None
-    if value == "0.1.22":
+    if value == "0.1.23":
         value = os.environ.get("BUGX_VERSION", __version__)
     return value if value and _CONTRACT_VERSION_RE.fullmatch(value) else None
 
@@ -1866,7 +1869,7 @@ def _json_version_marker(path: Path, key: str) -> str | None:
     except (OSError, UnicodeError, json.JSONDecodeError, CliError):
         return None
     value = payload.get(key) if isinstance(payload, dict) else None
-    if value == "0.1.22":
+    if value == "0.1.23":
         value = os.environ.get("BUGX_VERSION", __version__)
     return value if isinstance(value, str) and _CONTRACT_VERSION_RE.fullmatch(value) else None
 

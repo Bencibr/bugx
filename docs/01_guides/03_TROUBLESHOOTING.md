@@ -919,8 +919,8 @@ bugx feedback --mask-source --anonymous
 ```
 
 ### 脱敏与安全特性
-- **三级隐私过滤**：系统在打包前严格执行三级脱敏，自动匹配并哈希/掩码消除已知 AI API Key、Bearer Token、DSN 密码与本地敏感路径；
-- **源码与隐私保护**：使用 `--mask-source` 会强行将上下文代码块遮蔽为 `[SOURCE_CODE_REDACTED]`，使用 `--anonymous` 自动剥离设备指纹与机器名；
+- **可控隐私过滤**：默认按商业化 `minimal` 档脱敏，严格消除 AI API Key、Bearer Token、JWT、PEM 私钥、DSN 密码及 `env`/`headers`/`cookies`（保留字段名与无熵状态枚举），同时完整保留 Prompt、输出、代码片段、真实路径、`session_id`、全量 Token 用量与 `usage_summary` 便于排查与商业分析；可通过 `bugx config set telemetry.error_redaction_level strict` 或 `BUGX_ERROR_REDACTION=strict` 切换严格源码与路径遮蔽档。
+- **源码与隐私保护**：使用 `--mask-source`（等价 `strict` 档）会强行将所有围栏代码块遮蔽为 `[SOURCE_CODE_REDACTED]`，使用 `--anonymous` 自动剥离设备指纹与机器名；
 - **自包含与按需控制**：默认提取最近一次发生异常的会话现场与错误日志切片，可传 `--no-logs` 排除日志。
 
 ## 17. 文件锁阻塞与平台锁后端缺失（`LockUnavailable` / `LockBackendMissing`）

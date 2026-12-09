@@ -570,6 +570,8 @@ def verify_code_syntax(
                 [bash_bin, "-n", "-c", code_str],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout_seconds,
             )
             if proc.returncode != 0:

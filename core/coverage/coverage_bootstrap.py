@@ -34,6 +34,8 @@ from core.coverage.module_coverage import (  # noqa: F401  (re-export)
 
 MANIFEST_NAME = "module-coverage.md"
 INHERIT_NOTE_MARK = "inherited_from="
+DEFAULT_AUTO_FILE_GRANULARITY_THRESHOLD = 15_000
+_VALID_GRANULARITIES = frozenset({"symbols", "files", "auto"})
 _TABLE_HEADER = (
     "| # | 阶段 | 父模块 | 模块 | 路径/范围 | 参与单元 | 最小性 | 难度 | 命中 | "
     "主工具 | 负责任务 | 依赖 | 状态 | 发现数 | 证据/测试 | 备注 |\n"
@@ -548,9 +550,40 @@ def enforce_startup_gate_or_selfheal(root: Path, manifest: Path, *, symbols: boo
     return {"gate": "self_healed", "self_healed": True, "errors_before": before[:5]}
 
 
+def _auto_file_granularity_threshold() -> int:
+    raw = os.environ.get("BUGX_AUTO_FILE_GRANULARITY_THRESHOLD")
+    if raw:
+        try:
+            parsed = int(raw.strip())
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_AUTO_FILE_GRANULARITY_THRESHOLD
+
+
+def _resolve_discovery_granularity(root: Path, explicit: str | None) -> str:
+    if isinstance(explicit, str) and explicit.strip().lower() in _VALID_GRANULARITIES:
+        return explicit.strip().lower()
+    raw_env = os.environ.get("BUGX_DISCOVERY_GRANULARITY", "").strip().lower()
+    if raw_env in _VALID_GRANULARITIES:
+        return raw_env
+    cfg = root / ".bugx" / "config.json"
+    if cfg.is_file() and not cfg.is_symlink():
+        try:
+            data = json.loads(cfg.read_text(encoding="utf-8"))
+            raw_cfg = str(((data or {}).get("coverage") or {}).get("discovery_granularity") or "").strip().lower()
+            if raw_cfg in _VALID_GRANULARITIES:
+                return raw_cfg
+        except (OSError, ValueError, TypeError, UnicodeError):
+            pass
+    return "auto"
+
+
 def bootstrap(
     root: Path, *, confirmed: bool = False, inherit_coverage: bool = True,
     reconcile: bool = False, symbols: bool = True,
+    discovery_granularity: str | None = None,
 ) -> dict[str, object]:
     """Create the manifest after an explicit host/user confirmation.
 
@@ -561,6 +594,9 @@ def bootstrap(
     ``inherit_coverage``（默认开启）在全新 Session 重建清单时继承历史
     「已覆盖」判定（见 ``historical_unit_verdicts``）；显式传 False（CLI
     ``--fresh-coverage``）可忽略历史结论全量重审。
+    ``discovery_granularity`` 支持 ``symbols | files | auto``（默认 ``auto``，
+    仅当新建清单源码文件数超过 ``BUGX_AUTO_FILE_GRANULARITY_THRESHOLD`` 时诚实
+    切为文件级 ``files`` 模式避免 2M+ LoC 清单爆炸）。
     """
     if not confirmed:
         raise CoverageBootstrapError(
@@ -677,8 +713,30 @@ def bootstrap(
             **metadata,
         }
 
+    granularity = _resolve_discovery_granularity(root, discovery_granularity)
+    effective_symbols = bool(symbols)
+    granularity_reason = "explicit_symbols" if effective_symbols else "explicit_files"
+    scale_warnings: list[str] = []
+    if granularity == "files":
+        effective_symbols = False
+        granularity_reason = "explicit_files_granularity"
+    elif granularity == "auto" and effective_symbols:
+        threshold = _auto_file_granularity_threshold()
+        try:
+            source_file_count = len(symbol_index.discover_source_paths(root, strict=False))
+        except Exception:
+            source_file_count = 0
+        if source_file_count > threshold:
+            effective_symbols = False
+            granularity_reason = f"auto_large_repo_files_mode:{source_file_count}>{threshold}"
+            scale_warnings.append(
+                f"源码文件数 {source_file_count} 超过自动粒度阈值 {threshold}，"
+                "已自动切换为诚实文件级覆盖清单（discovery_mode=files）；如需强制符号级请设置 "
+                "BUGX_DISCOVERY_GRANULARITY=symbols，或用 --subpath / .bugxignore 分域收敛。"
+            )
+
     try:
-        discovered = module_coverage.discovery_rows(root, symbols=symbols)
+        discovered = module_coverage.discovery_rows(root, symbols=effective_symbols)
     except (OSError, UnicodeError, ValueError, RuntimeError) as exc:
         strict_detail = str(exc)
         if not _is_partial_parse_failure(exc):
@@ -733,6 +791,8 @@ def bootstrap(
             "debt": _debt_from_rows(rows),
             "plan_hash": _plan_hash_for_manifest(manifest),
             "inherited_coverage": inheritance,
+            "granularity_reason": "symbol_parse_fallback_files",
+            "scale_warnings": scale_warnings,
             "next_action": "RETRY_START",
             **discovery,
         }
@@ -740,6 +800,11 @@ def bootstrap(
         raise CoverageBootstrapError(
             "项目没有可发现的源码最小单元，无法建立 Supervisor 队列",
             code="COVERAGE_DISCOVERY_EMPTY",
+        )
+    if len(discovered) >= 5_000:
+        scale_warnings.append(
+            f"本次生成 {len(discovered)} 个覆盖单元，建议使用 --subpath、.bugxignore、"
+            "bugx campaign 多设备分片或 git_state.collect_history_impact 增量收口。"
         )
     if inherit_coverage:
         # 全新 Session：把历史「已覆盖」审计结论继承到新清单（R6 复盘结构性
@@ -750,26 +815,28 @@ def bootstrap(
         )
     discovery = (
         build_discovery_metadata(status="complete", mode="symbols")
-        if symbols
+        if effective_symbols
         else build_discovery_metadata(status="complete", mode="files", confidence="medium")
     )
     write_manifest(manifest, discovered, discovery_metadata=discovery)
-    if symbols:
+    rows, _ = module_coverage.parse_manifest(manifest)
+    if effective_symbols:
         try:
-            rows, _ = module_coverage.parse_manifest(manifest)
             if not any(r.phase == "业务" for r in rows):
                 business_lines = module_coverage.business_discovery_rows(root, rows)
                 if business_lines:
                     with open(manifest, "a", encoding="utf-8") as f:
                         for bl in business_lines:
                             f.write(bl + "\n")
+                    rows, _ = module_coverage.parse_manifest(manifest)
         except Exception:
             pass
     gate_check = (
         enforce_startup_gate_or_selfheal(root, manifest, symbols=True)
-        if symbols else {"gate": "skipped", "self_healed": False}
+        if effective_symbols else {"gate": "skipped", "self_healed": False}
     )
-    rows, _ = module_coverage.parse_manifest(manifest)
+    if gate_check.get("self_healed"):
+        rows, _ = module_coverage.parse_manifest(manifest)
     return {
         "ready": True,
         "created": True,
@@ -780,6 +847,8 @@ def bootstrap(
         "debt": _debt_from_rows(rows) if rows else {"total": len(discovered), "covered": 0, "unit_debt": len(discovered), "by_status": {"未覆盖": len(discovered)}, "has_unit_debt": True, "has_global_block": False},
         "plan_hash": _plan_hash_for_manifest(manifest),
         "inherited_coverage": inheritance,
+        "granularity_reason": granularity_reason,
+        "scale_warnings": scale_warnings,
         "next_action": "RETRY_START",
         **discovery,
     }

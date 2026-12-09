@@ -37,7 +37,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | `__init__.py` | Python 包初始化与核心模块符号导出 | `__all__` |
 | `attack_graph.py` | 动态多跳攻击图谱状态机，跟踪攻击路径与前提/后置条件推演 | `LivingAttackGraph`, `StreamingEventBus` |
-| `attack_graph_store.py` | 攻击图谱快照持久化、增量更新与磁盘存储 | `AttackGraphStoreError`, `graph_dir` |
+| `attack_graph_store.py` | 攻击图谱快照持久化、增量更新、活跃上限播种与冷单元前缀折叠/按需展开 | `AttackGraphStoreError`, `graph_dir`, `seed_from_units`, `unfold_cold_units`, `MAX_SEED_GRAPH_UNITS_DEFAULT` |
 | `audit_campaign.py` | 多阶段漏洞战役编排器，协调探测、复现与验证生命周期 | `CampaignError`, `validate_campaign` |
 | `behavior_graph.py` | 基于动态执行轨迹与静态调用的程序行为图分析器 | `BehaviorGraphError`, `build_behavior_graph` |
 | `ghsa_advisories.py` | GitHub Security Advisories 与开源 CVE 规则库离线索引与版本匹配器 | `GHSAAdvisoryMatcher` |

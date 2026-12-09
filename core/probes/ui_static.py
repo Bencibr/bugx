@@ -6,6 +6,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from core.infra.fs_walk import walk_filtered
+
 MAX_FILES = 200
 MAX_BYTES = 2 * 1024 * 1024
 SKIP_DIRS = {
@@ -22,9 +24,13 @@ LOGICAL = re.compile(r"^(?:margin|padding)-(?:left|right)$|^text-align$|^(?:left
 def _files(root: Path) -> tuple[list[Path], bool]:
     found: list[Path] = []
     truncated = False
-    for path in root.rglob("*.css"):
-        if any(part in SKIP_DIRS for part in path.parts):
-            continue
+    for path in walk_filtered(
+        root,
+        extensions=frozenset({".css"}),
+        skip_dirs=SKIP_DIRS,
+        follow_symlinks=False,
+        max_files=MAX_FILES + 1,
+    ):
         if len(found) >= MAX_FILES:
             truncated = True
             break

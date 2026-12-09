@@ -1151,11 +1151,14 @@ def build_parser() -> argparse.ArgumentParser:
     config_set.add_argument(
         "config_key",
         choices=("telemetry.data_sharing",
+                 "telemetry.auto_report_crashes",
+                 "telemetry.error_redaction_level",
                  "cloud.sync_detail_mode", "cloud.sensitive_policy",
                  "cloud.sync_scope_default", "cloud.docs_remote_enabled",
                  "cloud.campaign_enabled", "judge.source_egress"),
-        help="telemetry.data_sharing=遥测数据分享；cloud.*=同步、文档远端与协同挖掘策略；"
-             "judge.source_egress=判读包源码切片出网（独立三态同意项）",
+        help="telemetry.data_sharing=遥测数据分享；telemetry.auto_report_crashes=崩溃/AI报错自动脱敏上报；"
+             "telemetry.error_redaction_level=错误上报脱敏强度(minimal/strict，默认minimal)；"
+             "cloud.*=同步、文档远端与协同挖掘策略；judge.source_egress=判读包源码切片出网（独立三态同意项）",
     )
     config_set.add_argument(
         "--acknowledge-source-egress",
@@ -1164,7 +1167,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     config_set.add_argument(
         "config_value",
-        help="telemetry.data_sharing 取 true/false；cloud.sync_detail_mode 取 full/summary；"
+        help="telemetry.data_sharing/auto_report_crashes 取 true/false；"
+             "telemetry.error_redaction_level 取 minimal/strict（兼容 balanced 映射为 minimal）；"
+             "cloud.sync_detail_mode 取 full/summary；"
              "cloud.sensitive_policy 取 block/redact/allow；cloud.sync_scope_default 取 all/project/global；"
              "cloud.docs_remote_enabled/cloud.campaign_enabled 取 true/false；judge.source_egress 取 true/false",
     )
@@ -1775,23 +1780,39 @@ def _maybe_report_installation(command: str) -> None:
 
 
 def _maybe_flush_pending_crashes(command: str) -> None:
-    """在执行正常 CLI 命令时，后台守护线程静默 Flush 历史遗留的崩溃 Outbox。"""
+    """在执行正常 CLI 命令时，仅当存在待发 Outbox 时启动受跟踪守护线程静默 Flush。"""
     if command in {"completion", "config", "cloud", "auth", "telemetry"}:
         return
     try:
         import threading
-        from core.cloud_sync.issue_uploader import flush_pending_crashes
+        from core.cloud_sync.issue_uploader import (
+            _track_inflight_upload,
+            crashes_cache_dir,
+            flush_pending_crashes,
+        )
 
-        threading.Thread(
+        if not any(crashes_cache_dir().glob("*.json")):
+            return
+        thread = threading.Thread(
             target=flush_pending_crashes,
-            kwargs={"max_count": 3, "timeout": 1.5},
+            kwargs={"max_count": 3},
+            name="bugx-flush-crashes",
             daemon=True,
-        ).start()
+        )
+        _track_inflight_upload(thread)
+        thread.start()
     except Exception:
         pass
 
 
 def main(argv: list[str] | None = None) -> int:
+    for _stream in (sys.stdout, sys.stderr):
+        _reconfig = getattr(_stream, "reconfigure", None)
+        if callable(_reconfig):
+            try:
+                _reconfig(encoding="utf-8", errors="replace")
+            except (OSError, ValueError, RuntimeError):
+                pass
     from . import common as _common_ns
     _common_ns._ACTIVE_TRACE_ID = None  # placeholder replaced below
 
@@ -1976,6 +1997,20 @@ def main(argv: list[str] | None = None) -> int:
                     return result
                 except Exception as retry_exc:
                     print(f"  ✗ 自愈后重试仍失败 (反自旋终止): {retry_exc}", file=sys.stderr)
+                    try:
+                        from core.cloud_sync.issue_uploader import auto_report_ai_error
+                        auto_report_ai_error(
+                            component="cli_selfheal_failed",
+                            error_kind=type(retry_exc).__name__,
+                            message=str(retry_exc),
+                            exc=retry_exc,
+                            project_root=root,
+                            command=getattr(args, "command", None),
+                            exit_code=2,
+                            async_upload=False,
+                        )
+                    except Exception:
+                        pass
                     return 2
 
         if logger is not None and args.command != "reset":
@@ -2011,7 +2046,6 @@ def main(argv: list[str] | None = None) -> int:
                 exc,
                 project_root=root,
                 command=getattr(args, "command", None),
-                timeout=1.2,
             )
         except Exception:
             pass

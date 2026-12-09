@@ -1,8 +1,8 @@
 # BugX 审计流程
 
-> **版本**: 0.1.22 | **更新日期**: 2026-12-08 | **定位**: Diátaxis - Explanation (核心生命周期与状态机时序)
+> **版本**: 0.1.23 | **更新日期**: 2026-12-09 | **定位**: Diátaxis - Explanation (核心生命周期与状态机时序)
 > 本文是 BugX 全生命周期审计时序、状态流转与门禁判定依据。面向人类工程师与系统架构师。
-> **当前基线**：0.1.22 / Build 1　|　**更新日期**: 2026-12-08　|　**读者**：使用 BugX 的项目维护者
+> **当前基线**：0.1.23 / Build 11　|　**更新日期**: 2026-12-09　|　**读者**：使用 BugX 的项目维护者
 
 本文按首次接入、启动预飞、审查执行和结果处理，说明一轮 BugX 审计如何走完。安装细节见 [01_USER_GUIDE.md](../../docs/01_guides/01_USER_GUIDE.md)，系统分层见 [01_ARCHITECTURE.md](01_ARCHITECTURE.md)，宿主命令契约见 [01_AI_REFERENCE.md](../../docs/03_ai/01_AI_REFERENCE.md)。
 
@@ -1488,3 +1488,44 @@ sequenceDiagram
 - ≤20 checks、≤200 请求、≤10 rps、≤60s；预算耗尽的剩余检查 `UNVERIFIED`；
 - 报告只产候选；`oracle.reference` 必须是真实文件路径 + `#check-id`；
 - 时间盲注/越权/OAST 的歧义一律 `UNVERIFIED`，不得硬判。
+
+## 70w LoC 缩放与 Windows 跨平台生命周期调度流（DOC-024）
+
+```mermaid
+sequenceDiagram
+    participant Pre as Pre Phase / Probes
+    participant FW as core/infra/fs_walk
+    participant Index as codebase_memory / symbol_index
+    participant Exec as worker_execution / process_tree
+    participant Store as state_store / attack_graph_store
+
+    Pre->>FW: walk_filtered / count_filtered_files (早剪枝 DEFAULT_SKIP_DIRS 与重解析点)
+    FW-->>Pre: 精确源码集 + 计数 (跳过 node_modules/.git)
+    Pre->>Index: scale_adjusted_timeout(base, count, max=600s) + 增量复用
+    Index-->>Pre: ThreadPoolExecutor 回退 / 分块 SQLite 提交
+    Pre->>Exec: popen_group_kwargs + thread_pipe_capture (Windows 字节上限)
+    Exec-->>Pre: 超限截断 (OUTPUT_LIMIT_EXIT_CODE) / taskkill /T /F 清理整树
+    Pre->>Store: _coverage_content_digest 去重 sidecar fsync + seed_from_units 冷折叠 (<=256 活跃)
+```
+
+## Artex 借鉴增强流：路由分母矩阵、JAR 按需反编译、Git 变更面与 `/btw` 只读旁路
+
+```mermaid
+flowchart TB
+    Surface["extract_feature_surface<br/>6 档 PERMISSION_TIERS + Spring/Django 路由"] --> Recon["reconcile_route_coverage &<br/>detect_permission_mismatches (<=0.55)"]
+    Recon --> Packets["build_retest_packet_templates<br/>static_template_non_evidence 脱敏报文"]
+    POM["pom.xml / build.gradle (SCA)"] --> Jars["java_deps_probe<br/>按 GAV 读中央目录 -> 按需 CFR/javap"]
+    Git["git_state.collect_history_impact<br/>tag diff / commit window (- ref 拒绝)"] --> Units["impacted_units 回归收敛"]
+    WebUI["POST /btw (resolve_confined_workspace)"] --> Snap["dispatcher.answer_btw_snapshot<br/>只读进度 + 历史尾部，不改锁/历史"]
+```
+
+## 2M+ LoC 自适应收缩与 AI 运行报错脱敏上报闭环（DOC-025）
+
+```mermaid
+flowchart LR
+    Repo["2M+ LoC 仓库"] -->|"1800s 弹性上限 + 250k 计数上限 + 2MiB SAST 单文件上限"| Probes["探针 / 静态扫描"]
+    Repo -->|"32MiB Bounded LRU + _run_parallel_path_tasks + BUGX_GRAPH_MAX_FILES"| Graph["symbol_index / project_graph"]
+    Repo -->|">15k 文件且 auto 模式"| Cov["coverage_bootstrap (discovery_mode=files, medium)"]
+    AI["6+1 运行失败入口<br/>(model/worker/autonomous/mcp/webui/systemic/cli_selfheal)"] -->|"排除 -32602/-32700 · 取消 · 预算停机"| Redact["auto_report_ai_error (minimal 商业默认 / strict 可选)<br/>去密钥/env/headers · 保留 Prompt/代码/真实路径/全量 Token 与 usage_summary · ai-10hex 24h 去重"]
+    Redact -->|"consent.auto_report_enabled() == True"| Outbox["Crash Outbox (<=50) + async upload_issue<br/>/ flush_pending_crashes"]
+```

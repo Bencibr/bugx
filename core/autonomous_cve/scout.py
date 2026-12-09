@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 from typing import Any, Sequence
 
+from core.infra.fs_walk import walk_filtered
 from .models import VulnerabilityCategory, VulnerableSurface
 
 
@@ -27,10 +28,13 @@ class AutonomousSurfaceScout:
         if target_dir.is_file():
             files = [target_dir]
         else:
-            files = [
-                p for p in target_dir.rglob("*")
-                if p.is_file() and not p.is_symlink() and self._is_supported_source(p)
-            ]
+            files = list(
+                walk_filtered(
+                    target_dir,
+                    follow_symlinks=False,
+                    file_predicate=self._is_supported_source,
+                )
+            )
 
         for file_path in files:
             surfaces.extend(self._analyze_file(file_path))

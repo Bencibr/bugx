@@ -1028,7 +1028,95 @@ WEB_ENDPOINT_PATTERNS = [
         ),
         "go_http",
     ),
+    # Spring Boot / MVC annotations: @GetMapping("/path"), @RequestMapping(value="/path", method=RequestMethod.POST)
+    (
+        re.compile(
+            r"""@(Get|Post|Put|Delete|Patch)Mapping\s*\(\s*(?:(?:value|path)\s*=\s*)?["']([^"']+)["']""",
+        ),
+        "spring_mvc",
+    ),
+    (
+        re.compile(
+            r"""@RequestMapping\s*\([^)]*?(?:value|path)?\s*=?\s*["']([^"']+)["']""",
+        ),
+        "spring_request_mapping",
+    ),
+    # Django URL patterns: path("api/items/", ...), re_path(r"^api/items/", ...)
+    (
+        re.compile(
+            r"""\b(?:re_path|path|url)\s*\(\s*r?["']([^"']+)["']""",
+        ),
+        "django_route",
+    ),
 ]
+
+PERMISSION_TIERS: tuple[str, ...] = (
+    "public",
+    "registered",
+    "authenticated",
+    "admin",
+    "internal",
+    "unknown",
+)
+
+_PERM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "admin",
+        re.compile(
+            r"@PreAuthorize\([^)]*ADMIN|hasRole\([^)]*ADMIN|@RolesAllowed\([^)]*ADMIN|"
+            r"require_admin|is_admin|is_superuser|is_staff|/admin(?:/|$)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "internal",
+        re.compile(
+            r"@Internal\b|X-Internal|internal_only|localhost_only|/internal(?:/|$)|/actuator(?:/|$)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "public",
+        re.compile(
+            r"@Anonymous\b|@PermitAll\b|permitAll\s*\(|AllowAny|allow_anonymous|"
+            r"unauthenticated|no_auth|skip_auth",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "registered",
+        re.compile(
+            r"ROLE_USER|hasRole\([^)]*USER|email_verified|registered_user",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "authenticated",
+        re.compile(
+            r"@login_required|@PreAuthorize|@Secured|@RolesAllowed|IsAuthenticated|"
+            r"require_auth|Depends\([^)]*(?:user|auth|token|session|current)|"
+            r"AuthMiddleware|jwt_required|authenticate",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_PUBLIC_ROUTE_HINTS = ("/login", "/signin", "/register", "/signup", "/health", "/ping", "/ready", "/public")
+
+
+def classify_endpoint_permission(
+    context_text: str,
+    route_path: str,
+) -> tuple[str, str]:
+    """Classify an endpoint into the 6-tier permission matrix deterministically."""
+    for tier, pattern in _PERM_PATTERNS:
+        m = pattern.search(context_text)
+        if m:
+            return tier, m.group(0)[:80]
+    lowered_path = route_path.casefold()
+    if any(hint in lowered_path for hint in _PUBLIC_ROUTE_HINTS):
+        return "public", f"route_hint:{lowered_path[:48]}"
+    return "unknown", ""
 
 CLI_COMMAND_PATTERNS = [
     # Click: @click.command("name") or @click.group("name") or @cli.command("name")
@@ -1092,10 +1180,44 @@ def extract_feature_surface(root: Path, *, announce: bool = True) -> list[dict[s
         except (OSError, UnicodeDecodeError):
             continue
 
-        for line_no, line in enumerate(content.splitlines(), 1):
+        lines = content.splitlines()
+        controller_prefix = ""
+        for line_no, line in enumerate(lines, 1):
             line_str = line.strip()
             if not line_str or line_str.startswith(("#", "//", "/*", "*")):
                 continue
+
+            if line_str.startswith("@RequestMapping") and line_no < len(lines):
+                # Capture class-level Spring @RequestMapping("/prefix") before class decl
+                lookahead = " ".join(lines[line_no:min(len(lines), line_no + 3)])
+                if re.search(r"\bclass\s+[A-Za-z_]\w*", lookahead):
+                    pm = re.search(r"""["']([^"']+)["']""", line_str)
+                    if pm:
+                        raw_prefix = pm.group(1).strip()
+                        controller_prefix = raw_prefix if raw_prefix.startswith("/") else "/" + raw_prefix
+                    continue
+
+            # Build bounded context strictly within the current endpoint/decorator block
+            ctx_lines = [line_str]
+            idx_up = line_no - 2
+            while idx_up >= 0 and idx_up >= line_no - 6:
+                prev = lines[idx_up].strip()
+                if not prev or prev.endswith(("}", "{", ";")) or prev.startswith(("def ", "async def ", "class ", "public ", "private ", "protected ", "func ", "return ")):
+                    break
+                if any(pat.search(prev) for pat, _ in WEB_ENDPOINT_PATTERNS):
+                    break
+                ctx_lines.insert(0, prev)
+                idx_up -= 1
+            idx_down = line_no
+            while idx_down < len(lines) and idx_down < line_no + 2:
+                nxt = lines[idx_down].strip()
+                if any(pat.search(nxt) for pat, _ in WEB_ENDPOINT_PATTERNS):
+                    break
+                ctx_lines.append(nxt)
+                if "}" in nxt:
+                    break
+                idx_down += 1
+            context_window = "\n".join(ctx_lines)
 
             # 1. 匹配 Web API 路由
             for pattern, fw in WEB_ENDPOINT_PATTERNS:
@@ -1104,6 +1226,16 @@ def extract_feature_surface(root: Path, *, announce: bool = True) -> list[dict[s
                     if fw == "go_http":
                         method = "ALL"
                         route_path = m.group(1)
+                    elif fw == "spring_request_mapping":
+                        mm = re.search(r"RequestMethod\.(GET|POST|PUT|DELETE|PATCH)", line_str)
+                        method = mm.group(1) if mm else "ALL"
+                        route_path = m.group(1)
+                    elif fw == "spring_mvc":
+                        method = m.group(1).upper()
+                        route_path = m.group(2)
+                    elif fw == "django_route":
+                        method = "ALL"
+                        route_path = m.group(1).lstrip("^").rstrip("$")
                     else:
                         method = m.group(1).upper()
                         route_path = m.group(2)
@@ -1111,6 +1243,9 @@ def extract_feature_surface(root: Path, *, announce: bool = True) -> list[dict[s
                             method = "ALL"
                     if not route_path.startswith("/"):
                         route_path = "/" + route_path
+                    if fw.startswith("spring") and controller_prefix and not route_path.startswith(controller_prefix):
+                        route_path = controller_prefix.rstrip("/") + "/" + route_path.lstrip("/")
+                    tier, auth_ev = classify_endpoint_permission(context_window, route_path)
                     name = f"endpoint:{method}:{route_path}"
                     if name not in seen:
                         seen.add(name)
@@ -1122,6 +1257,9 @@ def extract_feature_surface(root: Path, *, announce: bool = True) -> list[dict[s
                             "source_file": rel_path,
                             "line": line_no,
                             "framework": fw,
+                            "permission_tier": tier,
+                            "auth_evidence": auth_ev,
+                            "controller_prefix": controller_prefix,
                         })
 
             # 2. 匹配 CLI 命令

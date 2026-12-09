@@ -1990,7 +1990,7 @@ def _run_codex_cli(codex: str, command: list[str]) -> tuple[bool, str]:
     """Run one bounded Codex registry command without exposing full output."""
     try:
         process = subprocess.run(
-            [codex, *command], capture_output=True, text=True, check=False, timeout=30,
+            [codex, *command], capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=30,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)
@@ -2201,7 +2201,7 @@ def _ensure_chatgpt_plugin(
         try:
             process = subprocess.run(
                 command, cwd=root, capture_output=True, text=True,
-                check=False, timeout=30,
+                encoding="utf-8", errors="replace", check=False, timeout=30,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             result["registration_warning"] = _i18n_prompt("plugin.codex_command_call_failed", f"无法调用 Codex Plugin 安装命令: {exc}", exc=exc)
@@ -3015,7 +3015,7 @@ def _bootstrap_global_knowledge(root: Path, source: Path) -> None:
     script = _script(root, "lesson_ledger.py")
     process = subprocess.run(
         [sys.executable, str(script), "init", "--ledger", str(seed), "--json"],
-        cwd=root.resolve(), capture_output=True, text=True, check=False, timeout=30,
+        cwd=root.resolve(), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=30,
         env=_python_environment(),
     )
     if process.returncode != 0 or not db.is_file():

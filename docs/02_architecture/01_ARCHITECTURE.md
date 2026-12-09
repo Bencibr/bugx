@@ -1,6 +1,6 @@
 # BugX 架构总览
 
-> **版本**: 0.1.22 | **更新日期**: 2026-12-08 | **定位**: Diátaxis - Explanation (系统高层架构与设计白皮书)
+> **版本**: 0.1.23 | **更新日期**: 2026-12-09 | **定位**: Diátaxis - Explanation (系统高层架构与设计白皮书)
 > 本文是 BugX 生产源仓的设计入口：一张图看懂分层、框架与数据流。面向使用、集成与二次开发的工程师。
 
 > [!IMPORTANT]
@@ -3428,3 +3428,46 @@ worker-only 工具（fuzz_input/fuzz_concurrency/fuzz_stateful/verify_differenti
 7. **Worker 门**：`bugx_blackbox_run(capability="redteam")` 要求
    `acknowledge_authorized=true`、授权文件在 claim `artifact_root` 外且早于
    `claim.claimed_at + 5s`；不满足即 `McpProtocolError`。
+
+### 70w 行大型仓库缩放、Windows 跨平台兼容性与 Artex 借鉴增强（DOC-024，2026-12-09）
+
+围绕 70 万行级超大型仓库吞吐瓶颈、Windows 全链路运行时兼容性及 `CodeScan-Artex` 高收益能力借鉴，完成四层协同升级：
+
+```mermaid
+flowchart LR
+    L0["Layer 0 跨平台原语<br/>core/infra/fs_walk.py · process_tree.py"] --> Scale["70w LoC 缩放<br/>单趟早剪枝 · 600s 弹性预算 · 线程回退 · Sidecar SHA 去重 · 冷节点折叠"]
+    L0 --> Win["Windows 兼容性<br/>taskkill /T /F · 线程流截断 · UTF-8 全链路 · WinError 5/32 重试 · 长脚本落盘"]
+    Scale --> Artex["Artex 能力借鉴<br/>6 档权限矩阵与分母 · JAR 中央目录/按需反编译 · Git 变更面 · 静态重测模板 · /btw 只读快照"]
+    Win --> Artex
+```
+
+1. **Layer 0 跨平台原语唯一真源（`core/infra/`）**：
+   - `fs_walk.py`：提供 `DEFAULT_SKIP_DIRS`、`walk_filtered`（`os.walk(..., topdown=True, followlinks=False)` 就地剪枝 `dirnames[:]` 并跳过 symlink 与 NTFS reparse point）、`count_filtered_files`、`normalize_path_key` / `same_normalized_path`（Windows 大小写/分隔符安全对比）、`default_python_executable`、`text_subprocess_kwargs`、`reconfigure_stdio_utf8`。
+   - `process_tree.py`：提供 `popen_group_kwargs`、`terminate_process_tree`（Windows 走 `taskkill /PID <pid> /T /F`，POSIX 走 PGID `SIGTERM -> SIGKILL`）、`parent_pid`（Windows `CreateToolhelp32Snapshot` / POSIX `/proc`+`ps`）及 `pid_command_line`（Windows CIM / POSIX）。
+2. **70w LoC 缩放与状态收敛**：
+   - `probe_registry.py` 与 `codebase_memory_probe.py` 将最高预算提升至 `PROBE_TIMEOUT_MAX_SECONDS = 600.0` / `CLI_TIMEOUT_MAX_SECONDS = 600`，按 `scale_adjusted_timeout` 动态计算，已建索引仓库复用增量状态；
+   - `sast_probe.py` 将多语言 25+ 次 `rglob` 合并为单趟 `_discover_sast_paths` 并支持 `BUGX_SAST_MAX_FILES` 与显式 `truncated` 诚实字段；
+   - `symbol_index.py` 新增 `ThreadPoolExecutor` 并发解析回退与 SQLite 分批事务提交；`coverage_bootstrap.py` 消除 3 次重复 `parse_manifest()`；`state_store.py` 基于 `_coverage_content_digest` 与 SHA-256 跳过不变 `coverage-sidecar.json` 重复 fsync（读侧严格验签 fail-closed）；`attack_graph_store.py::seed_from_units`（`MAX_SEED_GRAPH_UNITS_DEFAULT = 256` + `unfold_cold_units`）与 `observability.fold_cold_coverage` 对冷叶子单元分组折叠，保证总数真值不变。
+3. **Windows 运行时防崩全链路**：
+   - `worker_execution.py::run_bounded` 在非 POSIX（无 `selectors` 管道）平台启用 `thread_pipe_capture` 守护 `max_output_bytes`，`terminate_group` 委托 `terminate_process_tree`；`dispatcher.py` 与 `task_scheduler.py` 清除裸 `os.killpg` 与 `/proc`-only 盲区；
+   - `secure_atomic.py`（`os.name == "nt"` `WinError in {5, 32}`）与 `scripts/python-bootstrap.mjs`（Windows `EPERM/EACCES/EBUSY`）增加有界指数退避重试；
+   - `interfaces/cli/bugx_cli/cli.py` 入口重配 stdio UTF-8，`verify_loop.py` / `finding_confirm_phase.py` 超过 8192 字符 inline 脚本自动转临时 `.py` 文件执行并负责清理，`finding_confirmation.py` 对 `bash` 做 `shutil.which("bash")` 防护。
+4. **Artex 借鉴能力整合**：
+   - **6 档权限矩阵与独立分母**（`coverage_discovery.py` + `contract_discovery.py` + `bugx_contract_scan`）：新增 Spring MVC（含类级 `@RequestMapping` 前缀拼接）与 Django 路由识别、`PERMISSION_TIERS`（`public/registered/authenticated/admin/internal/unknown`）、`detect_permission_mismatches`（置信度 <= 0.55 候选）与 `reconcile_route_coverage`；
+   - **Java 按需 JAR 类索引与单类反编译**（`core/probes/java_deps_probe.py` + `sca_scanner._parse_gradle_deps`）：按项目声明 GAV 坐标定位 `~/.m2/repository` 或项目内 JAR（绝不盲扫全盘 `~/.m2`），`zipfile` 中央目录只读索引（校验路径穿越、`MAX_JAR_ENTRIES = 20000`），按需 `cfr`/`vineflower`/`javap` 有界反编译；
+   - **Git 历史窗口与 Tag Diff 影响面**（`core/launch_phases/git_state.py::collect_history_impact`）与 **静态非证据重测报文 + `/btw` 只读快照旁路问答**（`finding_report.attach_retest_packets` + `api_routes_post.py` `POST /btw` + `dispatcher.answer_btw_snapshot`）。
+
+### 200w+ 行代码（2M+ LoC）扩容与 AI 运行报错主动脱敏上报闭环（DOC-025，2026-12-09）
+
+在 `DOC-024` 基础上进一步打通超大型仓（2M+ LoC / 万级文件）扩展瓶颈，并建立全链路 AI 运行故障主动脱敏上报通道：
+
+1. **2M+ LoC 扩容与内存/粒度守卫**：
+   - `probe_registry.py` / `codebase_memory_probe.py` 超时天花板延展至 `PROBE_TIMEOUT_MAX_SECONDS = 1800.0` / `CLI_TIMEOUT_MAX_SECONDS = 1800`，`SOURCE_COUNT_CAP = 250_000`，截断时暴露 `source_count_truncated=True`；`sast_probe.py` 新增单文件字节上限（`BUGX_SAST_MAX_FILE_BYTES`，默认 `2 MiB`），跳过文件结构化记录 `"reason": "file_too_large"`；
+   - `symbol_index.py` 将 `SourceContentCache` 升级为 `32 MiB` 有界字节 `OrderedDict` LRU（`DEFAULT_SOURCE_CACHE_BYTES` / `BUGX_SOURCE_CACHE_BYTES`），并抽取共享并行辅助 `_run_parallel_path_tasks` 统一支撑 `audit_units` 与 `index_repository`；`project_graph.py` 新增可选 fail-closed 上限 `BUGX_GRAPH_MAX_FILES`（超限时置 `complete=False, graph_truncated=True`）；
+   - `coverage_bootstrap.py` 支持 `"symbols" | "files" | "auto"` 清单粒度（`BUGX_DISCOVERY_GRANULARITY` / `coverage.discovery_granularity`，默认 `"auto"`，源码超过 `BUGX_AUTO_FILE_GRANULARITY_THRESHOLD=15000` 时诚实切换 `discovery_mode="files", confidence="medium"` 并输出 `scale_warnings`）；`pre_phase._capacity_forecast_warnings` 补充大仓收敛引导。
+2. **AI 运行报错主动最小脱敏上报与全量用量遥测闭环（`issue_uploader.py` + 6+1 路失败钩子 + DOC-026/DOC-027 商业化最小脱敏控制）**：
+   - 新增统一入口 `auto_report_ai_error(...)` 与规范化指纹 `compute_ai_error_fingerprint(...)`（先经 `redact_sensitive_text` 脱敏秘钥再归一 `ai-<10hex>`）、24h 指纹去重与 `MAX_CRASH_OUTBOX_FILES = 50` 有界 Crash Outbox + `flush_pending_crashes`；
+   - 通过 `consent.error_redaction_level()` 支持 `minimal`（商业化默认）与 `strict` 两档脱敏强度（环境变量 `BUGX_ERROR_REDACTION` / `bugx config set telemetry.error_redaction_level` / `--mask-source`，兼容映射旧值 `balanced` -> `minimal`）：`minimal` 仅严格屏蔽真实秘钥凭据及 `env`/`headers`/`authorization`/`cookie`，完整保留 Prompt、AI 输出、源码围栏、真实路径、错误码、无熵状态枚举、`session_id` 与全部 Token 用量计量；`strict` 强遮蔽源码、Prompt、输出尾部与本地家目录路径；
+   - 统一 `sensitive_filter.py`、`blackbox/redact.py`、`secret_redactor.py` 与 `report_client.py` 的 Token 计量保护边界，并在崩溃/AI 报错/问题诊断包附带 `usage_summary`（当前会话 `tokens_consumed`/`token_accounting`/`cost_units`/`tool_calls`/`host_usage`、`webui` 实时 `token_usage`/`duration_ms` 及受 `telemetry_enabled()` 控制的 30 天 `global_30d` 汇总）；
+   - `bugx config set telemetry.auto_report_crashes true|false` 与 `telemetry.error_redaction_level minimal|strict` 暴露独立开关（与 `telemetry.data_sharing` 及 `BUGX_NO_AUTO_REPORT=1` 正交联动 fail-closed）；
+   - 在 `model_runner`、`worker_runtime`、`autonomous_runner`、`mcp_handlers/rpc_server`（仅未捕获异常，排除 `-32601/-32602/-32700`）、`webui/dispatcher`（排除用户主动 stop）、`supervisor/systemic_failure` 以及 `cli.py` 自愈重试失败共 6+1 关键路径接入 fail-open 主动上报。

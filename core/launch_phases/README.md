@@ -69,7 +69,7 @@ flowchart TD
 | `finding_settlement.py` | Finding 最终结算逻辑，将有效 Finding 沉淀至状态账本 | `settle_findings_to_ledger` |
 | `findings_adjudication.py` | 攻防结果仲裁中心，执行双重验证并防范虚假自洽通过 | `adjudicate_findings` |
 | `findings_snapshot.py` | 阶段性缺陷快照持久化与脏状态版本管理 | `create_findings_snapshot` |
-| `git_state.py` | 验收收据使用的只读 Git 基线快照：解析工作树改动路径并计算摘要，不写入 Git 状态，哈希脏文件时不跟随符号链接 | `capture_git_state`, `parse_porcelain_paths`, `worktree_digest` |
+| `git_state.py` | 只读 Git 快照与 Tag/时间窗变更影响面审计：防 `-` ref 注入、`-c core.quotepath=false` 与 `impacted_units` 映射 | `capture_git_state`, `collect_history_impact`, `parse_porcelain_paths`, `worktree_digest` |
 | `INTERFACE.md` | 生命周期内部组件间解耦契约定义文档 | 阶段间类型签名与事件规范 |
 | `judge_phase.py` | Judge 阶段调度，调起 Judge Agent 审查 Worker 提交证据 | `run_judge_phase` |
 | `judge_relay.py` | 云端判读中继：出网视图、上传与重试、模型校准、回执流水与预算记账 | `main` |
@@ -93,7 +93,7 @@ flowchart TD
 | `SPEC.md` | 生命周期规范设计与状态迁移状态机真理文档 | 阶段规范与失败处理契约 |
 | `startup_gates.py` | 启动前置安全门禁（文件树白名单、脏工作区检查、权限拦截） | `verify_startup_gates` |
 | `startup_interaction.py` | 交互式问答决策引擎，根据终端能力与配置解析交互模式 | `resolve_startup_interaction` |
-| `verify_loop.py` | 独立验证员盲审输入包构造、Anti-Gaming 校验与报错驱动 PoC 自纠错闭环 | `build_verify_bundle`, `execute_verify_attempt`, `run_verification_loop` |
+| `verify_loop.py` | 独立验证员盲审输入包构造、Anti-Gaming 校验与超长脚本落盘执行 PoC 自纠错闭环 | `build_verify_bundle`, `execute_verify_attempt`, `run_verification_loop` |
 | `startup_version_gate.py` | 版本硬门禁校验器，确保运行时版本与仓库基线一致绝不漂移 | `assert_version_integrity` |
 | `supervisor_bridge.py` | Supervisor 模块间解耦桥接层，提供轻量化调用门面 | `SupervisorBridge` |
 | `supervisor_coverage.py` | 覆盖率生命周期继承器，支持空闲历史会话继承与动态分发 | `SupervisorCoverageSync` |

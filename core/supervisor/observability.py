@@ -220,4 +220,65 @@ def build_parallel_gate_snapshot(
     return result
 
 
-__all__ = ["build_decision_snapshot", "build_parallel_gate_snapshot"]
+def fold_cold_coverage(
+    coverage: Mapping[str, str],
+    *,
+    active_limit: int = 200,
+) -> dict[str, object]:
+    """Fold large-repo coverage maps into bounded active units + directory summary groups.
+
+    Active/non-terminal units are prioritized up to ``active_limit``; remaining and
+    terminal units are folded deterministically by parent path prefix so 700k-LoC
+    prompts/dashboards stay compact while preserving exact totals and revival keys.
+    """
+    summary = summarize_coverage(coverage)
+    items = sorted((str(k), str(v)) for k, v in (coverage or {}).items())
+    if len(items) <= active_limit:
+        return {
+            **summary,
+            "folded": False,
+            "active_units": dict(items),
+            "folded_groups": {},
+            "folded_count": 0,
+        }
+
+    terminal_states = {"covered", "not_applicable", "removed", "superseded"}
+    active_pairs = [(u, st) for u, st in items if st not in terminal_states]
+    terminal_pairs = [(u, st) for u, st in items if st in terminal_states]
+
+    kept_pairs = active_pairs[:active_limit]
+    overflow_pairs = active_pairs[active_limit:] + terminal_pairs
+    folded_groups: dict[str, dict[str, object]] = {}
+    for unit_id, status in overflow_pairs:
+        scope = unit_id.split("::", 1)[0]
+        parts = [p for p in scope.split("/") if p]
+        group_key = "/".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else "ROOT")
+        bucket = folded_groups.setdefault(
+            group_key,
+            {"total": 0, "states": {}, "sample_units": [], "unit_ids": []},
+        )
+        bucket["total"] = int(bucket["total"]) + 1  # type: ignore[arg-type]
+        states = bucket["states"]  # type: ignore[assignment]
+        states[status] = int(states.get(status, 0)) + 1
+        samples = bucket["sample_units"]  # type: ignore[assignment]
+        if len(samples) < 5:
+            samples.append(unit_id)
+        unit_ids = bucket["unit_ids"]  # type: ignore[assignment]
+        unit_ids.append(unit_id)
+
+    return {
+        **summary,
+        "folded": True,
+        "active_units": dict(kept_pairs),
+        "folded_groups": {k: folded_groups[k] for k in sorted(folded_groups)},
+        "folded_count": len(overflow_pairs),
+    }
+
+
+__all__ = [
+    "build_decision_snapshot",
+    "build_parallel_gate_snapshot",
+    "fold_cold_coverage",
+    "read_persisted_progress",
+    "summarize_coverage",
+]

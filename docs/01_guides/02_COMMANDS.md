@@ -674,6 +674,8 @@ BUGX_TELEMETRY_ENABLED=0 bugx telemetry flush  # 只影响当前进程
 | key | 允许值 |
 |---|---|
 | telemetry.data_sharing | true / false |
+| telemetry.auto_report_crashes | true / false（CLI 崩溃与 AI 运行报错自动脱敏上报开关，需同时开启 `telemetry.data_sharing` 且未设 `BUGX_NO_AUTO_REPORT=1`） |
+| telemetry.error_redaction_level | minimal / strict（错误与崩溃上报脱敏强度；默认 `minimal` 仅屏蔽密钥与 `env`/`headers` 同时保留故障上下文与 Token/用量统计，兼容旧值 `balanced` 映射为 `minimal`；`strict` 遮蔽所有代码块、Prompt 与家目录路径） |
 | cloud.sync_detail_mode | full / summary |
 | cloud.sensitive_policy | block / redact / allow |
 | cloud.sync_scope_default | all / project / global |
@@ -932,11 +934,11 @@ verify 的 max-mutants 默认 30、timeout 默认 2.0 秒；mutate 也默认 max
 - **主要作用**：当 BugX 执行遇到偶发异常、模型解析失败或流程阻断时，一键从 `.bugx/sessions/` 中智能捕获最近一次错误会话现场、运行环境元数据与核心错误日志切片，脱敏后打包上传至服务端便于排查。
 - `--session`：显式指定上报的会话 ID；省略时自动探测最近发生异常的会话。
 - `--dry-run`：仅在本地构建脱敏后的诊断数据包并终端展示元数据与脱敏摘要，不发起实际网络请求。
-- `--mask-source`：将所有会话上下文中出现的源码片段强制替换为 `[SOURCE_CODE_REDACTED]`。
+- `--mask-source`：强制按 `strict` 档遮蔽，将所有会话上下文中出现的围栏代码块一律替换为 `[SOURCE_CODE_REDACTED]` 并裁剪 Prompt/输出尾部与用户家目录（默认按 `minimal` / `telemetry.error_redaction_level` 仅屏蔽密钥凭据同时保留完整上下文与 Token 用量）。
 - `--anonymous`：以完全匿名形式提交，自动隐去设备指纹、机器名与账号标识。
 - `--no-logs`：不附带 `.bugx/logs/` 日志切片。
 - `--yes` / `-y`：在非交互或脚本执行时直接确认上传，跳过交互式 TTY 确认提示。
-- **三级隐私脱敏防护**：系统在打包前严格执行三级脱敏，自动匹配并哈希/掩码消除 AI API Key、Bearer Token、DSN 密码与本地敏感路径，防止用户敏感凭据外泄。
+- **可控隐私脱敏防护**：系统自动匹配并掩码消除 AI API Key（保留字段名如 `api_key=` 与无熵英文错误状态枚举）、Bearer Token、DSN 密码及 Unix/Windows 本机家目录路径，防止凭据与业务源码外泄同时保障服务端可排查。
 
 ### 12.4 advisory
 

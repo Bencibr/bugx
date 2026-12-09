@@ -23,6 +23,9 @@ from pathlib import Path
 CONFIG_ENV = "BUGX_CLOUD_CONFIG"
 TELEMETRY_ENABLED_ENV = "BUGX_TELEMETRY_ENABLED"
 AUTO_REPORT_DISABLED_ENV = "BUGX_NO_AUTO_REPORT"
+ERROR_REDACTION_ENV = "BUGX_ERROR_REDACTION"
+ERROR_REDACTION_LEVELS = ("minimal", "strict")
+DEFAULT_ERROR_REDACTION_LEVEL = "minimal"
 CAMPAIGN_GRAPH_SYNC_ENV = "BUGX_CAMPAIGN_GRAPH_SYNC"
 CAMPAIGN_SKELETON_CACHE_ENV = "BUGX_CAMPAIGN_SKELETON_CACHE"
 DEFAULT_TELEMETRY_ENABLED = True
@@ -125,6 +128,51 @@ def auto_report_enabled() -> bool:
         if isinstance(telemetry, dict) and telemetry.get("auto_report_crashes") is False:
             return False
     return True
+
+
+def _normalize_error_redaction_level(raw: object) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip().lower()
+    if val in {"minimal", "min", "commercial", "balanced", "standard", "diagnostic", "off"}:
+        return "minimal"
+    if val in {"strict", "paranoid", "max"}:
+        return "strict"
+    return None
+
+
+def error_redaction_level(
+    explicit: str | None = None, *, mask_source: bool = False,
+) -> str:
+    """Resolve diagnostic error/crash redaction intensity (``minimal`` or ``strict``).
+
+    ``minimal`` (default) masks only genuine secret credentials (API keys, Bearer
+    tokens, JWTs, PEM private keys, DSN passwords, auth keys, env/headers) while
+    preserving full prompts, AI outputs, code snippets, real file paths, error
+    codes, session IDs, and all token/usage statistics for commercial debugging.
+    ``strict`` masks source code blocks, prompts, outputs, and user paths.
+    Unknown explicit/env values fail safe to ``strict``.
+    """
+    if mask_source:
+        return "strict"
+    if explicit is not None:
+        normalized = _normalize_error_redaction_level(explicit)
+        return normalized or "strict"
+    raw_env = os.environ.get(ERROR_REDACTION_ENV)
+    if raw_env is not None and raw_env.strip():
+        normalized = _normalize_error_redaction_level(raw_env)
+        return normalized or "strict"
+    path = config_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return DEFAULT_ERROR_REDACTION_LEVEL
+    if isinstance(data, dict):
+        telemetry = data.get("telemetry")
+        if isinstance(telemetry, dict) and "error_redaction_level" in telemetry:
+            normalized = _normalize_error_redaction_level(telemetry.get("error_redaction_level"))
+            return normalized or "strict"
+    return DEFAULT_ERROR_REDACTION_LEVEL
 
 
 def revoked_summary(scopes: set[str] | list[str] | None) -> dict:

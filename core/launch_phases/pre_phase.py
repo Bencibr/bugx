@@ -130,6 +130,8 @@ def _spawn_session_watchdog(root: Path) -> None:
         return
     log_path = root / ".bugx" / "logs" / "watchdog.log"
     try:
+        from core.infra.process_tree import popen_group_kwargs
+
         log_path.parent.mkdir(parents=True, exist_ok=True)
         with open(log_path, "ab") as handle:
             subprocess.Popen(
@@ -138,8 +140,7 @@ def _spawn_session_watchdog(root: Path) -> None:
                 stdin=subprocess.DEVNULL,
                 stdout=handle,
                 stderr=subprocess.STDOUT,
-                start_new_session=True,
-                close_fds=True,
+                **popen_group_kwargs(detached=True),
             )
     except Exception as exc:  # noqa: BLE001 - 看门狗绝不可阻断 pre
         print(
@@ -839,8 +840,9 @@ def _capacity_forecast_warnings(supervisor_state: dict) -> list[str]:
         f"（单耗时中位数 {per_unit_s:.0f}s{sample_note} × 并发 {conc_f:.0f} × 有效吞吐 {effective_ratio:.2f}"
         f" / wall {wall_f:.0f}s；样本 {sample_count} 个）",
         f"  [pre] ⚠ 按当前预算本 run 大概率以 INCOMPLETE 收口；全覆盖需 wall≈{need_wall:.0f}s"
-        f" 或 max_concurrency≈{need_conc:.1f}。接受诚实的不完整收口时，"
-        "post 显式加 --allow-incomplete（详见 --help）。",
+        f" 或 max_concurrency≈{need_conc:.1f}。大型仓库建议使用 --subpath / .bugxignore /"
+        " BUGX_DISCOVERY_GRANULARITY=auto|files / bugx campaign 分域协同；"
+        "接受诚实的不完整收口时，post 显式加 --allow-incomplete（详见 --help）。",
     ]
 
 

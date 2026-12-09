@@ -490,7 +490,7 @@ def provision_targeted_mcp_runtime(root: Path, selected: set[str]) -> set[str]:
     ]
     try:
         result = subprocess.run(
-            command, cwd=root, capture_output=True, text=True, check=False,
+            command, cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -646,7 +646,7 @@ def _run_external(
     """Run a host utility with explicit success/empty/failure states."""
     try:
         result = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout, check=False,
+            argv, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"{argv[0]} 无法执行: {exc}"
@@ -784,6 +784,8 @@ def _windows_project_mcp_processes(
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=6,
             check=False,
             creationflags=creationflags,
@@ -881,7 +883,7 @@ def _live_pids() -> set[int] | None:
                     "powershell", "-NoProfile", "-NonInteractive", "-Command",
                     "Get-CimInstance Win32_Process | ForEach-Object { $_.ProcessId }",
                 ],
-                capture_output=True, text=True, timeout=5, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
                 creationflags=creationflags,
             )
             if res.returncode != 0:

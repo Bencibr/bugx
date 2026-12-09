@@ -67,7 +67,7 @@ def _running_zcode_markers() -> tuple[Path, ...]:
         try:
             result = subprocess.run(
                 [command, "-NoProfile", "-NonInteractive", "-Command", query],
-                capture_output=True, text=True, timeout=2, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return ()
@@ -417,7 +417,7 @@ def _msix_openai_location() -> Path | None:
         result = subprocess.run(
             ["powershell", "-NoProfile", "-Command",
              "(Get-AppxPackage -Name 'OpenAI.Codex').InstallLocation"],
-            capture_output=True, text=True, check=False, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=15,
         )
         candidate = (result.stdout or "").strip()
         if result.returncode == 0 and candidate:
@@ -854,7 +854,7 @@ def workbuddy_cli_venv_version(venv_path: Path | None = None) -> str | None:
     if bugx_bin.is_file():
         try:
             import subprocess
-            res = subprocess.run([str(bugx_bin), "--version"], capture_output=True, text=True, timeout=5)
+            res = subprocess.run([str(bugx_bin), "--version"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
             if res.returncode == 0:
                 parts = res.stdout.strip().split()
                 if len(parts) >= 2:
@@ -938,7 +938,7 @@ def _running_workbuddy_markers() -> tuple[Path, ...]:
         try:
             result = subprocess.run(
                 [command, "-NoProfile", "-NonInteractive", "-Command", query],
-                capture_output=True, text=True, timeout=2, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return ()
@@ -948,7 +948,7 @@ def _running_workbuddy_markers() -> tuple[Path, ...]:
         try:
             result = subprocess.run(
                 ["ps", "-axo", "command="],
-                capture_output=True, text=True, timeout=2, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return ()
@@ -1010,7 +1010,7 @@ def _running_funide_markers() -> tuple[Path, ...]:
         try:
             result = subprocess.run(
                 [command, "-NoProfile", "-NonInteractive", "-Command", query],
-                capture_output=True, text=True, timeout=2, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return ()
@@ -1020,7 +1020,7 @@ def _running_funide_markers() -> tuple[Path, ...]:
         try:
             result = subprocess.run(
                 ["ps", "-axo", "command="],
-                capture_output=True, text=True, timeout=2, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
             )
         except (OSError, subprocess.SubprocessError):
             return ()
@@ -1727,12 +1727,12 @@ def _is_catpaw_running() -> bool:
         if platform.system() == "Windows":
             proc = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq CatPawAI.exe"],
-                capture_output=True, text=True, timeout=2, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
             )
             return "CatPawAI.exe" in (proc.stdout or "")
         proc = subprocess.run(
             ["pgrep", "-x", "CatPawAI"],
-            capture_output=True, text=True, timeout=2, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
         )
         return proc.returncode == 0
     except Exception:

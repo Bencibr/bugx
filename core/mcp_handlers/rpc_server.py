@@ -422,6 +422,25 @@ def serve(
                     exception_type=type(exc).__name__, exc_info=True,
                     **request_fields,
                 )
+            try:
+                from core.cloud_sync.issue_uploader import auto_report_ai_error
+                req_method = request.get("method") if isinstance(request, dict) else "invalid"
+                auto_report_ai_error(
+                    component="mcp_server",
+                    error_kind=type(exc).__name__,
+                    message=str(exc),
+                    exc=exc,
+                    project_root=service.root,
+                    command=tool_name or str(req_method),
+                    extra_context={
+                        "role": service.role,
+                        "method": req_method,
+                        "tool_name": tool_name,
+                    },
+                    async_upload=True,
+                )
+            except Exception:
+                pass
     flush_tools_list_batch("connection_closed")
     try:
         from core.cloud_sync.campaign_client import is_campaign_enabled, resolve_active_state_path

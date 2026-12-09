@@ -25,8 +25,21 @@ SENSITIVE_WORDS = (
     "private_key", "credential", "cookie", "session",
 )
 _SENSITIVE_KEY = re.compile(
-    r"(?i)(?:password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie)"
+    r"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?key|private[_-]?key|credential|cookie|(?:access|refresh|auth|bearer|id|api|oauth|secret|session|csrf|xsrf|bot|client|personal[_-]?access|user|device)[_-]?token)"
 )
+
+
+def _is_sensitive_key_value(key: Any, value: Any) -> bool:
+    """敏感键判定：保留 token 用量/计数/会计字段及纯数字 `token`，仅拦截真实认证令牌键。"""
+    key_str = str(key).strip()
+    if _SENSITIVE_KEY.search(key_str):
+        return True
+    if key_str.lower() == "token":
+        if isinstance(value, str):
+            stripped = value.strip()
+            return bool(stripped) and not stripped.isdigit()
+        return False
+    return False
 _TOKEN_PATTERNS = (
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
     re.compile(r"\bsk-[A-Za-z0-9_-]{8,}"),
@@ -44,7 +57,7 @@ def redact_headers(headers: Mapping[str, Any] | None) -> dict[str, str]:
     result: dict[str, str] = {}
     for name, value in dict(headers or {}).items():
         text = str(value)
-        if str(name).strip().lower() in SENSITIVE_HEADERS or _SENSITIVE_KEY.search(str(name)):
+        if str(name).strip().lower() in SENSITIVE_HEADERS or _is_sensitive_key_value(name, value):
             result[str(name)] = REDACTED
         else:
             result[str(name)] = redact_text(text)
@@ -62,7 +75,7 @@ def redact_url(url: str) -> str:
         netloc = f"{netloc}:{parsed.port}"
     pairs = []
     for key, value in parse_qsl(parsed.query, keep_blank_values=True):
-        pairs.append((key, REDACTED if _SENSITIVE_KEY.search(key) else redact_text(value)))
+        pairs.append((key, REDACTED if _is_sensitive_key_value(key, value) else redact_text(value)))
     return urlunsplit((parsed.scheme, netloc, redact_text(parsed.path), urlencode(pairs), ""))
 
 
@@ -80,7 +93,7 @@ def redact_json(value: Any, *, depth: int = 0) -> Any:
         return REDACTED
     if isinstance(value, dict):
         return {
-            str(key): (REDACTED if _SENSITIVE_KEY.search(str(key)) else redact_json(item, depth=depth + 1))
+            str(key): (REDACTED if _is_sensitive_key_value(key, item) else redact_json(item, depth=depth + 1))
             for key, item in value.items()
         }
     if isinstance(value, list):

@@ -384,51 +384,20 @@ class _OutputCollector:
 
 
 def terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
-    if os.name == "nt":
-        try:
-            process.send_signal(getattr(subprocess, "CTRL_BREAK_EVENT", 1))
-        except (OSError, ValueError):
-            pass
-        try:
-            process.terminate()
-        except OSError:
-            pass
-        try:
-            process.wait(timeout=1)
-        except subprocess.TimeoutExpired:
-            try:
-                process.kill()
-            except OSError:
-                pass
-        return
-    try:
-        os.killpg(process.pid, signal.SIGTERM)
-    except (OSError, ProcessLookupError):
-        try:
-            process.terminate()
-        except OSError:
-            pass
-    try:
-        process.wait(timeout=1)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except (OSError, ProcessLookupError):
-            try:
-                process.kill()
-            except OSError:
-                pass
+    from core.infra.process_tree import terminate_process_tree as _shared_kill_tree
+
+    _shared_kill_tree(getattr(process, "pid", None), proc=process, grace_seconds=1.0)
 
 
 def _run_bounded(command: list[str], cwd: Path, env: dict[str, str], timeout: float,
                  output_limit: int) -> tuple[int, bool, bytes, dict, bytes, dict]:
-    creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if os.name == "nt" else 0
+    from core.infra.process_tree import popen_group_kwargs
+
     try:
         process = subprocess.Popen(
             command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            start_new_session=os.name != "nt", creationflags=creationflags,
-            close_fds=os.name != "nt",
+            **popen_group_kwargs(),
         )
     except OSError as exc:
         data = str(exc).encode("utf-8", errors="replace")

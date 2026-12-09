@@ -125,9 +125,9 @@ def build_work_order(payload: dict, *, root: Path,
         # ``__package__`` 为空时 ImportError，门禁于是**恒失败**，
         # 把每一次本来成功的修复都判成 `unfixed`（"跑不动的门禁等于没有门禁"）。
         "regression_commands": [
-            ["python3", "-m", "core.runtime.scenario_eval",
+            [sys.executable or "python", "-m", "core.runtime.scenario_eval",
              "--level", "L7", "--json"],
-            ["python3", "-m", "core.repair.l7_selfcheck"],
+            [sys.executable or "python", "-m", "core.repair.l7_selfcheck"],
         ],
         "verification_required": (
             "修复必须同时满足："

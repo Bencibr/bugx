@@ -491,6 +491,8 @@ def _bugx_cli_paths() -> list[Path]:
                         ["pyenv", "which", candidate.name],
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=1.0,
                     )
                     if res.returncode == 0 and res.stdout.strip():
@@ -539,6 +541,8 @@ def _inspect_cli_entry(path: Path) -> dict[str, Any]:
             [str(path), "--version"],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=1.5,
         )
         if proc.returncode == 0:
@@ -728,7 +732,7 @@ def _check_nested_worktrees_hygiene(root: Path) -> tuple[bool, str]:
     try:
         result = subprocess.run(
             ["git", "worktree", "list", "--porcelain"],
-            cwd=str(root), capture_output=True, text=True, check=False, timeout=2,
+            cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=2,
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"无法读取 Git linked worktree：{exc}"
@@ -970,7 +974,7 @@ def _lesson_ledger_check_row(root: Path, lesson_json: Path) -> tuple[bool, str]:
         result = subprocess.run(
             [sys.executable, str(_script(root, "lesson_ledger.py")),
              "validate", "--ledger", str(lesson_json), "--json"],
-            cwd=root, capture_output=True, text=True, check=False, timeout=30,
+            cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=30,
             env=_python_environment(),
         )
         lesson_ready = result.returncode == 0
@@ -1232,7 +1236,7 @@ def _global_lesson_ledger_check_row(root: Path, layout: Any) -> tuple[bool, str]
         result = subprocess.run(
             [sys.executable, str(_script(root, "lesson_ledger.py")),
              "validate", "--ledger", str(global_seed), "--json"],
-            cwd=root, capture_output=True, text=True, check=False, timeout=30,
+            cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=30,
             env=_python_environment(),
         )
         global_ok = result.returncode == 0
@@ -1271,7 +1275,7 @@ def _codebase_memory_check_row(root: Path, *, check_project_index: bool = True) 
                 cmd.append("--installation-only")
             cbm_result = subprocess.run(
                 cmd,
-                cwd=root, capture_output=True, text=True, check=False, timeout=60,
+                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=60,
                 env=_python_environment(),
             )
             cbm = json.loads(cbm_result.stdout)
@@ -1307,7 +1311,7 @@ def _efficiency_tools_check_row(root: Path, *, strict: bool = False) -> tuple[bo
             efficiency_result = subprocess.run(
                 [sys.executable, str(_script(root, "efficiency_probe.py")),
                  "status", "--root", str(root), "--json"],
-                cwd=root, capture_output=True, text=True, check=False, timeout=45,
+                cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=45,
                 env=_python_environment(),
             )
             efficiency = json.loads(efficiency_result.stdout)
@@ -1346,7 +1350,7 @@ def _ui_env_check_row(root: Path, ui_script: Path, *, strict: bool = False) -> t
     try:
         ui_res = subprocess.run(
             [sys.executable, str(ui_script), "status"],
-            cwd=root, capture_output=True, text=True, check=False, timeout=30,
+            cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=30,
             env=_python_environment(),
         )
         if ui_res.returncode == 0:

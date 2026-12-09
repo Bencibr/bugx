@@ -483,18 +483,17 @@ def _tree_fingerprint(root: Path, *, limit: int = 4000) -> dict[str, str]:
     按路径排序截断——截断只会降低检测灵敏度，不会制造误报。
     """
     import hashlib
+    from core.infra.fs_walk import walk_filtered
+
     result: dict[str, str] = {}
-    count = 0
-    for path in sorted(root.rglob("*")):
-        if len(result) >= limit or count > limit * 4:
-            break
-        count += 1
-        if not path.is_file() or path.is_symlink():
-            continue
-        if _FINGERPRINT_SKIP & set(path.relative_to(root).parts):
-            continue
-        if path.suffix not in _FINGERPRINT_EXTS:
-            continue
+    for path in walk_filtered(
+        root,
+        extensions=_FINGERPRINT_EXTS,
+        skip_dirs=_FINGERPRINT_SKIP,
+        follow_symlinks=False,
+        max_files=limit,
+        sort_entries=True,
+    ):
         try:
             result[str(path.relative_to(root))] = hashlib.sha256(
                 path.read_bytes()
@@ -838,8 +837,8 @@ def _ensure_scratch_git(tree: Path) -> None:
     try:
         subprocess.run(
             ["git", "init", "--quiet", "--initial-branch", "scratch"],
-            cwd=str(tree), capture_output=True, text=True, timeout=30,
-            check=False,
+            cwd=str(tree), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30, check=False,
         )
     except (OSError, subprocess.SubprocessError):
         pass
@@ -847,14 +846,12 @@ def _ensure_scratch_git(tree: Path) -> None:
 
 def _changed_files(original: Path, candidate: Path) -> list[str]:
     """比对两棵树，返回内容不同的相对路径。"""
+    from core.infra.fs_walk import walk_filtered
+
     changed: list[str] = []
-    skip = {".git", "__pycache__", ".bugx", "dist", "build", "node_modules"}
-    for path in candidate.rglob("*"):
-        if not path.is_file():
-            continue
+    skip = frozenset({".git", "__pycache__", ".bugx", "dist", "build", "node_modules"})
+    for path in walk_filtered(candidate, skip_dirs=skip, follow_symlinks=False, sort_entries=True):
         rel = path.relative_to(candidate)
-        if any(part in skip for part in rel.parts):
-            continue
         target = original / rel
         if not target.is_file():
             changed.append(str(rel))

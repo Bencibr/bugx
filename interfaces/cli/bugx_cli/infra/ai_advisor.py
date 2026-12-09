@@ -347,6 +347,7 @@ class CommandIntentArbitrator:
 
             res = subprocess.run(
                 cmd, cwd=self.root, capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
                 timeout=10, env=child_env, check=False,
             )
             raw_out = (res.stdout or "").strip()
@@ -686,6 +687,7 @@ class DiagnosticAIArbitrator:
             try:
                 res = subprocess.run(
                     cmd, cwd=self.root, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
                     timeout=12, env=child_env, check=False,
                 )
             finally:

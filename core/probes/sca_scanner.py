@@ -206,6 +206,8 @@ class SCAScanner:
             ("go.mod", self._parse_go_mod),
             ("package.json", self._parse_package_json),
             ("pom.xml", self._parse_pom_xml),
+            ("build.gradle", self._parse_gradle_deps),
+            ("build.gradle.kts", self._parse_gradle_deps),
             ("requirements.txt", self._parse_requirements_txt),
             ("composer.json", self._parse_composer_json),
             ("pubspec.yaml", self._parse_pubspec_yaml),
@@ -446,6 +448,28 @@ class SCAScanner:
                         deps.append({"ecosystem": "maven", "package": pkg, "version": v_text, "evidence": f"<artifactId>{a_text}</artifactId><version>{v_text}</version>"})
         except Exception:
             pass
+        return deps
+
+    def _parse_gradle_deps(self, content: str) -> list[dict[str, Any]]:
+        deps: list[dict[str, Any]] = []
+        pattern = re.compile(
+            r"""(?:implementation|api|compileOnly|runtimeOnly|testImplementation|classpath)\s*\(?\s*["']([^:"']+):([^:"']+):([^"':\s]+)["']""",
+        )
+        for lineno, line in enumerate(content.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped or stripped.startswith("//"):
+                continue
+            for match in pattern.finditer(stripped):
+                group_id, artifact_id, ver = match.group(1), match.group(2), match.group(3)
+                if ver.startswith("$"):
+                    continue
+                deps.append({
+                    "ecosystem": "gradle",
+                    "package": f"{group_id}:{artifact_id}",
+                    "version": ver,
+                    "line": lineno,
+                    "evidence": match.group(0),
+                })
         return deps
 
     def _parse_requirements_txt(self, content: str) -> list[dict[str, Any]]:

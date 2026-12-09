@@ -2,9 +2,9 @@
 title: BugX AI Host and Worker Reference
 audience: AI hosts and native agents
 status: DOCUMENTATION_UNVERIFIED
-version: 0.1.22
+version: 0.1.23
 protocol: MCP 2024-11-05
-server: bugx-supervisor 0.1.22
+server: bugx-supervisor 0.1.23
 last-verified: 2026-12-08
 ---
 
@@ -373,7 +373,7 @@ report source 语义：
 
     protocolVersion: 2024-11-05
     serverName: bugx-supervisor
-    serverVersion: 0.1.22
+    serverVersion: 0.1.23
     hostHeartbeatIntervalSeconds: 5.0
     transport: local stdio
 
@@ -953,7 +953,7 @@ AI 不得猜测 data sharing consent、report policy、tooling choice、repair s
 | judge relay | `bugx engine judge --relay` / `--calibrate` | 判读包出网视图：源码切片、依赖切片与探针输出，已剥离 `_claim` 并把本机路径换成占位符 | 独立三态同意 `judge.source_egress`（默认禁止），设备策略硬禁止优先 | 单向 POST `/api/v1/agent/judge/relay`，服务端转给第三方模型；每 IP 每分钟 15 次 | 裁决文件、回执流水 `relay-receipts.jsonl`、返回码 |
 | diagnostic report | `bugx cloud log-report` | 诊断日志尾部；default 256 KB，handler clamp 1..1024；device/version/kind/payload | 当前 root；kind default `cli-diagnostics` | 单向 POST，需 auth/配额；日志可能含路径和上下文 | 上传前审查 + bytes/lines、网络结果、退出码 |
 | lesson feedback | `bugx cloud feedback` | 本地 feedback 的 lesson_id/outcome，最多 100，附可选 run/project | 当前项目/lifecycle filter | `--dry-run` 无网络；非 dry-run 单向 POST | dry-run 预览或 updated/missing、网络结果、退出码 |
-| issue/crash reporting | `bugx feedback` / `bugx issue report` / 顶层未捕获异常自动诊断 | 异常堆栈、环境上下文、会话脱敏摘要、近 50 行日志（自动上报强制 mask_source=True 并执行 24h 指纹频控与本地 Outbox 兜底落盘） | project/global；支持 `--attach <fingerprint>` 补充说明 | 单向 POST `/api/v1/agent/issues`；自动上报受 `auto_report_enabled` 门禁与 `BUGX_NO_AUTO_REPORT=1` 约束 | 终端打印工单指纹/编号；离线落盘至 `~/.bugx/cache/crashes/` 并在次启动 Flush |
+| issue/crash reporting | `bugx feedback` / `bugx issue report` / 顶层未捕获异常及 AI 运行报错自动诊断 | 异常堆栈、环境上下文、会话与近 30 天用量 `usage_summary`、近 120~200 行日志与 `redaction_level`（默认 `minimal`：仅遮蔽真实密钥与 `env`/`headers`，保留 Prompt/输出/代码/真实路径/错误码/`session_id`/全量 Token 用量；传 `--mask-source` 或设 `strict` 则全遮蔽源码/Prompt/路径，24h 指纹去重 + 本地 Outbox 兜底） | project/global；支持 `--attach <fingerprint>` 补充说明 | 单向 POST `/api/v1/agent/issues`；自动上报受 `auto_report_enabled` 门禁与 `BUGX_NO_AUTO_REPORT=1` 约束 | 终端打印工单指纹/编号；离线落盘至 `~/.bugx/cache/crashes/` 并在次启动 Flush |
 | bundle | `cloud export|upload` | export 生成的指定 V2 JSON bundle | export default project/full；upload 以输入 bundle scope 为准 | export 本地原子写；upload 网络并采用 snapshot、强制 baseline pull | bundle SHA-256 + snapshot_id/version + upload 后 status |
 
 知识同步的 `detail-mode=summary` 只是删除部分 pattern/incident 详情，不能当作“无业务内容”或“无敏感数据”。`sensitive_policy` 的值是 `block|redact|allow`；配置缺失时实现缺省 `redact`，`allow` 须显式设置。非 `allow` 策略的出网决策摘要在 `~/.bugx/logs/sync-policy-audit.jsonl`。
@@ -1060,3 +1060,38 @@ cloud dead-letter list --scope all --json
   MiniMax `.mcp.json`）供后续会话自动挂载，并在当前会话直接通过 `<BUGX_CMD>` CLI 完成任务。
 - `bugx doctor` 对 kimi/minimax 的检查 = 插件包完整性 + 项目级 MCP 容器逐条匹配；
   home scope（root == `$HOME`）不做项目 MCP 断言。
+
+## 15. 大型仓库缩放、Windows 跨平台原语与 Artex 增强契约（DOC-024）
+
+### Layer 0 原语与缩放开关
+
+- **路径、遍历与进程树 SSOT**：新建/重构遍历逻辑必须优先复用 `core/infra/fs_walk.py`（`walk_filtered`、`count_filtered_files`、`same_normalized_path`、`default_python_executable`、`text_subprocess_kwargs`、`reconfigure_stdio_utf8`）与 `core/infra/process_tree.py`（`popen_group_kwargs`、`terminate_process_tree`、`parent_pid`、`pid_command_line`）；严禁再裸写无剪枝 `root.rglob("*")`、`os.killpg` 或硬编码 `"python3"`。
+- **70w LoC 相关环境变量与默认值**：
+  - `PROBE_TIMEOUT_MAX_SECONDS = 600.0` / `CLI_TIMEOUT_MAX_SECONDS = 600`（`probe_registry` / `codebase_memory_probe` 按裁剪后文件数线性放大）；
+  - `BUGX_SAST_MAX_FILES`：覆盖单趟 `sast_probe` 默认文件上限，触发裁剪时结果显式设置 `"truncated": True`；
+  - `BUGX_MAX_SEED_GRAPH_UNITS`（默认 `256`）：控制 `attack_graph_store.seed_from_units` 活跃种子上限，其余单元折叠入 `graph.meta["cold_units"]`，可通过 `unfold_cold_units(graph, prefix)` 按前缀展开；
+  - `observability.fold_cold_coverage(coverage, active_limit=200)`：为 Prompt/看板折叠已覆盖叶子单元同时保留 exact totals。
+
+### Windows 跨平台硬约定
+
+- 所有文本型 `subprocess.run` / `Popen` 统一显式设置 `encoding="utf-8", errors="replace"`；CLI `main()` 入口早期重配 stdio UTF-8。
+- `worker_execution.run_bounded` 在非 POSIX 下通过 `thread_pipe_capture` 强制守卫 `max_output_bytes`，进程清理走 `taskkill /PID <pid> /T /F`。
+- `secure_atomic._write_path` 仅在 `os.name == "nt"` 且 `winerror in (5, 32)` 时有界退避重试；>8192 字符 inline 验证脚本自动转受限 `.py` 文件执行并负责 `finally` 清理；缺失 `bash` 不抛未捕获异常。
+
+### Artex 借鉴接口（仅候选/辅助，不替代验证门）
+
+| 能力 | 入口模块 / 接口 | 核心约束 |
+| :--- | :--- | :--- |
+| 6 档权限矩阵与路由分母 | `coverage_discovery.classify_endpoint_permission` · `contract_discovery.reconcile_route_coverage` · `bugx_contract_scan(include_route_reconciliation=True)` | `PERMISSION_TIERS`（6 档）；错配候选置信度 `<= 0.55`，不是 Finding |
+| Java 按需 JAR 类索引与反编译 | `core/probes/java_deps_probe.py`（`check`/`index`/`search`/`decompile`） · `BUGX_M2_REPOSITORY` · `BUGX_DECOMPILER_JAR` | 严禁全盘扫 `~/.m2`，仅读显式声明 GAV / 项目 JAR 中央目录；缺工具降级不阻塞 |
+| Git 提交窗与 Tag Diff | `core/launch_phases/git_state.collect_history_impact` | 只读 `--` 边界；拒绝 `-` 开头 ref（防 flag injection）；输出 `high_risk_changes` 与 `impacted_units` |
+| 静态重测模板与 `/btw` 旁路 | `contract_discovery.build_retest_packet_templates` · `finding_report.attach_retest_packets` · WebUI `POST /btw` | 报文标记 `static_template_non_evidence` + 占位符；`/btw` 仅读快照，`resolve_confined_workspace` 防越界 |
+
+## 16. 200w+ LoC 专项扩容开关与 AI 运行报错脱敏上报契约（DOC-025）
+
+| 能力 / 开关 | 入口 / 环境变量 | 默认值与核心边界 |
+| :--- | :--- | :--- |
+| 2M+ LoC 探针与静态文件防护 | `PROBE_TIMEOUT_MAX_SECONDS` / `CLI_TIMEOUT_MAX_SECONDS` / `SOURCE_COUNT_CAP` / `BUGX_SAST_MAX_FILE_BYTES` | 超时最高 `1800s`；源码计数上限 `250_000`（截断标 `source_count_truncated=True`）；SAST 单文件上限 `2 MiB`，跳过记 `"file_too_large"` |
+| 有界缓存与图文件数上限 | `BUGX_SOURCE_CACHE_BYTES` / `BUGX_GRAPH_MAX_FILES` | `SourceContentCache` 默认 `32 MiB` LRU；`index_repository` 并发与 `audit_units` 共享 `_run_parallel_path_tasks`；超 `BUGX_GRAPH_MAX_FILES` 标 `complete=False, graph_truncated=True` |
+| 覆盖清单粒度自适应 | `BUGX_DISCOVERY_GRANULARITY` / `BUGX_AUTO_FILE_GRANULARITY_THRESHOLD` / `coverage.discovery_granularity` | `symbols \| files \| auto`（默认 `auto`，新清单源码 `>15000` 自动切为诚实 `discovery_mode="files"`，不篡改既有 `symbols` 清单） |
+| AI 运行报错最小脱敏与用量遥测开关 | `bugx config set telemetry.auto_report_crashes true\|false` · `telemetry.error_redaction_level minimal\|strict` · `BUGX_NO_AUTO_REPORT=1` · `BUGX_ERROR_REDACTION` · `issue_uploader.auto_report_ai_error` | 默认受 `telemetry.data_sharing` + `telemetry.auto_report_crashes` 双控；脱敏强度默认 `minimal`（仅去真实秘钥与 `env`/`headers`/`cookies`，保留 Prompt/输出/源码/真实路径/`session_id`、全量 Token 用量与 `usage_summary` 会话+30天累计使用概览；`strict`/`--mask-source` 全遮蔽，旧值 `balanced` 自动映射为 `minimal`）；24h 指纹 `ai-<10hex>` 去重、`Crash Outbox <= 50` 异步外发；`-32601/-32602/-32700`、用户 stop、预算停机零误报 |

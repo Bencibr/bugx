@@ -1,6 +1,6 @@
 # BugX Retrieval Engine (代码切片、拓扑与混合检索增强引擎)
 
-> **版本契约**: `0.1.22` | **所属分层**: `Layer 2: 分析、切片与探测引擎`
+> **版本契约**: `0.1.23` | **所属分层**: `Layer 2: 分析、切片与探测引擎`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 物理条目索引覆盖)
 
@@ -100,7 +100,7 @@ flowchart TD
 | `slice_normalizer.py` | 切片规范化器，去除注释冗余、规整缩进并对齐行号，降低 Token 开销 | `normalize_slice` |
 | `slice_spec.py` | 多语言切片规范规范定义（支持 Python, Go, C/C++, Java, JS/TS 等） | `SliceSpecification` |
 | `SPEC.md` | 检索系统架构规格书，详述 RRF 超参数、召回截断与去重设计 | 技术规格文档 |
-| `symbol_index.py` | AST 级工程符号提取器，构建全局函数、类与调用索引树 | `Symbol`, `SourceDiscoveryError` |
+| `symbol_index.py` | AST 级工程符号表提取（`32 MiB` 有界字节 LRU `SourceContentCache` + 共享并行 `_run_parallel_path_tasks`，DOC-025） | `Symbol`, `SourceDiscoveryError`, `SourceContentCache`, `index_repository` |
 | `universal_code_matcher.py` | 通用多语言代码模式匹配器，支持跨语言模式搜索 | `UniversalCodeMatcher`, `CodeSpan` |
 | `xerj_bridge.py` | 高性能符号索引器 XERJ 的调用桥接层，提供微秒级符号反查 | `XerjBridge` |
 | `xerj_supervisor.py` | XERJ 守护监控器，管理底层本地索引进程的拉起与内存限制 | `XerjSupervisor` |

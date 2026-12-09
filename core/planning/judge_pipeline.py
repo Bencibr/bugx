@@ -686,6 +686,7 @@ def run_battery(
         try:
             proc = subprocess.run(
                 argv, cwd=str(root), capture_output=True, text=True,
+                encoding="utf-8", errors="replace",
                 timeout=_PROBE_TIMEOUT_SECONDS, check=False,
             )
             exit_code, out, err = proc.returncode, proc.stdout or "", proc.stderr or ""
@@ -973,6 +974,7 @@ def run_battery_probe(
     started = _t.time()
     try:
         proc = subprocess.run(argv, cwd=str(root), capture_output=True, text=True,
+                              encoding="utf-8", errors="replace",
                               timeout=_PROBE_TIMEOUT_SECONDS, check=False)
         exit_code, out, err = proc.returncode, proc.stdout or "", proc.stderr or ""
     except subprocess.TimeoutExpired:
@@ -1164,6 +1166,7 @@ def execute_reproduction(
         proc = subprocess.run(
             run_argv,
             cwd=str(root), capture_output=True, text=True,
+            encoding="utf-8", errors="replace",
             timeout=_PROBE_TIMEOUT_SECONDS, check=False,
         )
         exit_code, out, err = proc.returncode, proc.stdout or "", proc.stderr or ""

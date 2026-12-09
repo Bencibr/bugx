@@ -949,6 +949,7 @@ def _build_tool_table() -> tuple[tuple[frozenset[str], dict[str, object]], ...]:
                 "properties": {
                     "subpath": {"type": "string", "description": "可选相对子路径过滤"},
                     "max_candidates": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "最大返回候选数"},
+                    "include_route_reconciliation": {"type": "boolean", "default": False, "description": "是否附带 6 档权限矩阵与独立路由覆盖分母对账及脱敏重测模板"},
                 },
             },
         }),

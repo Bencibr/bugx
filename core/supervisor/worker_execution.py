@@ -23,10 +23,16 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
+
+from core.infra.process_tree import (
+    popen_group_kwargs,
+    terminate_process_tree as _shared_terminate_process_tree,
+)
 
 
 DEFAULT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024
@@ -420,23 +426,21 @@ def terminate_group(
     """
     errors: list[str] = []
     if os.name != "posix" or tracker is None:
-        try:
-            if os.name == "posix":
-                os.killpg(process.pid, signal.SIGTERM)
-            elif process.poll() is None:
-                process.terminate()
-        except (OSError, ProcessLookupError, subprocess.TimeoutExpired):
-            pass
         if os.name != "posix":
-            try:
-                process.kill()
-            except (OSError, ProcessLookupError):
-                pass
+            nt_res = _shared_terminate_process_tree(process.pid, proc=process, grace_seconds=0.5)
+            nt_err = nt_res.get("error")
+            if nt_err and not nt_res.get("killed"):
+                errors.append(str(nt_err))
             return _cleanup_payload(
-                status="parent_cleanup_only", recovery_required=False,
+                status="recovery_required" if errors else str(nt_res.get("method") or "taskkill_tree"),
+                recovery_required=bool(errors),
                 residual_processes=[], residual_groups=set(),
                 observed_descendants=set(), escaped_groups=set(), errors=errors,
             )
+        try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except (OSError, ProcessLookupError, subprocess.TimeoutExpired):
+            pass
         deadline = time.monotonic() + _KILL_GRACE_SECONDS
         while process.poll() is None and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -585,6 +589,10 @@ def _decode_pair(stdout_path: Path, stderr_path: Path, limit: int) -> tuple[str,
     return decoded[0], decoded[1]
 
 
+def _prefer_selector_capture() -> bool:
+    return os.name == "posix"
+
+
 def run_bounded(
     command: Sequence[str],
     *,
@@ -640,7 +648,8 @@ def run_bounded(
     with tempfile.TemporaryDirectory(prefix="bugx-worker-") as temporary:
         stdout_path = Path(temporary) / "stdout.log"
         stderr_path = Path(temporary) / "stderr.log"
-        pipe_capture = capture and os.name == "posix"
+        pipe_capture = capture and _prefer_selector_capture()
+        thread_pipe_capture = capture and not pipe_capture
         stdout_handle = None
         stderr_handle = None
         stdout_sink = None
@@ -651,6 +660,8 @@ def run_bounded(
         stderr_write_fd: int | None = None
         read_fds: set[int] = set()
         selector: selectors.BaseSelector | None = None
+        reader_threads: list[threading.Thread] = []
+        output_lock = threading.Lock()
         process: subprocess.Popen[bytes] | None = None
         tracker: _ProcessTracker | None = None
         cleanup: dict[str, object] = {}
@@ -685,10 +696,14 @@ def run_bounded(
                     selector.register(fd, selectors.EVENT_READ)
                 child_stdout: object = stdout_write_fd
                 child_stderr: object = stderr_write_fd
+            elif thread_pipe_capture:
+                # Windows: capture pipes via bounded reader threads so max_output_bytes
+                # protects against OOM just as POSIX selector capture does.
+                stdout_sink = stdout_path.open("wb", buffering=0)
+                stderr_sink = stderr_path.open("wb", buffering=0)
+                child_stdout = subprocess.PIPE
+                child_stderr = subprocess.PIPE
             else:
-                # Non-POSIX fallback retains direct file capture. POSIX uses
-                # nonblocking pipes below so the on-disk prefix is hard-bounded
-                # even when a child outruns the polling loop.
                 stdout_handle = stdout_path.open("wb") if capture else subprocess.DEVNULL
                 stderr_handle = stderr_path.open("wb") if capture else subprocess.DEVNULL
                 child_stdout = stdout_handle
@@ -745,6 +760,7 @@ def run_bounded(
                     if not final:
                         return
 
+            spawn_kwargs = popen_group_kwargs()
             process = subprocess.Popen(
                 argv,
                 cwd=str(cwd),
@@ -752,9 +768,43 @@ def run_bounded(
                 stdin=stdin_handle if stdin_handle is not None else subprocess.DEVNULL,
                 stdout=child_stdout,
                 stderr=child_stderr,
-                close_fds=True,
-                start_new_session=(os.name == "posix"),
+                **spawn_kwargs,
             )
+            if thread_pipe_capture:
+                def _drain_stream_bounded(stream: Any, sink: Any) -> None:
+                    nonlocal output_size, output_exceeded
+                    if stream is None or sink is None:
+                        return
+                    try:
+                        while True:
+                            chunk = stream.read(65536)
+                            if not chunk:
+                                break
+                            with output_lock:
+                                remaining = max_output_bytes - output_size
+                                if remaining <= 0:
+                                    output_exceeded = True
+                                    break
+                                prefix = chunk[:remaining]
+                                written = sink.write(prefix) if prefix else 0
+                                output_size += written
+                                if written != len(prefix) or len(chunk) > remaining:
+                                    output_exceeded = True
+                                    break
+                    except OSError:
+                        pass
+
+                for stream_obj, sink_obj in (
+                    (process.stdout, stdout_sink),
+                    (process.stderr, stderr_sink),
+                ):
+                    t = threading.Thread(
+                        target=_drain_stream_bounded,
+                        args=(stream_obj, sink_obj),
+                        daemon=True,
+                    )
+                    t.start()
+                    reader_threads.append(t)
             # The controller must not retain pipe writers: otherwise EOF would
             # depend on the controller rather than the child process tree.
             close_fd(stdout_write_fd)
@@ -788,12 +838,15 @@ def run_bounded(
                     drain_capture(final=False)
                     if output_exceeded:
                         break
+                elif thread_pipe_capture:
+                    with output_lock:
+                        exceeded_now = output_exceeded
+                    if exceeded_now:
+                        break
+                    time.sleep(_POLL_INTERVAL_SECONDS)
                 else:
                     time.sleep(_POLL_INTERVAL_SECONDS)
             if pipe_capture and not output_exceeded:
-                # Drain only bytes already available. Never wait for EOF: an
-                # escaped descendant may still own the write end, and cleanup
-                # below is responsible for the observed process tree.
                 drain_capture(final=True)
             if tracker is not None:
                 tracker.observe(force=True, discover=process.returncode is None)
@@ -850,6 +903,15 @@ def run_bounded(
                         stdin_handle.close()
                     except OSError:
                         pass
+                for thr in reader_threads:
+                    thr.join(timeout=1.0)
+                if process is not None:
+                    for pipe_stream in (process.stdout, process.stderr):
+                        if pipe_stream is not None:
+                            try:
+                                pipe_stream.close()
+                            except OSError:
+                                pass
                 for handle in (stdout_handle, stderr_handle, stdout_sink, stderr_sink):
                     if handle is not None and hasattr(handle, "close"):
                         try:

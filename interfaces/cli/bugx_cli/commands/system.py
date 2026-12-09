@@ -1598,7 +1598,7 @@ def repair_cli_agent_assets(
                         str(wheel_path),
                     ]
                     try:
-                        proc = subprocess.run(pip_cmd, capture_output=True, text=True, timeout=120)
+                        proc = subprocess.run(pip_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
                     except (OSError, subprocess.TimeoutExpired) as exc:
                         record(
                             "asset_repair_failed", str(exc), phase="package_install",
@@ -2011,7 +2011,7 @@ def command_update(args: argparse.Namespace) -> int:
                                "--disable-pip-version-check", package_target]
             print(f"[update] 执行 pip install --upgrade {package_target}...")
         try:
-            proc = subprocess.run(install_cmd, capture_output=True, text=True, timeout=180)
+            proc = subprocess.run(install_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
         except subprocess.TimeoutExpired:
             record_failure(
                 f"{client_kind} install 超时（180s）",
@@ -2049,6 +2049,8 @@ def command_update(args: argparse.Namespace) -> int:
                 [bugx_bin, "--version"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             if version_proc.returncode != 0 or latest not in (version_proc.stdout or ""):
@@ -2105,7 +2107,7 @@ def command_update(args: argparse.Namespace) -> int:
                 install_cmd.extend(["--agent", host_name])
             try:
                 install_proc = subprocess.run(
-                    install_cmd, capture_output=True, text=True, timeout=30,
+                    install_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
                 )
             except subprocess.TimeoutExpired:
                 record_failure("宿主入口刷新超时", phase="host_refresh", failure_kind="timeout")
@@ -2136,7 +2138,7 @@ def command_update(args: argparse.Namespace) -> int:
         doctor_cmd = [sys.executable, "-m", "bugx_cli.cli", "doctor",
                       "--root", str(root), "--installation-only"]
         try:
-            doctor_proc = subprocess.run(doctor_cmd, capture_output=True, text=True, timeout=30)
+            doctor_proc = subprocess.run(doctor_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
         except subprocess.TimeoutExpired:
             record_failure("安装验证超时", phase="installation_verify", failure_kind="timeout")
             print("[update] 安装验证失败：超时（30s）")
@@ -2794,7 +2796,7 @@ def _run_mcp_runtime_captured(
     """
     result = subprocess.run(
         [sys.executable, str(_script(root, "mcp_runtime.py")), *script_args],
-        cwd=root, capture_output=True, text=True, check=False,
+        cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
         env=_python_environment(), timeout=300,
     )
     if callable(before_output):

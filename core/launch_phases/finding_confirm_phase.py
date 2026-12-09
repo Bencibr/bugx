@@ -91,8 +91,21 @@ def _strip_runner_wrapper(code: str) -> str:
     return text
 
 
-def _wrap(code: str) -> list[str]:
-    return ["python3", "-c", _strip_runner_wrapper(code)]
+def _wrap(code: str, *, script_dir: Path | None = None) -> list[str]:
+    from core.infra.fs_walk import default_python_executable
+
+    body = _strip_runner_wrapper(code)
+    exe = default_python_executable()
+    if len(body) > 8192 and script_dir is not None:
+        import hashlib as _hl
+        import core.secure_atomic as secure_atomic
+
+        script_dir.mkdir(parents=True, exist_ok=True)
+        digest = _hl.sha256(body.encode("utf-8")).hexdigest()[:12]
+        target = script_dir / f"confirm_neg_{digest}.py"
+        secure_atomic.atomic_write_text(target, body, mode=0o600, parent_mode=0o700)
+        return [exe, str(target)]
+    return [exe, "-c", body]
 
 
 # 正例专用 exec 包装：把「退出码归一化为 1/0」与「自动打印失败观测（双证据
@@ -117,8 +130,21 @@ _POS_EXEC_TEMPLATE = (
 )
 
 
-def _wrap_positive(code: str) -> list[str]:
-    return ["python3", "-c", _POS_EXEC_TEMPLATE.format(src=_strip_runner_wrapper(code))]
+def _wrap_positive(code: str, *, script_dir: Path | None = None) -> list[str]:
+    from core.infra.fs_walk import default_python_executable
+
+    rendered = _POS_EXEC_TEMPLATE.format(src=_strip_runner_wrapper(code))
+    exe = default_python_executable()
+    if len(rendered) > 8192 and script_dir is not None:
+        import hashlib as _hl
+        import core.secure_atomic as secure_atomic
+
+        script_dir.mkdir(parents=True, exist_ok=True)
+        digest = _hl.sha256(rendered.encode("utf-8")).hexdigest()[:12]
+        target = script_dir / f"confirm_pos_{digest}.py"
+        secure_atomic.atomic_write_text(target, rendered, mode=0o600, parent_mode=0o700)
+        return [exe, str(target)]
+    return [exe, "-c", rendered]
 
 
 def _read_verdicts_payload(path: Path) -> Any:

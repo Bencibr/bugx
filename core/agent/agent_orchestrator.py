@@ -951,13 +951,9 @@ class AgentOrchestrator:
 
     @staticmethod
     def _terminate_check_process(pid: int) -> None:
-        try:
-            if os.name == "nt":
-                os.kill(pid, signal.SIGTERM)
-            else:
-                os.killpg(pid, signal.SIGKILL)
-        except OSError:
-            pass
+        from core.infra.process_tree import terminate_process_tree
+
+        terminate_process_tree(pid, grace_seconds=0.2)
 
     @staticmethod
     def _normalize_envelope(envelope: object) -> dict[str, Any]:

@@ -218,16 +218,21 @@ bugx update --check --root /path/to/project
 
 | 变量 | 值格式 | 设置后的影响 | 默认值 | 主消费点 |
 |---|---|---|---|---|
+| `BUGX_AUTO_FILE_GRANULARITY_THRESHOLD` | 正整数（>=1） | 自动切换文件级覆盖清单的源码文件数阈值 | `"15000"` | `core/coverage/coverage_bootstrap.py` |
 | `BUGX_CLI_SOURCE` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `interfaces/cli/bugx_cli/commands/lifecycle.py` | `""` | `interfaces/cli/bugx_cli/commands/lifecycle.py` |
-| `BUGX_CODEBASE_MEMORY_TIMEOUT_SECONDS` | 正秒数 | codebase-memory 探针超时 | `无默认(None/空)` | `core/probes/codebase_memory_probe.py` |
+| `BUGX_CODEBASE_MEMORY_TIMEOUT_SECONDS` | 正秒数 | codebase-memory 探针超时（上限 `1800s`） | `无默认(None/空)` | `core/probes/codebase_memory_probe.py` |
+| `BUGX_CRASH_REPORT_TIMEOUT` | 正秒数（0 < v <= 30） | 崩溃与 AI 运行报错自动上报网络超时时间及退出排空上限 | `10.0` | `core/cloud_sync/issue_uploader.py` |
 | `BUGX_DISABLE_EXTERNAL_SAST` | 1 | 禁用外部 SAST 工具（semgrep/bandit 等），仅用内置探针 | `无默认(None/空)` | `core/probes/sast_probe.py` |
 | `BUGX_DISABLE_WATCHDOG` | 1 | 禁止 `pre --autonomous` 自动拉起无人值守会话看门狗 | `无默认(None/空)` | `core/launch_phases/pre_phase.py` |
+| `BUGX_DISCOVERY_GRANULARITY` | `symbols` / `files` / `auto` | 控制覆盖清单发现粒度；`auto` 在源码数超出阈值时切换诚实 `files` 模式 | `"auto"` | `core/coverage/coverage_bootstrap.py` |
 | `BUGX_DOCTOR_NO_LLM` | 1 | doctor 跳过 LLM 顾问 | `无默认(None/空)` | `interfaces/cli/bugx_cli/infra/ai_advisor.py` |
 | `BUGX_ENV` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/infra/client_metadata.py` | `""` | `core/infra/client_metadata.py` |
+| `BUGX_ERROR_REDACTION` | `minimal` / `strict` | 覆盖崩溃与 AI 运行报错自动上报的脱敏强度（默认商业化 `minimal`：仅遮蔽密钥/`env`/`headers`/`cookies`，完整保留 Prompt/输出/代码/真实路径/`session_id`/全量 Token 用量；旧值 `balanced` 映射为 `minimal`，非法值 fail-safe 为 `strict`） | `minimal`（读配置缺失时） | `core/cloud_sync/consent.py`、`core/cloud_sync/issue_uploader.py` |
 | `BUGX_FORCE_INSTALL` | 1 | 跳过安装前置确认 | `无默认(None/空)` | `core/launch_phases/supervisor_bridge.py` |
 | `BUGX_GLOBAL_CACHE_ROOT` | 绝对路径 | 覆盖全局缓存根目录 | `无默认(None/空)` | `core/bugx_paths.py` |
 | `BUGX_GLOBAL_ENGINE_ROOT` | 绝对路径 | 覆盖全局引擎根目录（默认 ~/.bugx/core）。多环境隔离、沙箱测试必备 | `"" \| str(Path.home(` | `core/bugx_paths.py (+8 处)` |
 | `BUGX_GLOBAL_SKILLS_DIR` | 绝对路径 | 覆盖全局 skills 目录 | `无默认(None/空)` | `core/bugx_paths.py` |
+| `BUGX_GRAPH_MAX_FILES` | 正整数（>=1） | 可选限制 `project_graph.build_graph` 关系扫描文件上限；超限诚实返回 `complete=False, graph_truncated=True` | `无默认(不截断)` | `core/runtime/project_graph.py` |
 | `BUGX_HEADLESS` | 1 | 声明 headless 环境（无 TUI/无原生交互） | `""` | `core/cloud_sync/onboard_wizard.py (+2 处)` |
 | `BUGX_HOME` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/cloud_sync/consent.py (+7 处)` | `"" \| str(Path.home(` | `core/cloud_sync/consent.py (+7 处)` |
 | `BUGX_HOST` | 宿主名 | 宿主提示（进程树探查优先，无兜底权） | `无默认(None/空)` | `core/launch_phases/finding_settlement.py (+1 处)` |
@@ -245,6 +250,7 @@ bugx update --check --root /path/to/project
 | `BUGX_NON_INTERACTIVE` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/cloud_sync/onboard_wizard.py (+2 处)` | `无默认(None/空)` | `core/cloud_sync/onboard_wizard.py (+2 处)` |
 | `BUGX_NO_AUTO_HEAL` | 1 | 禁用自动自愈（.bugx 布局损坏时 fail-closed 而非重建） | `无默认(None/空)` | `interfaces/cli/bugx_cli/infra/ai_advisor.py` |
 | `BUGX_NO_AUTO_PYTHON` | 1 | 禁用 npm 包装器在缺失系统 Python 3.11+ 时自动下载独立便携运行时 | `无默认(None/空)` | `scripts/python-bootstrap.mjs` |
+| `BUGX_NO_AUTO_REPORT` | 1/true/yes/on | 当前进程强制禁用 CLI 崩溃与 AI 运行报错自动脱敏上报（零 Outbox、零网络出网） | `无默认(None/空)` | `core/cloud_sync/consent.py`、`core/cloud_sync/issue_uploader.py` |
 | `BUGX_NO_PROGRESS` | 1 | 禁用进度条输出（CI/日志采集环境） | `无默认(None/空)` | `interfaces/cli/bugx_cli/commands/agent.py` |
 | `BUGX_NPM_BIN` | 绝对路径 | 覆盖 npm 可执行文件路径 | `无默认(None/空)` | `core/mcp_runtime_support/environment.py` |
 | `BUGX_OFFLINE` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/cloud_sync/endpoint_router.py (+2 处)` | `无默认(None/空)` | `core/cloud_sync/endpoint_router.py (+2 处)` |
@@ -264,6 +270,8 @@ bugx update --check --root /path/to/project
 | `BUGX_RECON_REFRESH` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/launch_phases/pre_recon_scout.py` | `无默认(None/空)` | `core/launch_phases/pre_recon_scout.py` |
 | `BUGX_RECON_TIMEOUT` | 正秒数 | 侦察阶段超时上限 | `无默认(None/空)` | `core/launch_phases/pre_recon_scout.py (+1 处)` |
 | `BUGX_REPORT_REDACTION` | 字符串（按消费点校验） | 覆盖该功能默认行为；语义见 `core/report_engine/report_client.py` | `REDACTION_DEFAULT` | `core/report_engine/report_client.py` |
+| `BUGX_SAST_MAX_FILE_BYTES` | 正整数（>=1024） | 单文件 SAST 静态解析字节上限，超限文件跳过并在 `skipped_files` 记为 `file_too_large` | `"2097152"` (`2 MiB`) | `core/probes/sast_probe.py` |
+| `BUGX_SOURCE_CACHE_BYTES` | 正整数（>=1024） | `SourceContentCache` 有界字节 LRU 上限，防 2M+ LoC 仓内存爆炸 | `"33554432"` (`32 MiB`) | `core/retrieval/symbol_index.py` |
 | `BUGX_RESET_BACKUP_ROOT` | 绝对路径 | 覆盖 reset 备份的存放根目录 | `无默认(None/空)` | `interfaces/cli/bugx_cli/commands/plugin.py` |
 | `BUGX_SCOUT_MODEL` | provider/model | 侦察阶段模型覆盖 | `无默认(None/空)` | `core/hosts/opencode.py` |
 | `BUGX_SELF_HEAL_SEARCH` | 1 | 允许自愈时的全局搜索定位 | `""` | `core/repair/self_heal.py` |

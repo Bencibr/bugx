@@ -1271,29 +1271,13 @@ class ZombieDetector:
 
     @staticmethod
     def pid_command_line(pid: int) -> str | None:
-        """读取进程命令行；无法读取时返回 None。
+        """读取进程命令行（跨 POSIX/Windows）；无法读取时返回 None。
 
         ``None`` 必须被调用方当作「无法证明归属」处理，绝不能当作「可以终止」。
         """
-        if pid <= 0:
-            return None
-        if os.name == "posix":
-            try:
-                raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-            except OSError:
-                raw = b""
-            if raw:
-                return raw.replace(b"\x00", b" ").decode("utf-8", "replace")
-            try:
-                result = subprocess.run(
-                    ["ps", "-o", "command=", "-p", str(pid)],
-                    capture_output=True, text=True, check=False, timeout=2,
-                )
-            except (OSError, subprocess.SubprocessError):
-                return None
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-        return None
+        from core.infra.process_tree import pid_command_line as _shared_cmdline
+
+        return _shared_cmdline(pid)
 
     @staticmethod
     def is_worker_process(pid: int) -> bool:
@@ -1312,35 +1296,10 @@ class ZombieDetector:
 
     @staticmethod
     def _parent_pid(pid: int) -> int | None:
-        """读取 ``pid`` 的父进程号；无法读取时返回 None。"""
-        if pid <= 0 or os.name != "posix":
-            return None
-        try:
-            raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            raw = ""
-        if raw:
-            # ``comm`` 可能含空格/括号，取最后一个 ')' 之后再切分：
-            # 之后依次是 state、ppid。
-            tail = raw.rsplit(")", 1)[-1].split()
-            if len(tail) >= 2:
-                try:
-                    return int(tail[1])
-                except ValueError:
-                    return None
-        try:
-            result = subprocess.run(
-                ["ps", "-o", "ppid=", "-p", str(pid)],
-                capture_output=True, text=True, check=False, timeout=2,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-        if result.returncode == 0 and result.stdout.strip():
-            try:
-                return int(result.stdout.split()[0])
-            except (ValueError, IndexError):
-                return None
-        return None
+        """读取 ``pid`` 的父进程号（跨 POSIX/Windows）；无法读取时返回 None。"""
+        from core.infra.process_tree import parent_pid as _shared_ppid
+
+        return _shared_ppid(pid)
 
     @staticmethod
     def is_ancestor_of_self(pid: int | None) -> bool:
@@ -1433,7 +1392,8 @@ class ZombieDetector:
             try:
                 result = subprocess.run(
                     ["ps", "-o", "cputime=", "-p", str(pid)],
-                    capture_output=True, text=True, check=False, timeout=2,
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", check=False, timeout=2,
                 )
                 if result.returncode == 0 and result.stdout.strip():
                     val = result.stdout.strip()
@@ -1480,7 +1440,8 @@ class ZombieDetector:
             if os.name == "nt":  # pragma: no cover - exercised on Windows
                 result = subprocess.run(
                     ["taskkill", "/PID", str(pid), "/T", "/F"],
-                    capture_output=True, text=True, check=False, timeout=5,
+                    capture_output=True, text=True, encoding="utf-8",
+                    errors="replace", check=False, timeout=5,
                 )
                 terminated = result.returncode == 0 or not ZombieDetector.is_pid_alive(pid)
                 return terminated, ("" if terminated else "signal_failed")

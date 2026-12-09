@@ -212,6 +212,8 @@ def _auto_abort_residual_runtime(root: Path, blockers: list[str]) -> bool:
             cwd=str(root),
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=120,
             env=_reset_abort_env(root),
         )
@@ -1230,7 +1232,7 @@ def _self_uninstall_dsh_ui_plugin(
         try:
             result = subprocess.run(
                 [dsh, "plugin", "--profile", "web", "remove", "@bencibro/bugx-dsh-ui"],
-                cwd=profile_root, capture_output=True, text=True, check=False,
+                cwd=profile_root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False,
                 timeout=120,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1367,7 +1369,7 @@ def _run_codex_plugin_command(
 ) -> tuple[bool, str]:
     try:
         process = subprocess.run(
-            command, capture_output=True, text=True, check=False, timeout=120,
+            command, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=120,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         return False, str(exc)

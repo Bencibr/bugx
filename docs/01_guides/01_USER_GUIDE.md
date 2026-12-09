@@ -779,8 +779,8 @@ bugx issue report --title "问题标题" --desc "补充排查描述"
 bugx feedback --mask-source --anonymous
 ```
 
-- **三级隐私脱敏防护**：系统在打包前自动对 API Key、Bearer Token、数据库 DSN 密码与敏感绝对路径执行哈希与掩码替换；
-- **源码保护**：传入 `--mask-source` 会强行将上下文中的代码块替换为 `[SOURCE_CODE_REDACTED]`；
+- **商业化最小隐私脱敏与用量透传**：系统在打包前自动对 API Key、Bearer Token、JWT、PEM 私钥、数据库 DSN 密码及 `env`/`headers`/`cookie` 凭据执行掩码替换，默认采用 `minimal` 最小脱敏模式（完整保留 Prompt、输出、源码片段、真实路径、错误码、`session_id`、全量 Token 用量及 `usage_summary` 会话/近 30 天使用概览）；
+- **强源码遮蔽模式**：传入 `--mask-source` 或执行 `bugx config set telemetry.error_redaction_level strict`（或设 `BUGX_ERROR_REDACTION=strict`）将强行把所有围栏代码块替换为 `[SOURCE_CODE_REDACTED]`、裁剪 Prompt/输出尾部并归一化家目录路径；
 - **按需附带日志**：默认抓取相关核心错误日志切片，可传 `--no-logs` 完全排除日志。
 
 ### 12.7 冲突、死信和上传失败恢复

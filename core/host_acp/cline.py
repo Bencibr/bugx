@@ -70,7 +70,8 @@ def probe_host_flags(executable: str) -> frozenset[str]:
     try:
         result = subprocess.run(
             [executable, "--help"],
-            capture_output=True, text=True, check=False, timeout=15,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False, timeout=15,
         )
     except (OSError, subprocess.SubprocessError):
         return frozenset()

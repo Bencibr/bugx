@@ -20,6 +20,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from core.coverage.coverage_discovery import (
+    PERMISSION_TIERS,
     discover_audit_unit_paths,
     extract_feature_surface,
 )
@@ -290,8 +291,194 @@ def _provider_records(root: Path, subpath: str | None) -> tuple[list[dict[str, A
             "source_file": source_file,
             "line": int(surface.get("line") or 1),
             "framework": str(surface.get("framework") or ""),
+            "permission_tier": str(surface.get("permission_tier") or "unknown"),
+            "auth_evidence": str(surface.get("auth_evidence") or ""),
+            "controller_prefix": str(surface.get("controller_prefix") or ""),
         })
     return providers, skipped
+
+
+def detect_permission_mismatches(
+    endpoints: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Flag potential controller/prefix permission downgrades (candidates only, <=0.55)."""
+    by_group: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for ep in endpoints:
+        src = str(ep.get("source_file") or "")
+        prefix = str(ep.get("controller_prefix") or "")
+        by_group.setdefault((src, prefix), []).append(ep)
+
+    privileged = {"admin", "authenticated", "registered"}
+    public_or_missing = {"public", "unknown"}
+    mismatches: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str, int]] = set()
+
+    for (src, prefix), group in sorted(by_group.items()):
+        priv_tiers = [str(ep.get("permission_tier") or "unknown") for ep in group if ep.get("permission_tier") in privileged]
+        if not priv_tiers:
+            continue
+        dominant = "admin" if "admin" in priv_tiers else "authenticated"
+        for ep in group:
+            tier = str(ep.get("permission_tier") or "unknown")
+            path = str(ep.get("path") or "")
+            if tier not in public_or_missing:
+                continue
+            # Explicit public routes (/health, /login, etc.) are excluded unless prefixed by /admin or /internal
+            if ep.get("auth_evidence", "").startswith("route_hint:") and not any(
+                seg in path.casefold() for seg in ("/admin", "/internal", "/manage")
+            ):
+                continue
+            key = (str(ep.get("method") or "ALL"), path, int(ep.get("line") or 1))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            mismatches.append({
+                "kind": "permission_mismatch_candidate",
+                "confidence": 0.55,
+                "method": key[0],
+                "path": path,
+                "permission_tier": tier,
+                "expected_tier": dominant,
+                "source_file": src,
+                "controller_prefix": prefix,
+                "line": key[2],
+                "evidence": f"{src}:{key[2]} {key[0]} {path} tier={tier} sibling_dominant={dominant}",
+                "note": "同控制器/文件存在更强鉴权要求但本端点呈公开或未知鉴权，属候选需 PoC/人工复核。",
+            })
+
+    # Path prefix guard: /admin or /internal route marked public/unknown anywhere
+    for ep in endpoints:
+        path = str(ep.get("path") or "")
+        tier = str(ep.get("permission_tier") or "unknown")
+        if any(seg in path.casefold() for seg in ("/admin", "/internal", "/manage")) and tier in public_or_missing:
+            key = (str(ep.get("method") or "ALL"), path, int(ep.get("line") or 1))
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            src = str(ep.get("source_file") or "")
+            mismatches.append({
+                "kind": "permission_mismatch_candidate",
+                "confidence": 0.5,
+                "method": key[0],
+                "path": path,
+                "permission_tier": tier,
+                "expected_tier": "admin" if "/admin" in path.casefold() else "internal",
+                "source_file": src,
+                "line": key[2],
+                "evidence": f"{src}:{key[2]} {key[0]} {path} sensitive_prefix_with_{tier}",
+                "note": "敏感管理/内部路径未检测到对应鉴权标注，属候选需核验。",
+            })
+    return mismatches
+
+
+def build_retest_packet_templates(
+    routes: list[dict[str, Any]],
+    *,
+    base_url: str = "http://localhost:8080",
+    max_packets: int = 50,
+) -> list[dict[str, Any]]:
+    """Generate sanitized non-evidence static HTTP/curl retest templates."""
+    clean_base = str(base_url or "http://localhost:8080").rstrip("/")
+    limit = max(1, min(int(max_packets), MAX_CANDIDATES_HARD))
+    packets: list[dict[str, Any]] = []
+    for ep in routes[:limit]:
+        method = str(ep.get("method") or "GET").upper()
+        if method == "ALL":
+            method = "GET"
+        path = str(ep.get("path") or "/")
+        rendered_path = re.sub(r"\{[^}]+\}", "1", path).replace(":id", "1")
+        if not rendered_path.startswith("/"):
+            rendered_path = "/" + rendered_path
+        tier = str(ep.get("permission_tier") or "unknown")
+        headers = [f"Host: {urlsplit(clean_base).netloc or 'localhost:8080'}"]
+        curl_headers = ""
+        if tier != "public":
+            headers.append("Authorization: Bearer <AUTH_TOKEN>")
+            headers.append("Cookie: session=<SESSION_COOKIE>")
+            curl_headers = " -H 'Authorization: Bearer <AUTH_TOKEN>' -H 'Cookie: session=<SESSION_COOKIE>'"
+        body = '{"input":"<INPUT>"}' if method in {"POST", "PUT", "PATCH"} else ""
+        if body:
+            headers.append("Content-Type: application/json")
+            headers.append(f"Content-Length: {len(body)}")
+        http_raw = f"{method} {rendered_path} HTTP/1.1\r\n" + "\r\n".join(headers) + "\r\n\r\n" + body
+        curl_body = f" -H 'Content-Type: application/json' -d '{body}'" if body else ""
+        curl_cmd = f"curl -i -X {method}{curl_headers}{curl_body} '{clean_base}{rendered_path}'"
+        packets.append({
+            "kind": "static_retest_template",
+            "evidence_status": "static_template_non_evidence",
+            "method": method,
+            "path": path,
+            "permission_tier": tier,
+            "source_file": str(ep.get("source_file") or ""),
+            "line": int(ep.get("line") or 1),
+            "http_packet": http_raw,
+            "curl_template": curl_cmd,
+        })
+    return packets
+
+
+def reconcile_route_coverage(
+    root: Path,
+    *,
+    manifest_path: Path | None = None,
+    subpath: str | None = None,
+) -> dict[str, Any]:
+    """Deterministic code-truth route denominator reconciliation (Artex srcindex parity)."""
+    root = Path(root).resolve()
+    providers, skipped = _provider_records(root, subpath)
+    tier_counts = {tier: 0 for tier in PERMISSION_TIERS}
+    for ep in providers:
+        tier = str(ep.get("permission_tier") or "unknown")
+        tier_counts[tier if tier in tier_counts else "unknown"] += 1
+
+    covered_scopes: set[str] = set()
+    covered_sources: set[str] = set()
+    mpath = manifest_path
+    if mpath is None:
+        try:
+            import core.bugx_paths as bugx_paths
+
+            mpath = bugx_paths.require(root).state_root / "module-coverage.md"
+        except Exception:
+            cand = root / ".bugx" / "module-coverage.md"
+            mpath = cand if cand.is_file() else None
+    if mpath is not None and mpath.is_file() and not mpath.is_symlink():
+        try:
+            from core.coverage.coverage_manifest import parse_manifest
+
+            rows, _errs = parse_manifest(mpath)
+            for row in rows:
+                if getattr(row, "status", "") == "已覆盖":
+                    clean_path = str(row.path or "").strip().strip("`")
+                    covered_scopes.add(clean_path)
+                    covered_sources.add(clean_path.split("::", 1)[0])
+        except Exception:
+            pass
+
+    uncovered: list[dict[str, Any]] = []
+    covered_count = 0
+    for ep in providers:
+        ep_sig = f"endpoint:{ep['method']}:{ep['path']}"
+        if ep_sig in covered_scopes or str(ep.get("source_file") or "") in covered_sources:
+            covered_count += 1
+        else:
+            uncovered.append(ep)
+
+    mismatches = detect_permission_mismatches(providers)
+    total = len(providers)
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "total_routes": total,
+        "by_permission_tier": tier_counts,
+        "covered_routes": covered_count,
+        "uncovered_routes": len(uncovered),
+        "coverage_ratio": round(covered_count / total, 4) if total else 1.0,
+        "uncovered_route_samples": uncovered[:30],
+        "permission_mismatches": mismatches[:50],
+        "skipped_providers": skipped,
+        "retest_packets": build_retest_packet_templates(uncovered or mismatches),
+        "note": "路由分母基于代码扫描全量端点真源统计；错配条目与重测模板均为候选/非证据。",
+    }
 
 
 def discover_contracts(root: Path, subpath: str | None = None,
@@ -348,6 +535,11 @@ def discover_contracts(root: Path, subpath: str | None = None,
         for item in dangling[:limit]
     ]
     skipped_files = consumer_skipped
+    tier_counts = {tier: 0 for tier in PERMISSION_TIERS}
+    for ep in providers:
+        tier = str(ep.get("permission_tier") or "unknown")
+        tier_counts[tier if tier in tier_counts else "unknown"] += 1
+    mismatches = detect_permission_mismatches(providers)
     return {
         "schema_version": SCHEMA_VERSION,
         "subpath": subpath,
@@ -356,6 +548,8 @@ def discover_contracts(root: Path, subpath: str | None = None,
         "matched": matched,
         "dangling_consumers": len(dangling),
         "orphan_providers": len(orphans),
+        "by_permission_tier": tier_counts,
+        "permission_mismatches": mismatches[:limit],
         "candidates": candidates,
         "orphan_provider_samples": orphans[:10],
         "truncated": len(dangling) > limit,
@@ -371,7 +565,10 @@ def discover_contracts(root: Path, subpath: str | None = None,
 
 
 __all__ = [
+    "build_retest_packet_templates",
+    "detect_permission_mismatches",
     "discover_contracts",
     "normalize_route",
+    "reconcile_route_coverage",
     "route_matches",
 ]

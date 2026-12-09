@@ -1134,15 +1134,95 @@ def record_event(
 # 流水线胶水：pre 播种 / post 吸收
 # --------------------------------------------------------------------------
 
+import os
+MAX_SEED_GRAPH_UNITS_DEFAULT = 256
+
+
+def _max_seed_graph_units() -> int:
+    raw = os.environ.get("BUGX_MAX_SEED_GRAPH_UNITS")
+    if raw:
+        try:
+            parsed = int(raw.strip())
+            if parsed >= 16:
+                return parsed
+        except ValueError:
+            pass
+    return MAX_SEED_GRAPH_UNITS_DEFAULT
+
+
+def _unit_seed_priority(unit_id: str, attrs: Mapping[str, Any]) -> tuple[int, str]:
+    lowered = unit_id.casefold()
+    phase = str(attrs.get("phase") or "").casefold()
+    is_priority = (
+        phase == "业务"
+        or lowered.startswith("业务:")
+        or any(tok in lowered for tok in ("auth", "login", "admin", "controller", "route", "api", "handler", "sql", "exec"))
+    )
+    risk_val = attrs.get("risk")
+    try:
+        risk_rank = -int(risk_val) if risk_val is not None else 0
+    except (TypeError, ValueError):
+        risk_rank = 0
+    return (0 if is_priority else 1, risk_rank, unit_id)  # type: ignore[return-value]
+
+
+def _cold_group_key(unit_id: str) -> str:
+    body = unit_id.split("::", 1)[0]
+    for prefix in ("内部:", "业务:"):
+        if body.startswith(prefix):
+            parts = body.split(":", 2)
+            body = parts[2] if len(parts) == 3 else body
+            break
+    segs = [s for s in body.replace("\\", "/").split("/") if s]
+    if len(segs) >= 2:
+        return "/".join(segs[:2])
+    return segs[0] if segs else "ROOT"
+
+
+def unfold_cold_units(
+    graph: LivingAttackGraph,
+    prefix: str = "",
+    *,
+    limit: int = 50,
+) -> list[str]:
+    """Revive cold-folded unit IDs matching *prefix* from graph.meta."""
+    meta = getattr(graph, "meta", None) or {}
+    cold = meta.get("cold_units") or {}
+    groups = cold.get("groups") if isinstance(cold, Mapping) else None
+    if not isinstance(groups, Mapping):
+        return []
+    matched: list[str] = []
+    norm_prefix = prefix.strip().replace("\\", "/")
+    for group_key, entry in sorted(groups.items()):
+        if norm_prefix and not (
+            str(group_key).startswith(norm_prefix) or norm_prefix.startswith(str(group_key))
+        ):
+            unit_list = entry.get("unit_ids") if isinstance(entry, Mapping) else ()
+            for uid in unit_list or ():
+                if norm_prefix in str(uid):
+                    matched.append(str(uid))
+                    if len(matched) >= limit:
+                        return matched
+            continue
+        unit_list = entry.get("unit_ids") if isinstance(entry, Mapping) else ()
+        for uid in unit_list or ():
+            if not norm_prefix or norm_prefix in str(uid):
+                matched.append(str(uid))
+                if len(matched) >= limit:
+                    return matched
+    return matched
+
+
 def seed_from_units(
     project_root: str | Path,
     units: Iterable[Any],
     *,
     round_no: int | None = None,
     source: str = "coverage-manifest",
+    max_active_units: int | None = None,
 ) -> dict[str, Any]:
-    """pre 阶段播种：把可调度的覆盖单元登记进图谱（幂等，冷启动也可用）。"""
-    operations: list[tuple[str, dict[str, Any]]] = []
+    """pre 阶段播种：把可调度的覆盖单元登记进图谱，大规模仓库自动折叠冷节点避免事件爆炸。"""
+    candidates: list[tuple[tuple[int, int, str], str, dict[str, Any]]] = []
     skipped = 0
     for item in units or []:
         if isinstance(item, Mapping):
@@ -1159,20 +1239,55 @@ def seed_from_units(
         if not unit_id:
             skipped += 1
             continue
-        operations.append((EVENT_UNIT_STAMPED, {
-            "unit_id": unit_id, "round_no": round_no, "source": source, **attrs,
-        }))
-    seeded = len(operations)
-    summary = {
-        "seeded_units": seeded,
+        candidates.append((_unit_seed_priority(unit_id, attrs), unit_id, attrs))
+
+    limit = max_active_units if max_active_units is not None else _max_seed_graph_units()
+    limit = max(1, int(limit))
+    candidates.sort(key=lambda entry: entry[0])
+    active_candidates = candidates[:limit]
+    folded_candidates = candidates[limit:]
+
+    operations: list[tuple[str, dict[str, Any]]] = [
+        (
+            EVENT_UNIT_STAMPED,
+            {"unit_id": unit_id, "round_no": round_no, "source": source, **attrs},
+        )
+        for _prio, unit_id, attrs in active_candidates
+    ]
+
+    cold_groups: dict[str, dict[str, Any]] = {}
+    for _prio, unit_id, _attrs in folded_candidates:
+        gkey = _cold_group_key(unit_id)
+        bucket = cold_groups.setdefault(gkey, {"count": 0, "unit_ids": []})
+        bucket["count"] += 1
+        bucket["unit_ids"].append(unit_id)
+
+    summary: dict[str, Any] = {
+        "seeded_units": len(active_candidates),
+        "total_input_units": len(candidates),
+        "folded_units": len(folded_candidates),
+        "folded_groups": len(cold_groups),
         "skipped_units": skipped,
         "round_no": round_no,
         "surface_ready": False,
     }
-    operations.append((EVENT_GRAPH_SEEDED, {
-        "round_no": round_no, "summary": summary, "source": source,
-    }))
+    seed_payload: dict[str, Any] = {
+        "round_no": round_no,
+        "summary": summary,
+        "source": source,
+    }
+    if cold_groups:
+        seed_payload["cold_units"] = {
+            "folded_total": len(folded_candidates),
+            "groups": {k: cold_groups[k] for k in sorted(cold_groups)},
+        }
+    operations.append((EVENT_GRAPH_SEEDED, seed_payload))
     record_events(project_root, operations)
+    if cold_groups:
+        existing = load_graph(project_root)
+        if existing is not None:
+            existing.meta["cold_units"] = seed_payload["cold_units"]
+            save_graph(project_root, existing)
     return summary
 
 
@@ -1932,5 +2047,6 @@ __all__ = [
     "snapshot_path",
     "stamp_unit",
     "stats",
+    "unfold_cold_units",
     "verify_hypothesis_anchor",
 ]

@@ -247,10 +247,14 @@ def reproduction_not_executable(value: object) -> bool:
         return True
 
     if any(token in text for token in (";", "&&", "||", "|", "(", ")", "`")):
+        import shutil
         import subprocess
+        bash_bin = shutil.which("bash")
+        if not bash_bin:
+            return False
         try:
             result = subprocess.run(
-                ["bash", "-n", "-c", text], capture_output=True, text=True,
+                [bash_bin, "-n", "-c", text], capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=5, check=False,
             )
         except (OSError, subprocess.SubprocessError):

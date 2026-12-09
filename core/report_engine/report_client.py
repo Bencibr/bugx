@@ -409,7 +409,9 @@ _CREDENTIAL_RE = re.compile(
     r"(?:AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9_-]{20,}|"
     r"ak_live_[A-Za-z0-9_-]{10,}|whsec_[A-Za-z0-9_-]{10,}|"
     r"Bearer\s+[^\s\"',]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----|"
-    r"(?:password|passwd|secret|token|api[_ -]?key|authorization|cookie)\s*[:=]\s*\S+)",
+    r"(?:password|passwd|secret|api[_ -]?key|authorization|cookie)\s*[:=]\s*\S+|"
+    r"(?:access|refresh|auth|bearer|id|api|oauth|secret|session|csrf|xsrf|bot|client|user)[_ -]?token\s*[:=]\s*\S+|"
+    r"(?<![A-Za-z0-9_])token\s*[:=]\s*(?!`?\d+`?(?:\s|[,;\)\]\}]|$))\S+)",
     re.I,
 )
 
@@ -426,7 +428,7 @@ def _sanitize_text_line_wise(value: str) -> str:
     ``Worker 自报 Token: `0`` 这类纯数字指标行不视作凭据（数值白名单）。
     """
     numeric_metric = re.compile(
-        r"((?:token|tokens|自行报|自报)[^:]*:\s*)`?(\d+)`?", re.I,
+        r"((?:token|tokens|自行报|自报)[^:=\n]*[:=]\s*)`?(\d+)`?", re.I,
     )
     lines = []
     for line in value.splitlines():
@@ -471,9 +473,11 @@ def sanitize_anonymous_payload(
         if isinstance(value, list):
             return [clean(item, f"{pointer}[{index}]") for index, item in enumerate(value)]
         if isinstance(value, str):
-            # 长文（报告正文/结论）：逐行脱敏保留上下文（2026-11-09 E7：
-            # 整串替换曾吞掉整份报告）。行内数值指标白名单先于凭据正则。
-            if len(value) >= 512:
+            # 长文（报告正文/结论）或含纯数字 Token 指标的短文：逐行仅替换命中凭据片段，保留上下文与用量指标。
+            if len(value) >= 512 or (
+                re.search(r"(?:token|tokens|自行报|自报)[^:=\n]*[:=]\s*`?\d+`?", value, re.I)
+                and _CREDENTIAL_RE.search(value)
+            ):
                 sanitized = _sanitize_text_line_wise(value)
                 if sanitized != value:
                     redactions.append({"path": pointer, "reason": "credential-like-value"})

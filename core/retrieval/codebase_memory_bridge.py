@@ -16,6 +16,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from core.infra.fs_walk import same_normalized_path, text_subprocess_kwargs
 from core.probes import codebase_memory_probe
 
 
@@ -86,7 +87,7 @@ def _find_project(root: Path, executable: str) -> dict[str, Any]:
         if not isinstance(project, dict):
             continue
         try:
-            if Path(str(project.get("root_path", ""))).resolve() == root:
+            if same_normalized_path(project.get("root_path"), root):
                 return project
         except (OSError, RuntimeError):
             continue
@@ -126,8 +127,8 @@ def inspect(root: Path, binary: str | None = None) -> dict[str, Any]:
     try:
         try:
             version = subprocess.run(
-                [executable, "--version"], capture_output=True, text=True,
-                timeout=10, check=False,
+                [executable, "--version"], capture_output=True,
+                timeout=10, check=False, **text_subprocess_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             base["reason"] = f"读取 codebase-memory 版本失败: {exc}"

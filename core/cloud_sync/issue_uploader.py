@@ -8,6 +8,7 @@ the diagnostic bundle via Gzip to BugX Server.
 
 from __future__ import annotations
 
+import atexit
 import gzip
 import hashlib
 import json
@@ -17,16 +18,18 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
+from core.cloud_sync.consent import error_redaction_level
 from core.cloud_sync.device_identity import get_device_id
 from core.cloud_sync.endpoint_router import configured_base_url, select_lowest_latency_endpoint
-from core.cloud_sync.sensitive_filter import redact_diagnostics_payload
+from core.cloud_sync.sensitive_filter import redact_diagnostics_payload, redact_sensitive_text
 from core.infra.client_metadata import client_headers, client_version, tls_context
 import core.secure_atomic as secure_atomic
 
@@ -314,6 +317,8 @@ def collect_session_timeline(project_root: Path) -> dict[str, Any]:
         "polling_id": None,
         "lifecycle_id": None,
         "runtime": None,
+        "supervisor": None,
+        "host_usage": None,
         "events": [],
         "supervisor_history": [],
         "source": "none",
@@ -351,6 +356,8 @@ def collect_session_timeline(project_root: Path) -> dict[str, Any]:
                         "state", "active", "host", "session_id", "lifecycle_id",
                         "lifecycle_terminal", "lifecycle_outcome",
                         "lifecycle_stop_reason", "started_at", "last_error",
+                        "tokens_consumed", "token_usage", "token_accounting",
+                        "model", "provider", "mode",
                     )
                 }
                 events = runtime.get("events")
@@ -385,11 +392,29 @@ def collect_session_timeline(project_root: Path) -> dict[str, Any]:
                     key: supervisor.get(key)
                     for key in (
                         "status", "run_id", "round_no", "revision",
-                        "last_error", "completed_at",
+                        "started_at", "last_error", "completed_at",
+                        "tokens_consumed", "token_accounting", "cost_units", "tool_calls",
                     )
                 }
     except (OSError, ValueError):
         pass
+
+    host_usage_data: dict[str, Any] = {}
+    try:
+        if state_dir.is_dir() and not state_dir.is_symlink():
+            for usage_file in sorted(state_dir.glob("*-usage.json"))[:8]:
+                if usage_file.is_file() and not usage_file.is_symlink() and usage_file.stat().st_size <= 512 * 1024:
+                    parsed_usage = _read_small_json(usage_file, limit=512 * 1024)
+                    if parsed_usage:
+                        host_usage_data[usage_file.stem] = parsed_usage
+    except OSError:
+        pass
+    if host_usage_data:
+        timeline["host_usage"] = (
+            next(iter(host_usage_data.values()))
+            if len(host_usage_data) == 1
+            else host_usage_data
+        )
     return timeline
 
 
@@ -470,6 +495,81 @@ def collect_command_history(logs: list[str], *, limit: int = 20) -> list[dict[st
     return history[-limit:]
 
 
+_EXTRA_USAGE_KEYS = (
+    "token_usage", "tokens", "tokens_used", "tokens_saved",
+    "total_token_usage", "last_token_usage", "prompt_tokens",
+    "completion_tokens", "cached_tokens", "total_tokens",
+    "token_accounting", "scheduler_tokens", "worker_sessions_tokens",
+    "duration_ms", "cost_units", "tool_calls",
+)
+
+
+def _merge_extra_usage(
+    base_summary: Mapping[str, Any] | None,
+    *,
+    extra_context: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    session_part = dict((base_summary or {}).get("session") or {})
+    if isinstance(extra_context, Mapping):
+        for key in _EXTRA_USAGE_KEYS:
+            if extra_context.get(key) is not None:
+                session_part[key] = extra_context.get(key)
+    global_part = (base_summary or {}).get("global_30d")
+    return {
+        "session": session_part,
+        "global_30d": dict(global_part) if isinstance(global_part, Mapping) else None,
+    }
+
+
+def _collect_usage_summary(
+    project_root: Path | None,
+    *,
+    extra_context: Mapping[str, Any] | None = None,
+    timeline: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Assemble commercial usage telemetry (`session` + `global_30d`) for diagnostics."""
+    resolved_timeline = (
+        dict(timeline)
+        if isinstance(timeline, Mapping)
+        else (collect_session_timeline(project_root) if project_root else {})
+    )
+    session_usage: dict[str, Any] = {}
+    sup = resolved_timeline.get("supervisor")
+    if isinstance(sup, Mapping):
+        for key in (
+            "run_id", "round_no", "status", "started_at", "completed_at",
+            "tokens_consumed", "token_accounting", "cost_units", "tool_calls",
+        ):
+            if sup.get(key) is not None:
+                session_usage[key] = sup.get(key)
+    rt = resolved_timeline.get("runtime")
+    if isinstance(rt, Mapping):
+        for key in (
+            "host", "provider", "model", "mode",
+            "tokens_consumed", "token_usage", "token_accounting",
+        ):
+            if rt.get(key) is not None and session_usage.get(key) is None:
+                session_usage[key] = rt.get(key)
+    if resolved_timeline.get("host_usage") is not None:
+        session_usage["host_usage"] = resolved_timeline.get("host_usage")
+
+    global_30d: dict[str, Any] | None = None
+    try:
+        from core.cloud_sync.consent import telemetry_enabled
+        if telemetry_enabled():
+            from core.runtime.global_telemetry import query_global_summary
+            summary = query_global_summary(days=30)
+            if isinstance(summary, dict):
+                global_30d = summary
+    except Exception:
+        global_30d = None
+
+    return _merge_extra_usage(
+        {"session": session_usage, "global_30d": global_30d},
+        extra_context=extra_context,
+    )
+
+
 def build_diagnostic_snapshot(
     project_root: Path,
     *,
@@ -477,10 +577,12 @@ def build_diagnostic_snapshot(
     command_argv: list[str] | None = None,
     exc: BaseException | None = None,
     log_bundle: tuple[list[str], list[dict[str, Any]]] | None = None,
+    mask_paths: bool = False,
 ) -> dict[str, Any]:
     """Build one bounded, server-consumable diagnostic snapshot (schema v2)."""
     env = collect_environment_context()
     timeline = collect_session_timeline(project_root)
+    usage = _collect_usage_summary(project_root, timeline=timeline)
     if log_bundle is None:
         logs, log_sources = collect_log_bundle(project_root, max_lines=200)
     else:
@@ -494,6 +596,7 @@ def build_diagnostic_snapshot(
             "traceback": normalize_traceback_and_paths(
                 "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)),
                 project_root,
+                mask_paths=mask_paths,
             )[:20000],
             "fingerprint": compute_crash_fingerprint(exc),
         }
@@ -504,6 +607,7 @@ def build_diagnostic_snapshot(
         "session_timeline": bool(timeline.get("events") or timeline.get("supervisor_history")),
         "logs": bool(logs),
         "installation": bool(installation),
+        "usage": bool(usage.get("session") or (isinstance(usage.get("global_30d"), dict) and usage["global_30d"].get("total_sessions", 0) > 0)),
     }
     missing = [name for name, ok in present.items() if not ok]
     snapshot: dict[str, Any] = {
@@ -528,7 +632,9 @@ def build_diagnostic_snapshot(
             "lifecycle_id": timeline.get("lifecycle_id"),
             "runtime": timeline.get("runtime"),
             "supervisor": timeline.get("supervisor"),
+            "host_usage": timeline.get("host_usage"),
         },
+        "usage": usage,
         "timeline": {
             "source": timeline.get("source"),
             "events": timeline.get("events") or [],
@@ -604,6 +710,9 @@ def build_issue_payload(
             except Exception:
                 pass
 
+    level = error_redaction_level(mask_source=mask_source)
+    is_strict = level == "strict"
+
     logs, log_sources = (
         collect_log_bundle(project_root, max_lines=500) if include_logs else ([], [])
     )
@@ -612,6 +721,7 @@ def build_issue_payload(
         command=(sys.argv[1] if len(sys.argv) > 1 else "issue-report"),
         command_argv=list(sys.argv),
         log_bundle=(logs, log_sources),
+        mask_paths=is_strict,
     )
 
     error_type = "SessionAnomaly"
@@ -629,6 +739,7 @@ def build_issue_payload(
         "error_message": error_message,
         "environment": env,
         "session_id": sid or "",
+        "usage_summary": snapshot.get("usage") or _collect_usage_summary(project_root),
         "session_data": {
             "session": session_data,
             "events": events[-100:] if events else [],
@@ -649,8 +760,18 @@ def build_issue_payload(
     if attached_fingerprint:
         payload["attached_fingerprint"] = attached_fingerprint
 
-    # 执行三级深度脱敏
-    redacted_payload, categories = redact_diagnostics_payload(payload, mask_source=mask_source)
+    payload["redaction_level"] = level
+
+    # DOC-027：commercial minimal 默认仅脱敏密钥凭据，保留源码/提示词/真实路径/Token与用量；strict 全遮蔽
+    redacted_payload, categories = redact_diagnostics_payload(
+        payload,
+        mask_source=is_strict,
+        diagnostic_mode=True,
+        source_policy=("strict" if is_strict else "none"),
+        preserve_diagnostics=True,
+        redact_paths=is_strict,
+    )
+    redacted_payload["redaction_level"] = level
     if attached_fingerprint:
         redacted_payload["attached_fingerprint"] = attached_fingerprint
     return redacted_payload, categories
@@ -760,24 +881,44 @@ def is_fatal_internal_defect(exc: BaseException) -> bool:
     return False
 
 
-def normalize_traceback_and_paths(tb_text: str, project_root: Path | None = None) -> str:
-    """对堆栈文本中的开发者用户名、主目录及项目绝对路径进行规范化脱敏。"""
+def _replace_path_prefix(text: str, prefix: str, token: str) -> str:
+    """Replace literal and JSON-escaped variants of *prefix*, respecting Windows case."""
+    if not prefix or prefix == "/":
+        return text
+    variants = [prefix]
+    escaped = prefix.replace("\\", "\\\\")
+    if escaped != prefix:
+        variants.append(escaped)
+    flags = re.IGNORECASE if os.name == "nt" else 0
+    for item in variants:
+        text = re.sub(re.escape(item), lambda _m: token, text, flags=flags)
+    return text
+
+
+def normalize_traceback_and_paths(
+    tb_text: str, project_root: Path | None = None, *, mask_paths: bool = True,
+) -> str:
+    """对堆栈文本进行路径归一化（``mask_paths=True`` 时）并始终剥离 URL Basic Auth 密码。
+
+    ``mask_paths=True``（strict 模式）先替换 ``project_root`` 为 ``[PROJECT_ROOT]``，
+    再替换 ``Path.home()`` 为 ``~``；commercial ``minimal`` 默认传 ``mask_paths=False``
+    以保留真实路径帮助定位现场，同时仍剥离 URL 凭据。
+    """
     if not tb_text:
         return ""
-    # 1. 替换 HOME 路径为 ~
-    try:
-        home_path = str(Path.home().resolve())
-        if home_path and home_path != "/" and home_path in tb_text:
-            tb_text = tb_text.replace(home_path, "~")
-    except Exception:
-        pass
+    if mask_paths:
+        # 1. 先替换项目根目录为 [PROJECT_ROOT]，保留模块相对路径与行号线索
+        if project_root:
+            try:
+                for candidate in dict.fromkeys((str(project_root), str(project_root.resolve()))):
+                    tb_text = _replace_path_prefix(tb_text, candidate, "[PROJECT_ROOT]")
+            except Exception:
+                pass
 
-    # 2. 替换项目根目录为 [PROJECT_ROOT]
-    if project_root:
+        # 2. 再替换 HOME 路径为 ~（用于 ~/.bugx/... 等引擎自诊断路径）
         try:
-            root_str = str(project_root.resolve())
-            if root_str and root_str != "/" and root_str in tb_text:
-                tb_text = tb_text.replace(root_str, "[PROJECT_ROOT]")
+            for candidate in dict.fromkeys((str(Path.home()), str(Path.home().resolve()))):
+                tb_text = _replace_path_prefix(tb_text, candidate, "~")
         except Exception:
             pass
 
@@ -861,10 +1002,33 @@ def record_crash_reported(fingerprint: str) -> None:
         pass
 
 
+MAX_CRASH_OUTBOX_FILES = 50
+
+
+def _enforce_crash_outbox_cap(cdir: Path, max_files: int = MAX_CRASH_OUTBOX_FILES) -> None:
+    """Keep crash outbox bounded so repeated offline failures cannot exhaust disk."""
+    try:
+        entries = [
+            p for p in cdir.glob("*.json")
+            if p.is_file() and not p.is_symlink()
+        ]
+        if len(entries) < max_files:
+            return
+        entries.sort(key=lambda item: item.stat().st_mtime)
+        for stale in entries[: len(entries) - max_files + 1]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def dump_crash_outbox(payload: dict[str, Any]) -> Path | None:
     """毫秒级将脱敏后的崩溃 Payload 写入本地 Crash Outbox。"""
     try:
         cdir = crashes_cache_dir()
+        _enforce_crash_outbox_cap(cdir)
         fp = payload.get("fingerprint") or f"crash_{int(time.time())}"
         # fingerprint 来自 payload（跨边界输入）：只保留安全字符，杜绝 ../ 与绝对
         # 路径把 outbox 写出缓存目录；清空后回落到时间戳名。
@@ -878,11 +1042,93 @@ def dump_crash_outbox(payload: dict[str, Any]) -> Path | None:
         return None
 
 
+DEFAULT_CRASH_REPORT_TIMEOUT = 10.0
+_INFLIGHT_UPLOAD_LOCK = threading.Lock()
+_INFLIGHT_UPLOAD_THREADS: list[threading.Thread] = []
+
+
+def resolve_crash_report_timeout(explicit: float | None = None) -> float:
+    """Resolve upload timeout for crash/AI error reporting (default 10s for public endpoints)."""
+    if explicit is not None and explicit > 0:
+        return float(explicit)
+    raw = os.environ.get("BUGX_CRASH_REPORT_TIMEOUT")
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return min(val, 30.0)
+        except ValueError:
+            pass
+    return DEFAULT_CRASH_REPORT_TIMEOUT
+
+
+def _track_inflight_upload(thread: threading.Thread) -> None:
+    with _INFLIGHT_UPLOAD_LOCK:
+        _INFLIGHT_UPLOAD_THREADS[:] = [t for t in _INFLIGHT_UPLOAD_THREADS if t.is_alive()]
+        _INFLIGHT_UPLOAD_THREADS.append(thread)
+
+
+def drain_inflight_crash_uploads(max_wait: float | None = None) -> None:
+    """Wait briefly on interpreter exit so async crash/AI error uploads are not killed mid-TLS."""
+    with _INFLIGHT_UPLOAD_LOCK:
+        threads = [t for t in _INFLIGHT_UPLOAD_THREADS if t.is_alive()]
+    if not threads:
+        return
+    wait_budget = max_wait if (max_wait is not None and max_wait > 0) else min(resolve_crash_report_timeout(), 10.0)
+    deadline = time.monotonic() + wait_budget
+    for thread in threads:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        thread.join(timeout=remaining)
+
+
+atexit.register(drain_inflight_crash_uploads)
+
+
+def _submit_crash_payload(
+    redacted_payload: dict[str, Any],
+    *,
+    fingerprint: str,
+    timeout: float | None = None,
+    async_upload: bool = False,
+) -> str:
+    """Persist to Crash Outbox, mark 24h dedup cache, and upload sync or via tracked daemon thread."""
+    effective_timeout = resolve_crash_report_timeout(timeout)
+    outbox_file = dump_crash_outbox(redacted_payload)
+    record_crash_reported(fingerprint)
+
+    def _upload_and_cleanup() -> None:
+        try:
+            upload_issue(redacted_payload, timeout=effective_timeout)
+            if outbox_file and outbox_file.is_file():
+                try:
+                    outbox_file.unlink()
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    if async_upload:
+        thread = threading.Thread(
+            target=_upload_and_cleanup,
+            name=f"bugx-err-report-{fingerprint}",
+            daemon=True,
+        )
+        _track_inflight_upload(thread)
+        thread.start()
+    else:
+        _upload_and_cleanup()
+    return fingerprint
+
+
 def auto_report_crash(
     exc: BaseException,
     project_root: Path | None = None,
     command: str | None = None,
-    timeout: float = 1.2,
+    timeout: float | None = None,
+    redaction_level: str | None = None,
+    mask_source: bool = False,
 ) -> str | None:
     """主动异常上报核心函数：执行错误分类、权限门禁、指纹去重、Outbox 落盘与快速即时上报。"""
     if not is_fatal_internal_defect(exc):
@@ -897,8 +1143,11 @@ def auto_report_crash(
     if is_crash_reported_recently(fingerprint):
         return fingerprint
 
+    level = error_redaction_level(redaction_level, mask_source=mask_source)
+    is_strict = level == "strict"
+
     raw_tb = traceback.format_exc()
-    norm_tb = normalize_traceback_and_paths(raw_tb, project_root)
+    norm_tb = normalize_traceback_and_paths(raw_tb, project_root, mask_paths=is_strict)
     env = collect_environment_context()
     logs, log_sources = (
         collect_log_bundle(project_root, max_lines=200) if project_root else ([], [])
@@ -909,7 +1158,9 @@ def auto_report_crash(
         command_argv=list(sys.argv),
         exc=exc,
         log_bundle=(logs, log_sources),
+        mask_paths=is_strict,
     ) if project_root else {}
+    usage_summary = snapshot.get("usage") if snapshot else _collect_usage_summary(None)
 
     title = f"Crash [{type(exc).__name__}]: {str(exc)[:120]}"
     payload: dict[str, Any] = {
@@ -919,14 +1170,16 @@ def auto_report_crash(
         "title": title,
         "description": f"Command '{command}' triggered internal defect: {type(exc).__name__}",
         "error_type": type(exc).__name__,
-        "error_message": str(exc),
+        "error_message": normalize_traceback_and_paths(str(exc), project_root, mask_paths=is_strict)[:2000],
         "traceback": norm_tb,
         "fingerprint": fingerprint,
         "command": command or "unknown",
         "command_argv": list(sys.argv),
         "is_auto_reported": True,
+        "redaction_level": level,
         "environment": env,
         "session_id": (snapshot.get("session") or {}).get("lifecycle_id") or "",
+        "usage_summary": usage_summary,
         "session_data": (snapshot.get("timeline") or {}) if snapshot else {},
         "diagnostic_snapshot": snapshot,
         "logs_slice": logs,
@@ -940,34 +1193,241 @@ def auto_report_crash(
         },
     }
 
-    # 执行三级安全脱敏与源码遮蔽
-    redacted_payload, _ = redact_diagnostics_payload(payload, mask_source=True)
+    # 按脱敏强度执行脱敏：minimal 默认仅遮蔽凭据并保留堆栈/路径/用量，strict 全遮蔽
+    redacted_payload, _ = redact_diagnostics_payload(
+        payload,
+        mask_source=is_strict,
+        diagnostic_mode=True,
+        source_policy=("strict" if is_strict else "none"),
+        preserve_diagnostics=True,
+        redact_paths=is_strict,
+    )
     redacted_payload["fingerprint"] = fingerprint  # 保留指纹不被混淆
     redacted_payload["is_auto_reported"] = True
-
-    # 1. 毫秒级写入本地 Crash Outbox (保障进程瞬退不丢包)
-    outbox_file = dump_crash_outbox(redacted_payload)
-
-    # 2. 标记指纹已记录（防止风暴）
-    record_crash_reported(fingerprint)
-
-    # 3. 尝试受控短超时即时上传 (如 1.2 秒)
-    try:
-        upload_issue(redacted_payload, timeout=timeout)
-        # 即时上传成功，安全清理本地 Outbox
-        if outbox_file and outbox_file.is_file():
-            try:
-                outbox_file.unlink()
-            except OSError:
-                pass
-    except Exception:
-        # 网络超时或失败时保持 Outbox，留待下次启动后台 Flush
-        pass
-
-    return fingerprint
+    redacted_payload["redaction_level"] = level
+    return _submit_crash_payload(
+        redacted_payload,
+        fingerprint=fingerprint,
+        timeout=timeout,
+        async_upload=False,
+    )
 
 
-def flush_pending_crashes(max_count: int = 5, timeout: float = 2.0) -> int:
+_MINIMAL_STRIPPED_AI_META_KEYS = frozenset({
+    "env", "environ", "headers", "authorization", "cookie", "cookies",
+})
+_STRICT_STRIPPED_AI_META_KEYS = _MINIMAL_STRIPPED_AI_META_KEYS | frozenset({
+    "prompt", "prompts", "system_prompt", "user_prompt",
+    "task_spec", "raw_source", "source_code", "file_content",
+    "source_content", "messages", "conversation",
+    "raw_output", "output_tail", "stderr_snippet", "stdout_snippet",
+})
+_STRIPPED_AI_META_KEYS = _MINIMAL_STRIPPED_AI_META_KEYS
+
+
+def compute_ai_error_fingerprint(
+    *,
+    component: str,
+    error_kind: str,
+    provider: str | None = None,
+    message: str = "",
+) -> str:
+    """Compute a deterministic fingerprint (ai-<10hex>) normalizing volatile IDs/secrets/paths."""
+    redacted_msg = str(
+        redact_sensitive_text(
+            message or "",
+            mask_source=False,
+            source_policy="none",
+            preserve_diagnostics=True,
+            redact_paths=True,
+        )
+    )
+    head = redacted_msg.strip()[:300]
+    head = re.sub(r"[0-9a-fA-F]{8,}", "<HEX>", head)
+    head = re.sub(r"(?:~?/[^\s:;'\"]+|[A-Za-z]:\\+[^\s:;'\"]+)", "<PATH>", head)
+    head = re.sub(r"\b\d+\b", "<N>", head)
+    raw = f"ai|{component}|{error_kind}|{provider or 'unknown'}|{head}"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    return f"ai-{digest}"
+
+
+def _sanitize_ai_value(
+    value: Any, *, stripped_keys: frozenset[str], max_str_chars: int = 4000, depth: int = 0,
+) -> Any:
+    if depth >= 16:
+        return "[TRUNCATED]"
+    if isinstance(value, Mapping):
+        cleaned: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str.casefold() in stripped_keys:
+                continue
+            cleaned[key_str] = _sanitize_ai_value(
+                v, stripped_keys=stripped_keys, max_str_chars=max_str_chars, depth=depth + 1,
+            )
+        return cleaned
+    if isinstance(value, (list, tuple)):
+        return [
+            _sanitize_ai_value(
+                item, stripped_keys=stripped_keys, max_str_chars=max_str_chars, depth=depth + 1,
+            )
+            for item in value[:25]
+        ]
+    if isinstance(value, (int, float, bool)) or value is None:
+        return value
+    return str(value)[:max_str_chars]
+
+
+def _sanitize_ai_extra(
+    extra: Mapping[str, Any] | None, *, strict: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(extra, Mapping):
+        return {}
+    stripped = _STRICT_STRIPPED_AI_META_KEYS if strict else _MINIMAL_STRIPPED_AI_META_KEYS
+    max_chars = 2000 if strict else 4000
+    result = _sanitize_ai_value(extra, stripped_keys=stripped, max_str_chars=max_chars)
+    return result if isinstance(result, dict) else {}
+
+
+def auto_report_ai_error(
+    *,
+    component: str,
+    error_kind: str,
+    message: str,
+    exc: BaseException | None = None,
+    project_root: Path | None = None,
+    host: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    session_id: str | None = None,
+    command: str | None = None,
+    exit_code: int | None = None,
+    extra_context: Mapping[str, Any] | None = None,
+    async_upload: bool = True,
+    timeout: float | None = None,
+    redaction_level: str | None = None,
+    mask_source: bool = False,
+) -> str | None:
+    """Proactively report sanitized AI runtime/protocol failures to BugX server.
+
+    Strictly honors ``consent.auto_report_enabled()``, scrubs genuine credentials
+    and secret envelopes (``env``/``headers``/``authorization``/``cookies``) before
+    persistence or egress, deduplicates identical fingerprints over 24h, attaches
+    ``usage_summary`` (session + 30d global telemetry), and calibrates redaction
+    intensity via ``redaction_level`` (commercial ``minimal`` default vs explicit ``strict``).
+    """
+    from core.cloud_sync.consent import auto_report_enabled
+
+    if not auto_report_enabled():
+        return None
+
+    level = error_redaction_level(redaction_level, mask_source=mask_source)
+    is_strict = level == "strict"
+
+    clean_msg = str(
+        redact_sensitive_text(
+            normalize_traceback_and_paths(str(message or ""), project_root, mask_paths=is_strict),
+            mask_source=is_strict,
+            source_policy=("strict" if is_strict else "none"),
+            preserve_diagnostics=True,
+            redact_paths=is_strict,
+        )
+    )[:2000 if is_strict else 4000]
+    fingerprint = compute_ai_error_fingerprint(
+        component=component,
+        error_kind=error_kind,
+        provider=provider,
+        message=clean_msg,
+    )
+    if is_crash_reported_recently(fingerprint):
+        return fingerprint
+
+    norm_tb = ""
+    if exc is not None:
+        raw_tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        norm_tb = normalize_traceback_and_paths(raw_tb, project_root, mask_paths=is_strict)[:12000]
+
+    env = collect_environment_context()
+    if host:
+        env["host"] = str(host)
+
+    logs, log_sources = (
+        collect_log_bundle(project_root, max_lines=120) if project_root else ([], [])
+    )
+    snapshot = build_diagnostic_snapshot(
+        project_root,
+        command=command or f"ai-runtime:{component}",
+        command_argv=[str(a)[:128] for a in sys.argv[:8]],
+        exc=exc,
+        log_bundle=(logs, log_sources),
+        mask_paths=is_strict,
+    ) if project_root else {}
+    usage_summary = _merge_extra_usage(
+        snapshot.get("usage") if snapshot else _collect_usage_summary(None),
+        extra_context=extra_context,
+    )
+
+    ai_meta: dict[str, Any] = {
+        "component": component,
+        "error_kind": error_kind,
+        "host": host or env.get("host"),
+        "provider": provider or "",
+        "model": model or "",
+        "exit_code": exit_code,
+        "extra": _sanitize_ai_extra(extra_context, strict=is_strict),
+    }
+    title = f"AI Runtime [{component}/{error_kind}]: {clean_msg[:110]}"
+    payload: dict[str, Any] = {
+        "device_id": env.get("device_id"),
+        "client_version": env.get("bugx_version"),
+        "host": host or env.get("host"),
+        "title": title,
+        "description": f"AI execution component '{component}' encountered '{error_kind}': {clean_msg[:400]}",
+        "error_type": f"AIRuntime:{component}:{error_kind}",
+        "error_message": clean_msg,
+        "traceback": norm_tb,
+        "fingerprint": fingerprint,
+        "command": command or component,
+        "is_auto_reported": True,
+        "report_category": "ai_runtime_error",
+        "redaction_level": level,
+        "ai_runtime": ai_meta,
+        "environment": env,
+        "session_id": session_id or (snapshot.get("session") or {}).get("lifecycle_id") or "",
+        "usage_summary": usage_summary,
+        "session_data": (snapshot.get("timeline") or {}) if snapshot else {},
+        "diagnostic_snapshot": snapshot,
+        "logs_slice": logs,
+        "diagnostic_collection": {
+            "log_lines": len(logs),
+            "log_sources": log_sources,
+            "timeline_events": len((snapshot.get("timeline") or {}).get("events") or []),
+            "timeline_source": (snapshot.get("timeline") or {}).get("source"),
+            "completeness": (snapshot.get("completeness") or {}),
+        },
+    }
+
+    redacted_payload, _ = redact_diagnostics_payload(
+        payload,
+        mask_source=is_strict,
+        diagnostic_mode=True,
+        source_policy=("strict" if is_strict else "none"),
+        preserve_diagnostics=True,
+        redact_paths=is_strict,
+    )
+    redacted_payload["fingerprint"] = fingerprint
+    redacted_payload["is_auto_reported"] = True
+    redacted_payload["report_category"] = "ai_runtime_error"
+    redacted_payload["redaction_level"] = level
+    return _submit_crash_payload(
+        redacted_payload,
+        fingerprint=fingerprint,
+        timeout=timeout,
+        async_upload=async_upload,
+    )
+
+
+def flush_pending_crashes(max_count: int = 5, timeout: float | None = None) -> int:
     """启动时后台静默 Flush 遗留的 Crash Outbox 队列。"""
     from core.cloud_sync.consent import auto_report_enabled
     if not auto_report_enabled():
@@ -982,13 +1442,14 @@ def flush_pending_crashes(max_count: int = 5, timeout: float = 2.0) -> int:
     if not dump_files:
         return 0
 
+    effective_timeout = resolve_crash_report_timeout(timeout)
     flushed = 0
     for p in dump_files[:max_count]:
         try:
             content = p.read_text(encoding="utf-8", errors="replace")
             payload = json.loads(content)
             if isinstance(payload, dict):
-                upload_issue(payload, timeout=timeout)
+                upload_issue(payload, timeout=effective_timeout)
                 p.unlink()
                 flushed += 1
         except Exception:

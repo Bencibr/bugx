@@ -355,23 +355,49 @@ class StateStore:
             self.state_path.with_name(self.state_path.name + ".coverage.bak.json"),
         )
 
-    def write_coverage_generation(self, state: RunState) -> str:
-        """coverage 落 sidecar 双代：cur=本代(revision)，bak=上一代。
+    @staticmethod
+    def _coverage_content_digest(coverage: dict[str, str]) -> str:
+        import hashlib as _hl
 
-        写序固定为 coverage.bak ← coverage.cur → backup → primary → revision
-        （栅栏最后），任一崩溃窗都能由 (revision, bak) 配对恢复出一致 coverage。
-        返回 sidecar blob 的 sha256（主快照里作为 coverage_sha256 绑定值）。
+        raw = json.dumps(
+            dict(sorted((str(k), str(v)) for k, v in coverage.items())),
+            ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False,
+        ).encode("utf-8")
+        return _hl.sha256(raw).hexdigest()
+
+    def write_coverage_generation(self, state: RunState) -> str:
+        """coverage 落 sidecar 双代：cur=本代, bak=上一代；内容未变时复用现有加密签名 sidecar。
+
+        当 ``coverage`` 字典内容字节哈希与磁盘 ``cur`` 中声明一致且字节校验无篡改时，
+        跳过对 70w 行大项目每次 claim/heartbeat 的重复 MB 级 JSON 序列化与双次 fsync。
         """
         import hashlib as _hl
 
         cur, bak = self._coverage_paths()
         if cur.is_symlink() or bak.is_symlink():
             raise WorkspacePathError(f"拒绝写符号链接 coverage sidecar: {cur}")
+        coverage_map = dict(sorted((state.coverage or {}).items()))
+        content_sha = self._coverage_content_digest(coverage_map)
+        expected_blob_sha = getattr(state, "coverage_sha256", None)
+        if cur.is_file() and expected_blob_sha:
+            try:
+                cur_bytes = cur.read_bytes()
+                if _hl.sha256(cur_bytes).hexdigest() == expected_blob_sha:
+                    cur_payload = json.loads(cur_bytes.decode("utf-8"))
+                    if (
+                        isinstance(cur_payload, dict)
+                        and cur_payload.get("schema") == "bugx-coverage-sidecar/1"
+                        and cur_payload.get("content_sha256") == content_sha
+                    ):
+                        return expected_blob_sha
+            except (OSError, ValueError, UnicodeError):
+                pass
         blob = json.dumps(
             {
                 "schema": "bugx-coverage-sidecar/1",
                 "revision": int(state.revision),
-                "coverage": dict(sorted((state.coverage or {}).items())),
+                "content_sha256": content_sha,
+                "coverage": coverage_map,
             },
             ensure_ascii=False, separators=(",", ":"), sort_keys=True, allow_nan=False,
         ).encode("utf-8") + b"\n"
@@ -380,30 +406,40 @@ class StateStore:
         atomic_write_bytes(cur, blob)
         return _hl.sha256(blob).hexdigest()
 
-    def _load_coverage_for_revision(self, revision: int) -> dict[str, str] | None:
+    def _load_coverage_for_revision(
+        self, revision: int, *, expected_sha256: str | None = None,
+    ) -> dict[str, str] | None:
+        import hashlib as _hl
+
         cur, bak = self._coverage_paths()
         for path in (cur, bak):
             try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+                raw_bytes = path.read_bytes()
+                if expected_sha256:
+                    if _hl.sha256(raw_bytes).hexdigest() != expected_sha256:
+                        continue
+                payload = json.loads(raw_bytes.decode("utf-8"))
+            except (OSError, ValueError, UnicodeError):
                 continue
-            if (
-                isinstance(payload, dict)
-                and payload.get("schema") == "bugx-coverage-sidecar/1"
-                and int(payload.get("revision") or 0) == int(revision)
-                and isinstance(payload.get("coverage"), dict)
-            ):
+            if not isinstance(payload, dict) or payload.get("schema") != "bugx-coverage-sidecar/1":
+                continue
+            if not isinstance(payload.get("coverage"), dict):
+                continue
+            if expected_sha256 or int(payload.get("revision") or 0) == int(revision):
                 return {str(k): str(v) for k, v in payload["coverage"].items()}
         return None
 
     def _merge_coverage_sidecar(self, state: RunState) -> None:
-        """分片读回：主快照不含 coverage 时按 revision 配对 sidecar（fail-closed）。"""
+        """分片读回：主快照不含 coverage 时按 SHA-256 或 revision 配对 sidecar（fail-closed）。"""
         if state.coverage or not getattr(state, "coverage_sha256", None):
             return
-        coverage = self._load_coverage_for_revision(int(state.revision))
+        coverage = self._load_coverage_for_revision(
+            int(state.revision),
+            expected_sha256=getattr(state, "coverage_sha256", None),
+        )
         if coverage is None:
             raise PersistenceError(
-                "RECOVERY_REQUIRED: coverage sidecar 与快照 revision 不匹配: "
+                "RECOVERY_REQUIRED: coverage sidecar 与快照 revision/sha256 不匹配: "
                 f"revision={state.revision}"
             )
         state.coverage = coverage

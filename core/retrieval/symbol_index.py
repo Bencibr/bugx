@@ -28,6 +28,7 @@ import hashlib
 import os
 import re
 import sqlite3
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, field, replace
 from fnmatch import fnmatchcase
 
@@ -453,36 +454,61 @@ def _decode_source(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
 
 
+DEFAULT_SOURCE_CACHE_BYTES = 32 * 1024 * 1024
+
+
+def _source_cache_budget_bytes() -> int:
+    raw = os.environ.get("BUGX_SOURCE_CACHE_BYTES")
+    if raw:
+        try:
+            parsed = int(raw.strip())
+            if parsed >= 1024:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_SOURCE_CACHE_BYTES
+
+
 class SourceContentCache:
-    """Per-pass cache of raw source bytes so a pass reads each file once.
+    """Bounded per-pass LRU cache of raw source bytes so 2M+ LoC passes stay memory-safe.
 
     BugX re-reads every source file two to three times per pass: ``parse_file``
     for symbols, ``file_sha256`` for the content hash, and again when the
-    project graph re-parses Python sources.  Threading one cache through a pass
-    collapses those into a single read per file.
+    project graph re-parses Python sources. Threading one bounded LRU cache
+    through a pass eliminates repeated disk I/O while capping RAM usage at
+    ``max_bytes`` (default 32 MiB, override via ``BUGX_SOURCE_CACHE_BYTES``).
 
     Lifetime is deliberately a *single pass* (one ``index_repository`` /
     ``audit_units`` / ``inventory_snapshot`` / ``build_graph`` call), never a
-    process-global memo.  The audit engine re-runs against a workspace that can
-    change between passes (edits, ``git checkout``, generated files), so a
-    process-wide cache would silently serve stale content.  Read failures are
-    not cached, so an unreadable file still raises the same ``OSError`` on every
-    attempt and a mid-pass change is never masked by a cached failure.
+    process-global memo. Read failures are never cached.
     """
 
-    __slots__ = ("_bytes",)
+    __slots__ = ("_bytes", "_max_bytes", "_total_bytes")
 
-    def __init__(self) -> None:
-        self._bytes: dict[Path, bytes] = {}
+    def __init__(self, max_bytes: int | None = None) -> None:
+        self._bytes: OrderedDict[Path, bytes] = OrderedDict()
+        self._max_bytes = max(1024, int(max_bytes)) if max_bytes is not None else _source_cache_budget_bytes()
+        self._total_bytes = 0
+
+    @property
+    def cached_bytes(self) -> int:
+        return self._total_bytes
 
     def read_bytes(self, path: Path) -> bytes:
-        """Return the file's bytes, hitting the disk at most once per pass."""
-        try:
-            return self._bytes[path]
-        except KeyError:
-            data = path.read_bytes()
+        """Return the file's bytes, evicting oldest cached blobs when over budget."""
+        existing = self._bytes.get(path)
+        if existing is not None:
+            self._bytes.move_to_end(path)
+            return existing
+        data = path.read_bytes()
+        size = len(data)
+        if size <= self._max_bytes:
+            while self._bytes and self._total_bytes + size > self._max_bytes:
+                _old_path, old_data = self._bytes.popitem(last=False)
+                self._total_bytes -= len(old_data)
             self._bytes[path] = data
-            return data
+            self._total_bytes += size
+        return data
 
     def read_text(self, path: Path) -> str:
         """Return the file as text with ``Path.read_text`` newline semantics."""
@@ -928,61 +954,167 @@ def _leaf_symbols(symbols: list[Symbol]) -> list[Symbol]:
     ]
 
 
+def _parse_index_entry_worker(
+    args: tuple[str, str, str, bool],
+) -> tuple[str, dict, list[dict], list[dict], int]:
+    """Top-level picklable worker building one repository-index file entry."""
+    root_str, path_str, backend, strict = args
+    root = Path(root_str)
+    path = Path(path_str)
+    return _build_index_entry(root, path, backend, strict, cache=None)
+
+
+def _build_index_entry(
+    root: Path,
+    path: Path,
+    backend: str,
+    strict: bool,
+    *,
+    cache: SourceContentCache | None = None,
+) -> tuple[str, dict, list[dict], list[dict], int]:
+    relative = path.relative_to(root).as_posix()
+    symbols, error, language = parse_file(path, backend, cache=cache)
+    try:
+        digest = file_sha256(path, cache)
+        size = path.stat().st_size
+    except OSError as exc:
+        if strict:
+            raise SourceDiscoveryError(f"源码读取失败 {path}: {exc}") from exc
+        digest = ""
+        size = 0
+        digest_status = "error"
+    else:
+        digest_status = "ok"
+    file_id = f"file:{relative}"
+    file_nodes: list[dict] = [{"id": file_id, "type": "file", "path": relative}]
+    file_edges: list[dict] = []
+    symbol_payload = []
+    for symbol in symbols:
+        item = asdict(symbol)
+        item.pop("start_byte", None)
+        item["scope"] = f"{relative}::{symbol.scope_name}"
+        symbol_payload.append(item)
+        symbol_id = f"symbol:{relative}::{symbol.qualified_name}"
+        file_nodes.append({"id": symbol_id, "type": "symbol", "path": relative, **item})
+        parent_id = (
+            f"symbol:{relative}::{symbol.parent}" if symbol.parent else file_id
+        )
+        file_edges.append({"type": "contains", "from": parent_id, "to": symbol_id})
+    file_record = {
+        "path": relative,
+        "language": language,
+        "parser": symbols[0].parser if symbols else (
+            "python-ast" if language == "python" else f"{language}-declaration"
+        ),
+        "error": error,
+        "content_hash": digest,
+        "size": size,
+        "digest_status": digest_status,
+        "symbols": symbol_payload,
+    }
+    return relative, file_record, file_nodes, file_edges, len(symbols)
+
+
+def _run_parallel_path_tasks(
+    root: Path,
+    paths: list[Path],
+    backend: str,
+    strict: bool,
+    worker_fn,
+    local_fn,
+    *,
+    progress_label: str,
+    parallel: bool = True,
+    min_parallel: int = 32,
+) -> dict[str, Any]:
+    """Shared bounded ProcessPool -> ThreadPool -> serial runner for large repos."""
+    total = len(paths)
+    results_by_rel: dict[str, Any] = {}
+    main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+    can_spawn = bool(main_file and os.path.isfile(main_file))
+    workers = min(os.cpu_count() or 4, 8)
+
+    if parallel and can_spawn and total >= min_parallel and (os.cpu_count() or 1) > 1:
+        tasks = [(str(root), str(p), backend, strict) for p in paths]
+        try:
+            with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+                for idx, item in enumerate(pool.map(worker_fn, tasks, chunksize=16), 1):
+                    results_by_rel[item[0]] = item
+                    if total >= 200 and idx % 200 == 0:
+                        print(
+                            f"[symbol_index] 并发{progress_label}进度: {idx}/{total}",
+                            file=sys.stderr, flush=True,
+                        )
+            return results_by_rel
+        except (OSError, PermissionError, RuntimeError, ValueError):
+            pending = [p for p in paths if p.relative_to(root).as_posix() not in results_by_rel]
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as tpool:
+                for idx, item in enumerate(tpool.map(local_fn, pending), 1):
+                    results_by_rel[item[0]] = item
+                    if len(pending) >= 200 and idx % 200 == 0:
+                        print(
+                            f"[symbol_index] 线程{progress_label}进度: {idx}/{len(pending)}",
+                            file=sys.stderr, flush=True,
+                        )
+            return results_by_rel
+
+    if parallel and total >= min_parallel and (os.cpu_count() or 1) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as tpool:
+            for idx, item in enumerate(tpool.map(local_fn, paths), 1):
+                results_by_rel[item[0]] = item
+                if total >= 200 and idx % 200 == 0:
+                    print(
+                        f"[symbol_index] 线程{progress_label}进度: {idx}/{total}",
+                        file=sys.stderr, flush=True,
+                    )
+        return results_by_rel
+
+    for idx, p in enumerate(paths, 1):
+        item = local_fn(p)
+        results_by_rel[item[0]] = item
+        if total >= 200 and idx % 200 == 0:
+            print(
+                f"[symbol_index] {progress_label}进度: {idx}/{total}",
+                file=sys.stderr, flush=True,
+            )
+    return results_by_rel
+
+
 def index_repository(
     root: Path, backend: str = "auto", strict: bool = False,
     *, cache: SourceContentCache | None = None,
+    parallel: bool = True,
 ) -> dict:
     root = root.resolve()
-    cache = cache if cache is not None else SourceContentCache()
+    source_paths = discover_source_paths(root, strict=strict)
+    ordered_rels = [p.relative_to(root).as_posix() for p in source_paths]
+    use_cache = cache if (cache is not None and not (parallel and len(source_paths) >= 32 and (os.cpu_count() or 1) > 1)) else None
+    if cache is not None and not parallel:
+        use_cache = cache
+    entries_by_rel = _run_parallel_path_tasks(
+        root,
+        source_paths,
+        backend,
+        strict,
+        _parse_index_entry_worker,
+        lambda p: _build_index_entry(root, p, backend, strict, cache=use_cache),
+        progress_label="索引",
+        parallel=parallel,
+        min_parallel=32,
+    )
     files: list[dict] = []
     nodes: list[dict] = []
     edges: list[dict] = []
-    for path in discover_source_paths(root, strict=strict):
-        relative = path.relative_to(root).as_posix()
-        symbols, error, language = parse_file(path, backend, cache=cache)
-        try:
-            digest = file_sha256(path, cache)
-            size = path.stat().st_size
-        except OSError as exc:
-            if strict:
-                raise SourceDiscoveryError(f"源码读取失败 {path}: {exc}") from exc
-            # 宽松模式必须让读失败在索引输出层可区分（F-RSI-20261115-284）：
-            # digest_status 与 parse 的 error 字段正交，二者可在同一文件共存，
-            # 避免"空 digest 文件"静默从索引消失、下游产生盲区。模式对齐
-            # code_analyzer._analyze_python_ast 的 parse_status（F-RSI-20261115-276）。
-            digest = ""
-            size = 0
-            digest_status = "error"
-        else:
-            digest_status = "ok"
-        file_id = f"file:{relative}"
-        nodes.append({"id": file_id, "type": "file", "path": relative})
-        symbol_payload = []
-        for symbol in symbols:
-            item = asdict(symbol)
-            # Byte offsets are an internal stable disambiguator for colliding
-            # AST scopes; they are not part of the public index payload schema.
-            item.pop("start_byte", None)
-            item["scope"] = f"{relative}::{symbol.scope_name}"
-            symbol_payload.append(item)
-            symbol_id = f"symbol:{relative}::{symbol.qualified_name}"
-            nodes.append({"id": symbol_id, "type": "symbol", "path": relative, **item})
-            parent_id = (
-                f"symbol:{relative}::{symbol.parent}" if symbol.parent else file_id
-            )
-            edges.append({"type": "contains", "from": parent_id, "to": symbol_id})
-        files.append({
-            "path": relative,
-            "language": language,
-            "parser": symbols[0].parser if symbols else (
-                "python-ast" if language == "python" else f"{language}-declaration"
-            ),
-            "error": error,
-            "content_hash": digest,
-            "size": size,
-            "digest_status": digest_status,
-            "symbols": symbol_payload,
-        })
+    symbol_count = 0
+    for rel in ordered_rels:
+        entry = entries_by_rel.get(rel)
+        if entry is None:
+            continue
+        _rel, file_record, file_nodes, file_edges, sym_n = entry
+        files.append(file_record)
+        nodes.extend(file_nodes)
+        edges.extend(file_edges)
+        symbol_count += sym_n
     return {
         "schema_version": SCHEMA_VERSION,
         "root": ".",
@@ -991,7 +1123,7 @@ def index_repository(
         "edges": edges,
         "summary": {
             "files": len(files),
-            "symbols": sum(len(item["symbols"]) for item in files),
+            "symbols": symbol_count,
             "parse_errors": sum(bool(item["error"]) for item in files),
             "digest_errors": sum(
                 1 for item in files if item["digest_status"] == "error"
@@ -1106,17 +1238,20 @@ class _PersistentSymbolCache:
     def put_many(self, rows: list[tuple[str, str, int, int, str, list[dict]]]) -> None:
         if self._conn is None or not rows:
             return
+        chunk_size = 1000
         try:
-            with self._conn:
-                self._conn.executemany(
-                    "INSERT OR REPLACE INTO unit_cache "
-                    "(rel_path, backend, size, mtime_ns, sha256, units_json) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
-                    [
-                        (rel, backend, size, mtime_ns, digest, json.dumps(units, ensure_ascii=False))
-                        for rel, backend, size, mtime_ns, digest, units in rows
-                    ],
-                )
+            for start in range(0, len(rows), chunk_size):
+                batch = rows[start:start + chunk_size]
+                with self._conn:
+                    self._conn.executemany(
+                        "INSERT OR REPLACE INTO unit_cache "
+                        "(rel_path, backend, size, mtime_ns, sha256, units_json) "
+                        "VALUES (?, ?, ?, ?, ?, ?)",
+                        [
+                            (rel, backend, size, mtime_ns, digest, json.dumps(units, ensure_ascii=False))
+                            for rel, backend, size, mtime_ns, digest, units in batch
+                        ],
+                    )
         except (sqlite3.Error, TypeError, ValueError):
             pass
 
@@ -1168,52 +1303,22 @@ def audit_units(
                     pass
             uncached.append(path)
 
-        total_uncached = len(uncached)
         new_cache_rows: list[tuple[str, str, int, int, str, list[dict]]] = []
-
-        main_file = getattr(sys.modules.get("__main__"), "__file__", None)
-        can_spawn = bool(main_file and os.path.isfile(main_file))
-        if parallel and can_spawn and total_uncached >= 32 and (os.cpu_count() or 1) > 1:
-            workers = min(os.cpu_count() or 4, 8)
-            tasks = [(str(root), str(p), backend, strict) for p in uncached]
-            try:
-                with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
-                    for idx, (rel, size, mtime_ns, digest, file_units) in enumerate(
-                        pool.map(_parse_audit_unit_worker, tasks, chunksize=16), 1,
-                    ):
-                        units_by_rel[rel] = file_units
-                        if digest:
-                            new_cache_rows.append((rel, backend, size, mtime_ns, digest, file_units))
-                        if total_uncached >= 200 and idx % 200 == 0:
-                            print(
-                                f"[symbol_index] 并发解析进度: {idx}/{total_uncached}",
-                                file=sys.stderr, flush=True,
-                            )
-            except (OSError, PermissionError, RuntimeError, ValueError):
-                # 受限沙箱或子进程启动失败时安全退回单进程路径
-                units_by_rel = {k: v for k, v in units_by_rel.items()}
-                new_cache_rows.clear()
-                for p in uncached:
-                    if p.relative_to(root).as_posix() not in units_by_rel:
-                        rel, size, mtime_ns, digest, file_units = _build_file_audit_units(
-                            root, p, backend, strict, cache=cache,
-                        )
-                        units_by_rel[rel] = file_units
-                        if digest:
-                            new_cache_rows.append((rel, backend, size, mtime_ns, digest, file_units))
-        else:
-            for idx, p in enumerate(uncached, 1):
-                rel, size, mtime_ns, digest, file_units = _build_file_audit_units(
-                    root, p, backend, strict, cache=cache,
-                )
-                units_by_rel[rel] = file_units
-                if digest:
-                    new_cache_rows.append((rel, backend, size, mtime_ns, digest, file_units))
-                if total_uncached >= 200 and idx % 200 == 0:
-                    print(
-                        f"[symbol_index] 解析进度: {idx}/{total_uncached}",
-                        file=sys.stderr, flush=True,
-                    )
+        parsed_by_rel = _run_parallel_path_tasks(
+            root,
+            uncached,
+            backend,
+            strict,
+            _parse_audit_unit_worker,
+            lambda p: _build_file_audit_units(root, p, backend, strict, cache=cache if not parallel else None),
+            progress_label="解析",
+            parallel=parallel,
+            min_parallel=32,
+        )
+        for rel, size, mtime_ns, digest, file_units in parsed_by_rel.values():
+            units_by_rel[rel] = file_units
+            if digest:
+                new_cache_rows.append((rel, backend, size, mtime_ns, digest, file_units))
 
         if persistent is not None and new_cache_rows:
             persistent.put_many(new_cache_rows)

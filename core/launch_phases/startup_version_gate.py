@@ -208,7 +208,7 @@ def installed_cli_version(root: Path) -> str | None:
     try:
         result = subprocess.run(
             [executable, "--version"], cwd=root, capture_output=True,
-            text=True, check=False, timeout=5,
+            text=True, encoding="utf-8", errors="replace", check=False, timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -240,8 +240,8 @@ def version_marker(path: Path) -> str | None:
     if not match:
         return None
     value = match.group(1)
-    if value == "0.1.22":
-        value = os.environ.get("BUGX_VERSION", "0.1.22")
+    if value == "0.1.23":
+        value = os.environ.get("BUGX_VERSION", "0.1.23")
     return value
 
 def startup_release_version(value: object) -> tuple[int, int, int] | None:

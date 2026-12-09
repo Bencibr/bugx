@@ -93,12 +93,30 @@ def precheck_shell_tokens(code: str, label: str) -> str | None:
     return None
 
 
-def wrap_positive_argv(code: str) -> list[str]:
-    return [sys.executable or "python3", "-c", _POS_EXEC_TEMPLATE.format(src=strip_runner_wrapper(code))]
+_WIN_SAFE_CMD_CODE_LIMIT = 8192
 
 
-def wrap_negative_argv(code: str) -> list[str]:
-    return [sys.executable or "python3", "-c", strip_runner_wrapper(code)]
+def _python_exec_argv(rendered: str, *, label: str, script_dir: Path | None = None) -> list[str]:
+    from core.infra.fs_walk import default_python_executable
+
+    exe = default_python_executable()
+    if len(rendered) > _WIN_SAFE_CMD_CODE_LIMIT:
+        target_dir = Path(script_dir) if script_dir is not None else Path(tempfile.gettempdir()) / "bugx-verify-scripts"
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        script_path = target_dir / f"poc_{label}_{_sha256_text(rendered)[:12]}.py"
+        secure_atomic.atomic_write_bytes(script_path, rendered.encode("utf-8"), mode=0o600, parent_mode=0o700)
+        return [exe, str(script_path)]
+    return [exe, "-c", rendered]
+
+
+def wrap_positive_argv(code: str, *, script_dir: Path | None = None) -> list[str]:
+    rendered = _POS_EXEC_TEMPLATE.format(src=strip_runner_wrapper(code))
+    return _python_exec_argv(rendered, label="pos", script_dir=script_dir)
+
+
+def wrap_negative_argv(code: str, *, script_dir: Path | None = None) -> list[str]:
+    rendered = strip_runner_wrapper(code)
+    return _python_exec_argv(rendered, label="neg", script_dir=script_dir)
 
 
 def normalize_max_attempts(value: int | None) -> int:
@@ -295,7 +313,7 @@ def build_verify_bundle(
         },
         "environment": {
             "cwd": ".",
-            "python_executable": sys.executable or "python3",
+            "python_executable": sys.executable or "python",
             "timeout_seconds": 30,
         },
         "last_diagnostic": dict(last_diagnostic) if isinstance(last_diagnostic, Mapping) else None,
@@ -450,11 +468,11 @@ def execute_verify_attempt(
     # 4. Build immutable-oracle recipe and execute via engine
     recipe = {
         "positive": {
-            "argv": wrap_positive_argv(norm_pos),
+            "argv": wrap_positive_argv(norm_pos, script_dir=vdir),
             "oracle": {"kind": "exit_code", "expected_exit_code": 1},
         },
         "negative_control": {
-            "argv": wrap_negative_argv(norm_neg),
+            "argv": wrap_negative_argv(norm_neg, script_dir=vdir),
             "oracle": {"kind": "exit_code", "expected_exit_code": 0},
         },
         "cwd": ".",

@@ -42,6 +42,8 @@ for _p in (str(_REPO_ROOT), str(_CORE_DIR), str(_CURRENT_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from core.infra.fs_walk import walk_filtered
+
 SCRIPT_DIR = _CURRENT_DIR
 MAX_FILES = 2000
 MAX_FILE_BYTES = 512 * 1024
@@ -142,26 +144,27 @@ def _ledger_module():
 
 
 def iter_source_files(root: Path, *, max_files: int = MAX_FILES) -> list[Path]:
-    """收集受预算约束的源码文件清单；符号链接目录不进入。"""
+    """收集受预算约束的源码文件清单；符号链接与构建/依赖目录早剪枝不进入。"""
     if not root.is_dir():
         raise ProbeError(f"--root 不是目录: {root}")
-    files: list[Path] = []
-    for path in sorted(root.rglob("*")):
-        if len(files) >= max_files:
-            break
-        if path.is_symlink() or not path.is_file():
-            continue
-        if any(part in SKIP_DIRS for part in path.relative_to(root).parts):
-            continue
-        if path.suffix.lower() not in SOURCE_EXTENSIONS:
-            continue
+
+    def _size_ok(path: Path) -> bool:
         try:
-            if path.stat().st_size > MAX_FILE_BYTES:
-                continue
+            return path.stat().st_size <= MAX_FILE_BYTES
         except OSError:
-            continue
-        files.append(path)
-    return files
+            return False
+
+    return list(
+        walk_filtered(
+            root,
+            extensions=SOURCE_EXTENSIONS,
+            skip_dirs=SKIP_DIRS,
+            follow_symlinks=False,
+            max_files=max_files,
+            sort_entries=True,
+            file_predicate=_size_ok,
+        )
+    )
 
 
 def scan(ledger_path: Path, root: Path, *, query: str = "",

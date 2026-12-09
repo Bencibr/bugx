@@ -104,8 +104,8 @@ def _version_from_text(path: Path, pattern: re.Pattern[str],
     except (OSError, UnicodeError):
         return None
     value = match.group(1) if match else None
-    if value == "0.1.22":
-        value = os.environ.get("BUGX_VERSION", "0.1.22").strip()
+    if value == "0.1.23":
+        value = os.environ.get("BUGX_VERSION", "0.1.23").strip()
     return value if value and VERSION_RE.fullmatch(value) else None
 
 
@@ -196,11 +196,18 @@ def _save_integrity_stat_cache(
 
 def _project_core_files(project: Path) -> set[str]:
     """Enumerate materialized compatibility-core files without following dirs."""
+    from core.infra.fs_walk import walk_filtered
+
     files: set[str] = set()
     if not project.is_dir() or project.is_symlink():
         return files
-    for path in project.rglob("*"):
-        if path.is_dir() or "__pycache__" in path.parts or path.suffix == ".pyc":
+    for path in walk_filtered(
+        project,
+        skip_dirs=frozenset({"__pycache__"}),
+        follow_symlinks=False,
+        sort_entries=False,
+    ):
+        if path.suffix == ".pyc":
             continue
         relative = path.relative_to(project)
         if relative.name in PROJECT_OWNED_CORE_NAMES or relative.name == "engine-integrity.json":

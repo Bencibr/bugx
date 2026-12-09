@@ -1,6 +1,6 @@
 # BugX Core Runtime Subsystem (核心运行时、环境与基础设施)
 
-> **版本契约**: `0.1.22` | **所属分层**: `Layer 0: 基础设施与操作系统抽象`
+> **版本契约**: `0.1.23` | **所属分层**: `Layer 0: 基础设施与操作系统抽象`
 > **工程规范**: 参见 [`docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md`](../../docs/02_architecture/05_ARCH_NOMENCLATURE_GUIDE.md)  
 > **守卫机制**: `scripts/verify_directory_indices.py` (100% 物理条目索引覆盖)
 
@@ -123,7 +123,7 @@ flowchart TD
 | `model_runner.py` | 多模型 CLI 适配器、调用执行容器与统一输出解析器 | `ProviderAdapter`, `RunnerAdapterError` |
 | `platform_adapter.py` | 移动真机与模拟器（ADB/iOS Simulator）底层命令桥接与状态提取 | `AdapterError`, `parse_adb_devices` |
 | `prep_validate.py` | 目标项目测试套件执行完备性与导入源真实性前置校验 | `default_record_for_root`, `check_test_import_source` |
-| `project_graph.py` | 基于 AST 与静态引用的项目调用图谱生成与业务流抽取 | `GraphError`, `build_graph` |
+| `project_graph.py` | 基于 AST 与静态引用的项目调用图谱生成（支持 `BUGX_GRAPH_MAX_FILES` fail-closed 截断，DOC-025）与业务流抽取 | `GraphError`, `build_graph` |
 | `project_init.py` | 新项目初始化引导、生成 `.bugx.json` 配置骨架与依赖安装 | `is_uninitialized_project`, `prepare_project` |
 | `project_profile.py` | 被测项目指纹提取、技术栈自动识别与依赖画像归档 | `project_profiler`, `ALIASES` |
 | `project_settings.py` | 加载、合并与强类型校验项目级与全局配置项 | `get_project_settings`, `resolve_project_dir_by_hash` |

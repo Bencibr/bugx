@@ -267,7 +267,7 @@ def _git_revision(root: Path) -> str:
         import subprocess
         result = subprocess.run(
             ["git", "-C", str(root), "rev-parse", "HEAD"],
-            capture_output=True, text=True, check=False, timeout=3,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=3,
         )
         revision = result.stdout.strip()
         if result.returncode == 0 and re.fullmatch(r"[0-9a-fA-F]{7,64}", revision):

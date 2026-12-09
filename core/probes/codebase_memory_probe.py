@@ -31,8 +31,12 @@ from pathlib import Path
 
 if __package__:
     from ..runtime.tool_install_targets import REQUIRED_TOOL_PACKAGE_SPECS
+    from ..infra.fs_walk import count_filtered_files, same_normalized_path
+    from ..infra.process_tree import popen_group_kwargs, terminate_process_tree
 else:
     from core.runtime.tool_install_targets import REQUIRED_TOOL_PACKAGE_SPECS
+    from core.infra.fs_walk import count_filtered_files, same_normalized_path
+    from core.infra.process_tree import popen_group_kwargs, terminate_process_tree
 
 PROJECT_URL = "https://github.com/DeusData/codebase-memory-mcp"
 RELEASE_URL = f"{PROJECT_URL}/releases"
@@ -46,8 +50,21 @@ EXCLUDED = {".git", ".opencode", "node_modules", "dist", "build", "vendor", ".ve
 # floor must sit above the observed cold start or a healthy install flips to
 # DEGRADED. The registry may raise this further from telemetry.
 CLI_TIMEOUT_SECONDS = 45
-CLI_TIMEOUT_MAX_SECONDS = 120
+CLI_TIMEOUT_MAX_SECONDS = 1800
 MAX_VERSION_CANDIDATES = 8
+SOURCE_COUNT_CAP = 250_000
+
+
+def _compute_index_timeout(
+    source_count: int,
+    base_timeout: float,
+    *,
+    truncated: bool = False,
+) -> float:
+    """Compute a bounded cold-indexing timeout scaled to pruned source count."""
+    effective_count = max(source_count, SOURCE_COUNT_CAP) if truncated else max(source_count, 0)
+    scaled = 60.0 + (min(effective_count, SOURCE_COUNT_CAP) * 0.035)
+    return min(float(CLI_TIMEOUT_MAX_SECONDS), max(float(base_timeout), scaled))
 
 
 def _cli_timeout_seconds() -> float:
@@ -209,23 +226,21 @@ def _run(args: list[str], *, stdin: str | None = None,
     The probe is an optional accelerator, so a hung daemon must degrade
     quickly and never hold the BugX startup gate.
     """
+    kwargs = popen_group_kwargs()
     process = subprocess.Popen(
         args, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        cwd=cwd, start_new_session=(os.name != "nt"),
-        env=env or _probe_environment(),
+        encoding="utf-8", errors="replace",
+        cwd=cwd, env=env or _probe_environment(), **kwargs,
     )
     try:
         stdout, stderr = process.communicate(input=stdin, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        if os.name != "nt":
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except (OSError, ProcessLookupError):
-                pass
-        else:  # pragma: no cover - Windows does not support process groups here.
-            process.kill()
-        stdout, stderr = process.communicate()
+        terminate_process_tree(process.pid, proc=process, grace_seconds=0.5)
+        try:
+            stdout, stderr = process.communicate(timeout=3)
+        except (OSError, subprocess.TimeoutExpired):
+            stdout, stderr = "", ""
         raise subprocess.TimeoutExpired(
             args, timeout, output=stdout, stderr=stderr,
         ) from exc
@@ -240,12 +255,17 @@ def _git_head(root: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+def _source_count_with_status(root: Path) -> tuple[int, bool]:
+    return count_filtered_files(
+        root,
+        extensions=SOURCE_SUFFIXES,
+        skip_dirs=EXCLUDED | {".bugx", "__pycache__", ".venv", "venv", "target"},
+        max_count=SOURCE_COUNT_CAP,
+    )
+
+
 def _source_count(root: Path) -> int:
-    count = 0
-    for path in root.rglob("*"):
-        if path.is_file() and path.suffix.lower() in SOURCE_SUFFIXES \
-                and not any(part in EXCLUDED for part in path.parts):
-            count += 1
+    count, _truncated = _source_count_with_status(root)
     return count
 
 
@@ -477,21 +497,29 @@ def inspect(
         (
             item for item in projects
             if isinstance(item, dict)
-            and Path(str(item.get("root_path", ""))).resolve() == root
+            and same_normalized_path(item.get("root_path"), root)
         ),
         None,
     )
     index_failure = ""
     index_created = False
+    cached_source_count: int | None = None
+    cached_source_truncated = False
     if not project and executable:
         # 恶性设计治理 (DOC-180)：发现未建立索引，直接就地自动构建知识图谱，严禁消极降级回退
+        cached_source_count, cached_source_truncated = _source_count_with_status(root)
+        index_timeout = _compute_index_timeout(
+            cached_source_count,
+            _cli_timeout_seconds(),
+            truncated=cached_source_truncated,
+        )
         try:
             idx_res = _run(
                 [
                     executable, "cli", "--quiet", "index_repository",
                     "--repo-path", str(root.resolve()),
                 ],
-                timeout=60, env=environment,
+                timeout=index_timeout, env=environment,
             )
             if idx_res.returncode == 0:
                 projects_result, retry_note, transient = _list_projects_with_retry(
@@ -523,7 +551,7 @@ def inspect(
                             (
                                 item for item in projects
                                 if isinstance(item, dict)
-                                and Path(str(item.get("root_path", ""))).resolve() == root
+                                and same_normalized_path(item.get("root_path"), root)
                             ),
                             None,
                         )
@@ -553,9 +581,17 @@ def inspect(
         edges = project.get("edges")
         stats_ok = type(nodes) is int and nodes >= 0 and type(edges) is int and edges >= 0
         if stats_ok:
-            source_count = _source_count(root)
+            if cached_source_count is not None:
+                source_count = cached_source_count
+                src_trunc = cached_source_truncated
+            else:
+                source_count, src_trunc = _source_count_with_status(root)
             graph_ok = nodes > 0 and not (source_count > 5 and nodes <= 2)
-            graph_detail = f"nodes={nodes}, edges={edges}, source_files={source_count}"
+            trunc_suffix = "+" if src_trunc else ""
+            graph_detail = (
+                f"nodes={nodes}, edges={edges}, source_files={source_count}{trunc_suffix}"
+                + (", source_count_truncated=true" if src_trunc else "")
+            )
         else:
             # list_projects omits counts unless detail=stats is requested. Missing
             # fields are unknown evidence, not proof that the graph has zero nodes.

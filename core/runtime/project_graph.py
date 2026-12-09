@@ -18,6 +18,7 @@ from pathlib import Path
 import argparse
 import ast
 import json
+import os
 import re
 import subprocess
 from collections import defaultdict, deque
@@ -618,7 +619,26 @@ def build_graph(root: Path, knowledge_graph: str = "auto", *,
     tree_sitter_edges = 0
     tree_sitter_statuses: set[str] = set()
     python_files = 0
-    for item in index["files"]:
+    raw_graph_limit = os.environ.get("BUGX_GRAPH_MAX_FILES")
+    max_graph_files: int | None = None
+    if raw_graph_limit:
+        try:
+            parsed_limit = int(raw_graph_limit.strip())
+            if parsed_limit >= 1:
+                max_graph_files = parsed_limit
+        except ValueError:
+            pass
+    files_to_scan = index["files"]
+    graph_truncated = False
+    if max_graph_files is not None and len(files_to_scan) > max_graph_files:
+        graph_truncated = True
+        parse_errors.append({
+            "path": ".",
+            "error": f"graph_file_limit_exceeded: {len(files_to_scan)} > {max_graph_files}",
+        })
+        files_to_scan = files_to_scan[:max_graph_files]
+
+    for item in files_to_scan:
         path = item["path"]
         if item.get("error"):
             parse_errors.append({"path": path, "error": item["error"]})
@@ -698,6 +718,7 @@ def build_graph(root: Path, knowledge_graph: str = "auto", *,
         "edges": [asdict(edge) for edge in unique.values()],
         "parse_errors": parse_errors,
         "complete": not parse_errors,
+        "graph_truncated": graph_truncated,
         "summary": {
             "files": index["summary"]["files"],
             "symbols": index["summary"]["symbols"],
@@ -705,6 +726,7 @@ def build_graph(root: Path, knowledge_graph: str = "auto", *,
             "calls": sum(edge.type == "calls" for edge in relationship_edges),
             "imports": sum(edge.type == "imports" for edge in relationship_edges),
             "parse_errors": len(parse_errors),
+            "graph_truncated": graph_truncated,
         },
     }
     try:

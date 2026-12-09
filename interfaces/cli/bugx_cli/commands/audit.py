@@ -385,13 +385,19 @@ def _command_audit_penetration(args: argparse.Namespace) -> int:
     }
 
     try:
-        for p in target_root.rglob("*"):
-            if p.is_file() and not any(part.startswith(".") for part in p.parts):
-                ext = p.suffix.lower()
-                if ext in extensions_map:
-                    lang = extensions_map[ext]
-                    lang_counts[lang] = lang_counts.get(lang, 0) + 1
-                    total_files += 1
+        from core.infra.fs_walk import walk_filtered
+
+        for p in walk_filtered(
+            target_root,
+            extensions=set(extensions_map.keys()),
+            skip_hidden_dirs=True,
+            follow_symlinks=False,
+        ):
+            ext = p.suffix.lower()
+            if ext in extensions_map:
+                lang = extensions_map[ext]
+                lang_counts[lang] = lang_counts.get(lang, 0) + 1
+                total_files += 1
     except Exception:
         pass
 

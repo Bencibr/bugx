@@ -26,12 +26,17 @@ def handle_contract_scan(service: Any, arguments: Mapping[str, object]) -> dict[
         integer=True, minimum=1,
         maximum=contract_discovery.MAX_CANDIDATES_HARD,
     ))
+    include_route_reconciliation = bool(arguments.get("include_route_reconciliation", False))
     try:
         result = contract_discovery.discover_contracts(
             Path(service.root),
             subpath=subpath,
             max_candidates=max_candidates,
         )
+        if include_route_reconciliation:
+            result["route_reconciliation"] = contract_discovery.reconcile_route_coverage(
+                Path(service.root), subpath=subpath,
+            )
     except Exception as exc:  # noqa: BLE001 - 统一转成结构化 MCP 错误
         if isinstance(exc, McpProtocolError):
             raise

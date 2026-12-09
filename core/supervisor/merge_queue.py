@@ -77,6 +77,8 @@ def _git(cwd: Path, *args: str, timeout: float = 60.0) -> tuple[int, str, str]:
             ["git", "-C", str(cwd), *args],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -428,6 +430,8 @@ def process_merge_queue(
                         cwd=str(wt),
                         capture_output=True,
                         text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=float(verify_timeout_seconds),
                         shell=False,
                         check=False,

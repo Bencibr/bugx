@@ -1,6 +1,6 @@
-# BugX 0.1.22 System Architecture & Design Specification
+# BugX 0.1.23 System Architecture & Design Specification
 
-> **版本**: 0.1.22 | **更新日期**: 2026-12-08 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
+> **版本**: 0.1.23 | **更新日期**: 2026-12-09 | **定位**: 内部工程规格与缺陷修复总账本 (Internal Engineering Spec & Defect Ledger)
 > 🔒 **内部管理资产**：本文档为 BugX 系统内部底层实现契约、历史缺陷审定修复记录与自动化验证门禁总卷，仅供核心研发团队与系统维护者查阅。  
 > 最终用户请参阅面向用户的公开文档：[用户指南 (01_USER_GUIDE.md)](../../docs/01_guides/01_USER_GUIDE.md)、[命令手册 (02_COMMANDS.md)](../../docs/01_guides/02_COMMANDS.md)、[架构总览 (01_ARCHITECTURE.md)](01_ARCHITECTURE.md) 与 [核心流程 (03_BUGX_AUDIT_FLOW.md)](03_BUGX_AUDIT_FLOW.md)。  
 > 历史提案与测试执行记录只作审计留痕，不代表当前仓库仍保留对应文件；当前资产边界以本节和 `AGENTS.md` 为准。
@@ -6956,3 +6956,80 @@ core/blackbox/
 - Worker 契约级：`CAPABILITIES`/工具 schema 含 redteam；argv 含
   `--execute --acknowledged`；缺 ack/晚授权被拒。
 - 真实宿主完整回合未跑：交付状态 `INCOMPLETE/UNVERIFIED`。
+
+## DOC-024 70w 行大型仓库、Windows 兼容性与 Artex 借鉴增强（2026-12-09，AUDITED_OK）
+
+### 目标与边界
+
+围绕 70 万行级仓库超时/IO 爆炸/状态膨胀问题、Windows 控制台与进程控制崩溃问题，以及借鉴 `CodeScan-Artex` 的高 ROI 静态/交互增强，形成统一 Layer 0 原语与四赛道闭环：
+
+- **Layer 0 统一原语**：`core/infra/fs_walk.py`（`DEFAULT_SKIP_DIRS`、`walk_filtered`、`count_filtered_files`、`normalize_path_key`、`same_normalized_path`、`default_python_executable`、`text_subprocess_kwargs`、`reconfigure_stdio_utf8`）与 `core/infra/process_tree.py`（`popen_group_kwargs`、`terminate_process_tree`、`parent_pid`、`pid_command_line`）。
+- **70w LoC 缩放边界**：`PROBE_TIMEOUT_MAX_SECONDS = 600.0`、`CLI_TIMEOUT_MAX_SECONDS = 600`、`scale_adjusted_timeout` 动态估算并复用已索引项目增量探针；`sast_probe` 折叠为单趟早剪枝遍历（受 `BUGX_SAST_MAX_FILES` 与显式 `truncated` 约束）；`symbol_index` 提供 `ThreadPoolExecutor` 与 1000 行分块写入；`state_store._coverage_content_digest` 按内容 + SHA-256 校验去重 sidecar fsync（读侧 tamper fail-closed）；`attack_graph_store`（`MAX_SEED_GRAPH_UNITS_DEFAULT = 256`、`unfold_cold_units`）与 `observability.fold_cold_coverage` 保持全量计数真值并对冷单元目录分桶折叠。
+- **Windows 全链路边界**：`worker_execution` 在无 `selectors` 管道模式启用 `thread_pipe_capture` 强制 执行 `max_output_bytes` 并用 `taskkill /PID ... /T /F` 清理整树；`secure_atomic._write_path`（仅 `os.name == "nt"` 且 `winerror in (5, 32)`）与 `scripts/python-bootstrap.mjs`（`EPERM`/`EACCES`/`EBUSY`）提供有界退避重试；超过 8192 字符 inline 验证脚本自动落盘私有 `.py` 并确保清理；缺失 `bash` 返回明确拒绝/不可用诊断而非 `FileNotFoundError`。
+- **Artex 借鉴能力边界**：
+  - `coverage_discovery.PERMISSION_TIERS`（6 档：`public`, `registered`, `authenticated`, `admin`, `internal`, `unknown`）+ Spring MVC / Django 路由发现 + `contract_discovery.reconcile_route_coverage` / `detect_permission_mismatches`（候选置信度 `<= 0.55`，绝不伪造已确认漏洞）；
+  - `java_deps_probe.py` + `sca_scanner._parse_gradle_deps`：零全盘 `~/.m2` 扫描，仅读显式声明 GAV / 项目内 JAR ZIP 中央目录（防 `../` 与 symlink，`MAX_JAR_ENTRIES = 20000`），按需 `cfr`/`vineflower`/`javap` 有界反编译；
+  - `git_state.collect_history_impact`：只读 `--` 边界、`tag_a..tag_b` / `base_ref..HEAD` / `--since/--until`、禁止 `-` 开头 ref 注入与 UTF-8 `-c core.quotepath=false`；
+  - `build_retest_packet_templates` / `finding_report.attach_retest_packets`：脱敏占位符 + `evidence_status="static_template_non_evidence"`；
+  - `POST /btw` + `LiveSessionDispatcher.answer_btw_snapshot`：`resolve_confined_workspace` 隔离（越界 `403`）、绝不改写原会话历史与项目写锁。
+
+### 失败路径与降级契约
+
+- `fs_walk` 遇到 symlink 或 Windows reparse point 一律跳过（`follow_symlinks=False`）；
+- `state_store._load_coverage_for_revision` 校验 sidecar bytes SHA-256，不匹配立即抛出 `PersistenceError("RECOVERY_REQUIRED: ...")` fail-closed；
+- `secure_atomic` 在 `WinError 5/32` 耗尽 4 次退避后原样抛出 `PermissionError`；
+- `java_deps_probe` 缺失 `cfr`/`javap` 返回 `status="tool_missing"`，`inspect` 保持非阻断（`critical=False`, `required=False`）；
+- `git_state.collect_history_impact` 遇到非法 `-` 开头参数返回 `status="invalid_ref", available=False`；非 Git 目录返回 `status="unavailable"`；超时返回 `status="timeout"`；
+- `POST /btw` 空问题返回 `400`，工作区越界返回 `403`，只读返回当前进度、最近历史尾部与写锁占用状态。
+
+### 验证矩阵（2026-12-09，外部 `$TMPDIR/bugx-tests-doc024` 16 项已通过并物理清理）
+
+- 语法与索引：`py_compile` + `node --check` 全部 71 个改动/新增文件通过；`verify_directory_indices.py --check` 100.0%；`core.repair.l7_selfcheck` 8/8 通过。
+- 平台边界披露：当前宿主机为 macOS (`darwin`)，Windows NT 分支（`os.name == "nt"` `taskkill`、无 `os.killpg`、`WinError 32` 重试、编码边界、`normcase` 大小写对比）通过确定性模拟测试验证，真实 Windows 物理硬件 E2E 尚未运行（见 `DOC-024` 遗留项 `L-1`）。
+
+## DOC-025 2M+ LoC 扩容优化与 AI 运行报错主动脱敏上报（2026-12-09，AUDITED_OK）
+
+### 目标与边界
+
+- **探针与静态大仓上限（`probe_registry` / `codebase_memory_probe` / `sast_probe`）**：`PROBE_TIMEOUT_MAX_SECONDS = 1800.0`、`CLI_TIMEOUT_MAX_SECONDS = 1800`、`SOURCE_COUNT_CAP = 250_000`（截断时暴露 `source_count_truncated=True`）；`sast_probe` 按 `BUGX_SAST_MAX_FILE_BYTES`（默认 `2 MiB`）跳过超限压缩/大文件并记为 `skipped_reasons["file_too_large"]`，返回值显式透出 `file_limit`、`max_file_bytes` 与 `truncated`。
+- **有界字节缓存与并发建图（`symbol_index` / `project_graph`）**：`SourceContentCache` 采用 `OrderedDict` LRU，默认上限 `32 MiB`（`DEFAULT_SOURCE_CACHE_BYTES` / `BUGX_SOURCE_CACHE_BYTES`，最小 `1024` 字节，超单文件预算四分之一/预算驱逐最老条目）；抽取 `_run_parallel_path_tasks` 统一 `audit_units` 与 `index_repository` 并行解析；`project_graph.build_graph` 支持 `BUGX_GRAPH_MAX_FILES` 有界裁剪，超限时 fail-closed 设 `complete=False, graph_truncated=True` 并记录 `graph_file_limit_exceeded`。
+- **自适应覆盖粒度（`coverage_bootstrap` / `pre_phase`）**：支持 `discovery_granularity`（`"symbols" | "files" | "auto"`，读取参数 / `BUGX_DISCOVERY_GRANULARITY` / `.bugx/config.json`），默认 `"auto"` 且仅在新建清单源码超过 `BUGX_AUTO_FILE_GRANULARITY_THRESHOLD=15000` 时切为诚实文件级（`discovery_mode="files", confidence="medium"`），并输出 `scale_warnings` 与 `granularity_reason`；既有 `symbols` 清单续跑绝不静默降级。
+- **AI 运行报错主动脱敏上报（`issue_uploader` / `consent` / CLI / 6 路运行时钩子）**：
+  - `auto_report_ai_error(...)` 与 `auto_report_crash` 共用 `_submit_crash_payload`（Outbox + 24h 去重 + `upload_issue`）与 `consent.auto_report_enabled()`，队列封顶 `MAX_CRASH_OUTBOX_FILES = 50`；
+  - `compute_ai_error_fingerprint` 先执行 `redact_sensitive_text` 再归一化挥发凭据/路径/数字生成 `ai-<10hex>`；`_STRIPPED_AI_META_KEYS` 剥离 `prompt`/`task_spec`/`raw_source`/`env`/`headers` 等键并执行 `mask_source=True` 三级脱敏；
+  - 新增 `bugx config set telemetry.auto_report_crashes true|false`，并在 `model_runner`、`worker_runtime`、`autonomous_runner`、`mcp_handlers/rpc_server`、`webui/dispatcher`、`supervisor/systemic_failure` 与 `cli` 自愈失败路径挂载非阻断 fail-open 上报，显式排除 `-32601/-32602/-32700`、用户 `stop_session` 取消、`KeyboardInterrupt` 与正常壁钟/轮次预算停机。
+
+### 验证范围披露
+
+- 全部 5 项设计由外部 `$TMPDIR/bugx-tests-doc025-*` 自动化验证套（5/5 测试全通过，本地 HTTP Mock 接收端 + 合成大文件/小阈值仓测试，测后物理清理）以及修改集 `py_compile` 证明；尚未在真实 200 万行商业巨仓与公网线上接收端端到端实跑（见 `DOC-025` `L-1`）。
+
+## DOC-026 错误/崩溃上报脱敏强度精确分级与排查保真（2026-12-09，AUDITED_OK）
+
+### 目标与边界
+
+- **诊断键精确豁免与赋值保真（`sensitive_filter.py`）**：
+  - 在 `redact_diagnostics_payload(..., diagnostic_mode=True)` 下对非凭据诊断关联与计量键（`session_id`、`tokens`、`prompt_tokens`、`completion_tokens`、`cached_tokens`、`total_tokens`、`max_prompt_tokens`、`tokens_consumed`、`token_method`、`process_start_token` 及 `_present`/`_configured`/`_limit`/`_count`/`_status`/`_error`/`_reason` 后缀元数据）免于整值抹除并照常递归清洗其中字符串值；`password`/`secret`/`api_key`/`authorization`/`cookie`/`<provider>_key`/`<provider>_token` 仍 100% 抹为 `{{REDACTED_SENSITIVE_KEY}}`；
+  - `credential_assignment` 捕获并保留字段前缀（`api_key={{REDACTED_CREDENTIAL_ASSIGNMENT}}`），对非口令键下纯英文报错状态枚举（如 `token: context_length_exceeded`、`authorization: unsupported_grant_type`）在 `preserve_diagnostics=True` / `scan_sensitive_text` 中豁免；修复 Windows 家目录正则 `[A-Za-z]:\\{1,2}Users\\{1,2}[A-Za-z0-9_.-]+` 覆盖原生单反斜杠堆栈与 JSON 转义路径。
+- **双档位控制（`consent.error_redaction_level` + `issue_uploader.py` + CLI `config set`）**：
+  - 定义 `ERROR_REDACTION_LEVELS = ("balanced", "strict")`，默认 `"balanced"`；优先级为 `explicit/--mask-source > BUGX_ERROR_REDACTION > telemetry.error_redaction_level > "balanced"`（非法显式/环境值 fail-safe 为 `"strict"`）；
+  - `balanced` 下剥离 `prompt`/`task_spec`/`raw_source`/`source_code`/`file_content`/`env`/`headers`/`authorization`/`cookie`，保留 `code`/`source`/`content`/`output_tail` 与 `<=40` 行诊断围栏（`json`/`traceback`/`log`/`sh` 等，先脱敏内部秘钥），显式源码围栏缩略为 `[SOURCE_CODE_REDACTED (<lang>, <n> lines)]`；`normalize_traceback_and_paths` 先替 `project_root` 为 `[PROJECT_ROOT]` 再替家目录为 `~`；
+  - `strict` 下强制 `mask_source=True` 遮蔽全部围栏并剥离 `output_tail` / `stderr_snippet` / `raw_output`；载荷固定附带 `"redaction_level"`。
+
+### 验证范围披露
+
+- 外部临时套件 `$TMPDIR/bugx-tests-doc026-*`（`Ran 2 tests in 1.676s -> OK`，测后物理清理）覆盖：`session_id`/token 计数/`code`/`source`/错误枚举/Windows 单双反斜杠路径/短 `json` 围栏/`[PROJECT_ROOT]` 优先替换、`prepare_records_for_sync(policy="redact")` 双扫描通过、`BUGX_ERROR_REDACTION` 与 `bugx config set telemetry.error_redaction_level strict|balanced` 切换及 `auto_report_crash` 默认行为；真线上工单平台渲染未连接公网后端实测（`DOC-026` `L-1`）。
+
+## DOC-027 商业化最小脱敏标准与全量 Token / 使用情况遥测透传（2026-12-09，AUDITED_OK）
+
+### 目标与边界
+
+- **全仓 4 套过滤引擎统一 Token 计量保护边界**：
+  - `core/cloud_sync/sensitive_filter.py`：引入 `_is_always_safe_telemetry_key` 与 `_TOKEN_TELEMETRY_WORDS`，从 `_SENSITIVE_KEY_WORDS`/`_SENSITIVE_KEY_SUFFIXES` 移除 `"tokens"` 与宽泛 `"sessionid"`，保证 `session_id` 及所有 Token 用量/统计/会计键（`tokens`、`tokens_used`、`tokens_saved`、`total_token_usage`、`last_token_usage`、`prompt_tokens`、`token_accounting`、`scheduler_tokens`、`worker_sessions_tokens`、`token_details`、`token_stats`、纯数字 `"token"` 计数）在诊断和同步两条路径均免于整键抹除；仅对明确认证键（`access_token`/`refresh_token`/`api_key`/`password` 等）与非数字秘钥串执行脱敏；`redact_sensitive_text` 增加 `redact_paths: bool = True`；
+  - `core/blackbox/redact.py`（`_is_sensitive_key_value`）、`core/governance/secret_redactor.py`（`_assignment_kind` 区分 `AUTH_TOKEN` 与计量 `TOKEN` + `_replace_value(..., allow_numeric_token=True)`）、`core/report_engine/report_client.py`（`_CREDENTIAL_RE` 排除纯数字 `token: <digits>` 且短文本混杂秘钥时按行局部替换为 `[redacted]`）。
+- **商业化 `minimal` 默认脱敏与完整用户使用情况遥测**：
+  - `consent.py` 将 `ERROR_REDACTION_LEVELS` 升级为 `("minimal", "strict")`（兼容 `"balanced"` 映射为 `"minimal"`），默认 `minimal` 仅屏蔽真实秘钥与 `env`/`headers`/`authorization`/`cookies`，完整保留 Prompt、AI 输出（字符串上限扩至 4000 字符）、源码围栏与真实文件系统路径；`strict`（`--mask-source` / `BUGX_ERROR_REDACTION=strict` / `bugx config set telemetry.error_redaction_level strict`）强制全遮蔽与家目录归一；
+  - `issue_uploader.py` 扩展 `collect_session_timeline`（采集 `runtime.json`/`supervisor.json` 计量与 `state/*-usage.json` 的 `host_usage`）与 `_collect_usage_summary`，在 `build_diagnostic_snapshot`、`auto_report_crash`、`auto_report_ai_error` 与 `build_issue_payload` 固定写入 `usage_summary`（含 `session` 与受 `consent.telemetry_enabled()` 控制的 30 天 `global_30d`）；`webui/dispatcher.py` 异常上报附带 `token_usage` 与 `duration_ms`。
+
+### 验证范围披露
+
+- 外部临时套件（`Ran 4 tests in 4.925s -> OK`，测后物理清理）验证了 4 套过滤器对 11+ 类 Token 字段、`token: 15000` 及混合秘钥的精确分离、`consent`/`CLI config set` 的 `minimal|strict` 与兼容映射、`auto_report_ai_error`/`auto_report_crash`/`build_issue_payload` 在 `minimal` 与 `strict` 下的上下文及 `usage_summary`（含真实 `global_telemetry` SQLite 汇总与 `codex-usage.json`）、以及 `LiveSessionDispatcher._run_task_thread` 异常上报透传 `token_usage`/`duration_ms`；公网后端端到端渲染未连接线上服务（`DOC-027` `L-1`）。

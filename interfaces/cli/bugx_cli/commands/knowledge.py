@@ -54,7 +54,7 @@ def _rebuild_global_lesson(root: Path, args: argparse.Namespace) -> int:
         process = subprocess.run(
             [sys.executable, str(_script(root, "lesson_ledger.py")),
              "init", "--ledger", str(seed), "--json"],
-            cwd=root, capture_output=True, text=True, check=False, timeout=30,
+            cwd=root, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=30,
             env=_python_environment(),
         )
         created_database = database.is_file()

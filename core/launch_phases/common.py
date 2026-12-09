@@ -681,7 +681,8 @@ try:
     from bounded_subprocess import run_bounded
 except ImportError:
     def run_bounded(cmd, *, cwd=None, env=None, timeout=None, capture_output=True, text=True):
-        return subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, capture_output=capture_output, text=text)
+        kwargs = {"encoding": "utf-8", "errors": "replace"} if text else {}
+        return subprocess.run(cmd, cwd=cwd, env=env, timeout=timeout, capture_output=capture_output, text=text, **kwargs)
 
 
 

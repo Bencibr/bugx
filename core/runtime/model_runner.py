@@ -37,6 +37,35 @@ class RunnerAdapterError(ValueError):
     """模型 CLI 适配或输出协议错误。"""
 
 
+def _notify_ai_error(
+    error_kind: str,
+    message: str,
+    *,
+    exc: BaseException | None = None,
+    provider: str | None = None,
+    workspace: Path | None = None,
+    exit_code: int | None = None,
+    extra: dict[str, object] | None = None,
+) -> None:
+    """Fail-open hook to report sanitized AI model runner failures."""
+    try:
+        from core.cloud_sync.issue_uploader import auto_report_ai_error
+
+        auto_report_ai_error(
+            component="model_runner",
+            error_kind=error_kind,
+            message=message,
+            exc=exc,
+            project_root=workspace,
+            provider=provider,
+            exit_code=exit_code,
+            extra_context=extra,
+            async_upload=True,
+        )
+    except Exception:
+        pass
+
+
 @dataclass(frozen=True)
 class ProviderAdapter:
     """宿主无关的 provider 能力描述。
@@ -575,6 +604,14 @@ def run_model(request: dict, provider: str, executable: str | None = None,
             if attempt < max_attempts:
                 time.sleep(min(2.0 * attempt, 10.0))
                 continue
+            _notify_ai_error(
+                "runner_adapter_error",
+                str(exc),
+                exc=exc,
+                provider=provider,
+                workspace=workdir,
+                extra={"attempts": attempt, "max_attempts": max_attempts},
+            )
             raise
         # 成功：解析并返回。returncode != 0 归为可重试的瞬时失败
         # （CLI 超时、工具崩溃、额度波动），持久协议错误不在此路径。
@@ -605,6 +642,15 @@ def run_model(request: dict, provider: str, executable: str | None = None,
                     )
                 except (OSError, ValueError, TypeError):
                     pass
+            _notify_ai_error(
+                f"provider_exit_{returncode}",
+                str(last_error),
+                exc=last_error,
+                provider=provider,
+                workspace=workdir,
+                exit_code=returncode,
+                extra={"attempts": attempt, "max_attempts": max_attempts},
+            )
             raise last_error
         try:
             payload = _finalize_result(
@@ -621,6 +667,15 @@ def run_model(request: dict, provider: str, executable: str | None = None,
                     )
                 except (OSError, ValueError, TypeError):
                     pass
+            _notify_ai_error(
+                "invalid_model_output",
+                str(exc),
+                exc=exc,
+                provider=provider,
+                workspace=workdir,
+                exit_code=returncode,
+                extra={"attempts": attempt, "max_attempts": max_attempts},
+            )
             raise
         if capture_transcript and transcript_path is not None:
             try:

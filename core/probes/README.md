@@ -24,12 +24,13 @@ flowchart TD
 | `android_probe.py` | Android 真实设备或模拟器探针，提取 Logcat 崩溃栈、当前顶层 Activity 与 IPC 交互 | `AndroidRuntimeProbe` |
 | `base.py` | 运行时探针统一抽象基类，规范探针连接、数据流监听与平稳断开逻辑 | `BaseRuntimeProbe` |
 | `capability_catalog.py` | 探针能力目录：能力名、注册名、脚本与目标形态映射的单一真源，消除规划面与注册面各自维护字面量的漂移 | `Capability`, `resolve`, `capabilities_for_form`, `assert_registry_consistent` |
-| `codebase_memory_probe.py` | Codebase Memory MCP 知识图谱与语义索引探针 | `CodebaseMemoryProbe` |
+| `codebase_memory_probe.py` | Codebase Memory MCP 知识图谱与语义索引探针（支持 1800s 上限与 `SOURCE_COUNT_CAP=250_000` 截断标示，DOC-025） | `CodebaseMemoryProbe`, `CLI_TIMEOUT_MAX_SECONDS`, `SOURCE_COUNT_CAP` |
 | `desktop_probe.py` | 桌面端应用（Electron/Qt/Native）运行环境与安全配置探针 | `DesktopProbe` |
 | `differential_probe.py` | 差分黑盒执行探针，对比不同版本或环境的行为差异 | `DifferentialProbe` |
 | `efficiency_probe.py` | 系统基准算力与环境执行效率评测探针 | `EfficiencyProbe` |
 | `INTERFACE.md` | 探针对外暴露的事件与指标契约规范文档 | 探针接口定义 |
 | `ios_binary_probe.py` | iOS 二进制包（IPA/Mach-O）安全特征与签名结构探针 | `IOSBinaryProbe` |
+| `java_deps_probe.py` | Java 按需 JAR ZIP 中央目录类索引与 CFR/javap 单类反编译探针 | `index_jars`, `search_classes`, `decompile_class`, `inspect` |
 | `memory_probe.py` | 运行时内存画像、泄漏检测与对象分布探针 | `MemoryProbe` |
 | `miniprogram_probe.py` | 微信小程序专用探针，读取编译态产物、配置、路由表以及运行时网络请求 | `MiniProgramRuntimeProbe` |
 | `mobile_probe.py` | 移动端（Android/iOS）自动化测试环境与设备可用性探针 | `MobileProbe` |
@@ -37,8 +38,8 @@ flowchart TD
 | `openwiki_probe.py` | 开源知识库与外部漏洞情报检索探针 | `OpenWikiProbe` |
 | `pattern_probe.py` | 历史高频缺陷模式与规则违规特征扫描探针 | `PatternProbe` |
 | `platform_probe.py` | 跨平台操作系统工具链与依赖环境适配探针 | `PlatformProbe` |
-| `probe_registry.py` | 探针插件注册中心，统一管理探针生命周期与预算调度 | `ProbeRegistry`, `run_preflight_probes` |
-| `sast_probe.py` | 多引擎静态代码安全扫描与规则匹配探针 | `SASTProbe` |
+| `probe_registry.py` | 探针插件注册中心，统一管理探针生命周期与 1800s 弹性预算调度（DOC-025） | `ProbeRegistry`, `run_preflight_probes`, `PROBE_TIMEOUT_MAX_SECONDS` |
+| `sast_probe.py` | 多引擎静态代码安全扫描（单趟早剪枝、`BUGX_SAST_MAX_FILE_BYTES=2 MiB` 防卡死与 `file_too_large` 记录，DOC-024/DOC-025） | `SASTProbe`, `run_scan` |
 | `sast_rules.py` | 内置 SAST AST 规则集与轻量模式匹配引擎 | `SASTRuleMatcher`, `BUILTIN_RULES` |
 | `sca_scanner.py` | 依赖软件成分分析（SCA）与已知脆弱性依赖检测器 | `SCAScanner` |
 | `SPEC.md` | 探针系统技术设计规范，阐述无侵入性检测与性能损耗边界 | 探针规范标准 |
